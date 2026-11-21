@@ -32,3 +32,14 @@ test('connected Discord and isolated inspection have distinct readiness states',
     assert.equal(snapshot.inspection.state, 'available');
     assert.equal(snapshot.engineering.state, 'available');
 });
+
+test('an open core listener does not imply the local chat model is ready', t => {
+    const previous = globalThis.__SOMA_CHAT_SIDECAR_READY;
+    t.after(() => { globalThis.__SOMA_CHAT_SIDECAR_READY = previous; });
+    globalThis.__SOMA_CHAT_SIDECAR_READY = false;
+    const warming = buildOperationalReadiness({ ready: true });
+    assert.equal(warming.core.state, 'ready');
+    assert.equal(warming.chat.state, 'initializing');
+    globalThis.__SOMA_CHAT_SIDECAR_READY = true;
+    assert.equal(buildOperationalReadiness({ ready: true }).chat.state, 'ready');
+});

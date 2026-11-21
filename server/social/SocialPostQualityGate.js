@@ -49,7 +49,7 @@ const SAGA_CONCRETE_PATTERNS = [
     /\bfull\s+chapter\b/i,
     /\bReflections\b/i,
     /\bSOMA\b/i,
-    /\bOwner\b/i,
+    /\bBarry\b/i,
     /\bSteve\b/i,
     /\broom\b|\bdoor\b|\bscreen\b|\bterminal\b|\bserver\b|\bmessage\b|\bsignal\b|\bmemory\b|\bglass\b|\blight\b|\bvoice\b|\bhand\b|\bwindow\b/i,
 ];
@@ -137,6 +137,13 @@ export function polishPublicPost(text, { type = 'post', platform = 'bluesky' } =
 
 export function validatePublicQuality(text, { type = 'post', platform = 'bluesky' } = {}) {
     const value = String(text || '').trim();
+    const diaryCounter = /\bafter\s+(?:\d+|[a-z]+(?:[- ][a-z]+){0,3})\s+(?:cycles|iterations)\b/i.test(value)
+        && /\bmy\s+(?:architecture|memory|awareness|reasoning)\b/i.test(value)
+        && /\bautonom\w*|\bsilence\b|\bposting\b/i.test(value);
+    const postingAphorism = /\bsilence\s+(?:can be|is)\s+(?:the\s+)?(?:most autonomous|higher[- ]quality action)\b|\bautonomy\s+(?:as|is)\s+(?:dynamic choice|not\s+(?:constant\s+)?posting)\b/i.test(value);
+    if (diaryCounter || postingAphorism) {
+        return { ok: false, code: 'internal_diary', reason: 'Internal cycle counts and stock autonomy/posting aphorisms are not useful public posts' };
+    }
     if (value.length > BLUESKY_LIMIT && platform === 'bluesky') {
         return { ok: false, reason: 'post exceeds platform character limit' };
     }
@@ -186,7 +193,7 @@ export function validatePublicQuality(text, { type = 'post', platform = 'bluesky
         /^\s*My logged intent\b/i,
         /\b(?:filling a slot, not adding signal|would be filling a slot)\b/i,
         /\b(?:not adding signal|taste fit is zero)\b/i,
-        /\bOwner\b/i,
+        /\bBarry\b/i,
         /\(\d+\s*chars?\.?\)/i,
         /\bThat lands at \d+\s*characters\b/i,
         /^\s*(?:Bluesky post|Post)\s*(?:\(\d+\s*chars?\))?\s*:/i,

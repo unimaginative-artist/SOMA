@@ -71,11 +71,11 @@ class MessageBroker extends EventEmitter {
   }
 
   /**
-   * Set the ArbiterLoader instance for on-the-fly expansion.
+   * Attach the loader for explicit capability management and diagnostics.
    */
   setArbiterLoader(loader) {
     this.arbiterLoader = loader;
-    console.log('[MessageBroker] 📚 ArbiterLoader integrated for on-the-fly expansion.');
+    console.log('[MessageBroker] ArbiterLoader attached.');
   }
 
   // ===========================
@@ -456,29 +456,8 @@ class MessageBroker extends EventEmitter {
     }
 
     // Direct arbiter message - use fuzzy search with suggestions
-    let findResult = this.findArbiter(to, { exact: false, suggest: true });
-
-    // 🔱 ON-THE-FLY EXPANSION: If not found, try to load from disk
-    if (!findResult.found && this.arbiterLoader) {
-      console.log(`[MessageBroker] 🔌 Missing arbiter '${to}' — attempting on-the-fly expansion...`);
-      try {
-        const instance = await this.arbiterLoader.loadByFile(`${to}.js`);
-        if (instance) {
-          // Success! Broadcast activity
-          this.publish('soma.activity', {
-            type: 'expansion',
-            title: `Dynamic Materialization: ${to}`,
-            summary: `CNS intercepted request for missing capability and initialized ${to} from disk in real-time.`,
-            source: 'CNS'
-          });
-          
-          // Re-find the now-registered arbiter
-          findResult = this.findArbiter(to, { exact: true });
-        }
-      } catch (loadErr) {
-        console.warn(`[MessageBroker] ⚠️ Expansion failed for '${to}': ${loadErr.message}`);
-      }
-    }
+    // A message destination is not authority to import and start a module.
+    const findResult = this.findArbiter(to, { exact: false, suggest: true });
 
     if (!findResult.found) {
       // Not found - provide helpful suggestions

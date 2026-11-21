@@ -111,7 +111,8 @@ export default function registerStudioFeedRoutes(router, {
 
     // ── Posts feed & live updates (SSE stream) ──────────────────────────────────
     router.get('/feed/events', (req, res) => {
-        const actor = resolveActor(req);
+        const actor = requireActor(req, res, { allowRestricted: true });
+        if (!actor) return;
         res.writeHead(200, {
             'Content-Type': 'text/event-stream',
             'Cache-Control': 'no-cache, no-transform',
@@ -121,12 +122,9 @@ export default function registerStudioFeedRoutes(router, {
         });
 
         const send = (busEvent) => {
-            const event = busEvent.payload || {};
-            const data = {
-                ...event,
-                busEventId: busEvent.id,
-                busEventType: busEvent.type,
-            };
+            // Clients re-fetch the filtered feed using their own session. Do
+            // not broadcast a raw post payload to every subscriber.
+            const data = { type: 'changed', busEventId: busEvent.id, busEventType: busEvent.type };
             res.write(`event: feed\n`);
             res.write(`data: ${JSON.stringify(data)}\n\n`);
         };
@@ -167,9 +165,10 @@ export default function registerStudioFeedRoutes(router, {
                 rawList = rawList.filter(p => !(p.authorAgeBand === 'young_adult' && (p.suggestive || p.topic === 'twerk' || p.topic === 'suggestive')));
             }
 
-            const posts = rankStudioFeedForViewer(actor, rawList)
-                .slice(0, Math.min(Number(limit) || 50, 200))
-                .map(p => ({ ...publicFeedPost(p, actor), comments_count: studioComments.count(p.id) }));
+            const visible = rankStudioFeedForViewer(actor, rawList)
+                .slice(0, Math.min(Number(limit) || 50, 200));
+            const commentCounts = studioComments.counts(visible.map(post => post.id));
+            const posts = visible.map(p => ({ ...publicFeedPost(p, actor), comments_count: commentCounts.get(p.id) || 0 }));
             res.json({ ok: true, posts });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });

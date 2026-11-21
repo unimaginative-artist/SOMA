@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import Ajv from 'ajv';
+import { fileDiscoveryRequest } from './FileDiscoveryRequest.js';
 
 const ajv = new Ajv({ strict: false, allErrors: true, coerceTypes: false });
 const validators = new WeakMap();
@@ -76,6 +77,13 @@ export function parseExecutionTool(text, tools) {
 
 export function validateExecutionArgs(tool, args) {
     if (!args || typeof args !== 'object' || Array.isArray(args) || unsafeKey(args)) return 'ARGS must be a plain JSON object without prototype keys.';
+    const toolName = typeof tool === 'string' ? tool : (tool?.name || tool?.id || '');
+    if (toolName === 'shell_exec' && typeof args.command === 'string') {
+        const cmd = args.command.trim();
+        if (/^google\b/i.test(cmd)) {
+            return 'shell_exec cannot execute "google". For web search or external data, use web_fetch or brave_search.';
+        }
+    }
     const schema = tool?.parameters || tool?.inputSchema;
     if (schema?.type === 'object' || schema?.properties) {
         try {
@@ -94,17 +102,51 @@ export function toolSucceeded(result) {
 
 export function formatToolFeedback(observations = []) {
     return observations.slice(-8).map((obs, idx) => {
-        if (obs._formatError) return `FORMAT_ERROR: ${String(obs.thought || obs.error).slice(0, 900)}`;
+        if (obs._formatError) return `FORMAT_ERROR: ${String(obs.thought || obs.error).slice(0, 900)}${obs.invalidResponse ? `\nINVALID_RESPONSE (quoted data): ${JSON.stringify(obs.invalidResponse)}` : ''}`;
         if (!obs.tool) return `VERIFICATION_FAILURE: ${String(obs.thought || obs.error || '').slice(0, 900)}`;
-        const serialized = JSON.stringify(obs.result) ?? 'null';
+        let displayResult = ['read_file', 'computer_read'].includes(obs.tool) && typeof obs.result?.content === 'string' ? {
+            ...obs.result, content: obs.result.content.split('\n').map((line, index) => `${(obs.result.startLine || 1) + index}: ${line}`).join('\n'),
+            contentFormat: 'numbered_lines',
+        } : obs.result;
+        if (obs.tool === 'list_arbiters' && obs.result?.summary) displayResult = {
+            success: obs.result.success, ...obs.result.summary, catalogIsVerification: false
+        };
+        if (obs.tool === 'inspect_arbiter' && obs.result?.documentationOnly) displayResult = {
+            success: obs.result.success, name: obs.result.name, source: obs.result.source,
+            approvedCapability: obs.result.approvedCapability, documentationOnly: true,
+            verified: false, content: obs.result.content.slice(0, 1800)
+        };
+        if (obs.tool === 'library_read' && typeof obs.result?.content === 'string') displayResult = {
+            success: obs.result.success, status: obs.result.status,
+            document: Object.fromEntries(['id', 'library', 'audience', 'title', 'path', 'sha256', 'sourceUrl', 'pageCount', 'edition', 'continuity', 'coverage', 'limitations'].map(k => [k, obs.result.document[k]])),
+            page: obs.result.page, content: obs.result.content.slice(0, 1400),
+            citation: obs.result.citation, truncated: obs.result.truncated || obs.result.content.length > 1400
+        };
+        if (obs.tool === 'library_acquire' && obs.result?.document) displayResult = {
+            success: obs.result.success, status: obs.result.status, indexed: obs.result.indexed,
+            document: Object.fromEntries(['id', 'library', 'audience', 'title', 'path', 'sha256', 'sourceUrl', 'format', 'pageCount', 'coverage'].map(k => [k, obs.result.document[k]]))
+        };
+        if (obs.tool === 'library_search' && obs.result?.matches) displayResult = {
+            ...obs.result, matches: obs.result.matches.slice(0, 3).map(m => ({ ...m, excerpt: m.excerpt.slice(0, 350) })),
+            truncated: obs.result.truncated || obs.result.matches.length > 3
+        };
+        if (obs.result?.evidenceType === 'web_content') displayResult = {
+            ...obs.result, content: obs.result.content.slice(0, 1600),
+            truncated: obs.result.truncated || obs.result.content.length > 1600
+        };
+        if (obs.result?.evidenceType === 'web_pages') displayResult = {
+            ...obs.result, pages: obs.result.pages.map(page => ({ ...page, content: page.content.slice(0, 500), truncated: page.truncated || page.content.length > 500 }))
+        };
+        const serialized = JSON.stringify(displayResult) ?? 'null';
         const payload = {
             step: obs.step || idx + 1,
             tool: obs.tool,
             args: obs.args,
             success: obs.outcome?.ok !== false && toolSucceeded(obs.result),
-            result: serialized.length <= 3000 ? obs.result : { excerpt: serialized.slice(0, 3000), truncated: true }
+            result: serialized.length <= 3000 ? displayResult : { excerpt: serialized.slice(0, 3000), truncated: true }
         };
         if (obs.receiptId) payload.receiptId = obs.receiptId;
+        if (obs.recoveryReason) payload.recoveryReason = obs.recoveryReason;
         return `TOOL_RESULT:\n${JSON.stringify(payload, null, 2)}`;
     }).join('\n\n');
 }
@@ -153,12 +195,36 @@ export function isPastedCode(text = '') {
     return /```[\s\S]*\n|\b(?:router|app)\.(?:post|get|put|delete)\s*\(|\b(?:function\s+\w+|(?:const|let|var)\s+\w+\s*=)|=>\s*\{/m.test(text);
 }
 
+// Recognize requests to obtain evidence, including questions and approximate
+// descriptions. Tool schemas and the inspect contract decide what can run.
+export function isInvestigationRequest(task = '') {
+    const text = String(task).trim();
+    if (isPastedCode(text)) return false;
+    if (fileDiscoveryRequest(text)) return true;
+    if (/\b(?:my screen|a screenshot|my webcam|my camera)\b/i.test(text)) return false;
+    const request = text.replace(/^(?:soma[, ]+|please\s+)/i, '')
+        .replace(/^(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:help\s+me\s+)?/i, '')
+        .replace(/^i\s+(?:want|need|would like)\s+you\s+to\s+/i, '');
+    if (/\b(?:and|then)\s+(?:edit|build|fix|write|modify|delete|deploy|create|implement)\b/i.test(request)) return false;
+    if (/^(?:check|inspect|investigate|look\s+(?:at|into|through|for)|find|locate|search|browse|explore|trace|debug)\b/i.test(request)) return true;
+    const source = /\b(?:codebase|repository|repo|source|module|workspace|directory|folders?)\b|[\w/\\.-]+\.(?:[cm]?js|jsx|tsx?|py|json|md)\b/i;
+    return /^(?:explain|compare|review|read|open|show|list|what|where|why|how)\b/i.test(request) && source.test(request);
+}
+
 // Deliberately narrow: greeting, discussion, code review, and mutation requests
 // never become tool calls just because they contain a filename or 'search'.
 export function simpleInspectionAction(task = '') {
     const text = String(task).trim();
     if (isPastedCode(text) || /\b(?:then|and)\s+(?:edit|build|fix|write|modify|delete|deploy|create|implement)\b/i.test(text)) return null;
     const prefix = '(?:(?:please|soma)[, ]+)?(?:(?:can|could|would) you |please )?';
+    if (new RegExp(`^${prefix}(?:list|show(?: me)?) (?:your |the )?(?:on-demand )?arbiters[.!?]*$`, 'i').test(text)) {
+        return { tool: 'list_arbiters', args: {} };
+    }
+    if (new RegExp(`^${prefix}(?:check|show(?: me)?) (?:the )?arbiter loader health[.!?]*$`, 'i').test(text)) {
+        return { tool: 'arbiter_loader_health', args: {} };
+    }
+    const card = text.match(new RegExp(`^${prefix}(?:read|inspect|show(?: me)?) (?:the )?arbiter card (?:for )?([a-z0-9_-]{1,120})[.!?]*$`, 'i'));
+    if (card) return { tool: 'inspect_arbiter', args: { name: card[1] } };
     const read = text.match(new RegExp(`^${prefix}(?:read|open|show(?: me)?(?: the contents of)?)\\s+(?:the\\s+)?(?:file\\s+)?[\x60"']?([\\w./\\\\-]+\\.(?:[cm]?js|jsx|tsx?|md|html?|txt|py|json))[\x60"']?(?:\\s+(?:please|file|in full|and (?:tell me|report|summarize)[^.]*))?[.!?]*$`, 'i'));
     if (read) return { tool: 'read_file', args: { path: read[1] } };
     const bare = text.match(/^([\w./\\-]+\.(?:[cm]?js|md|html?|py|json))(?:\s+maybe)?[?!]?$/i);

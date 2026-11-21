@@ -90,7 +90,7 @@ function clean(value = '', max = 1200) {
 function looksUncertain(text = '') {
     const value = clean(text, 500);
     if (value.length < 12) return true;
-    return /\b(no image|no frame|no visual|cannot see|can't see|unable to (?:see|analy[sz]e)|not enough visual|unclear|too blurry|not visible)\b/i.test(value);
+    return /\b(no image|no frame|no visual|cannot see|can't see|unable to (?:see|analy[sz]e)|not enough visual|(?:image|picture|frame|photo)\s+(?:is\s+)?(?:too\s+)?(?:unclear|blurry|dark|blank)|nothing visible)\b/i.test(value);
 }
 
 async function runVisionPass(base64, model, prompt, options = {}) {

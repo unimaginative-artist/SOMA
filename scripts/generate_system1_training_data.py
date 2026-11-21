@@ -33,14 +33,14 @@ OUTPUT_FILE = os.path.join(OUTPUT_DIR, "system1_train_dataset.jsonl")
 CONV_DB_PATHS = [
     os.path.join(BASE_DIR, "SOMA", "conversations.db"),
     os.path.join(BASE_DIR, "conversations.db"),
-    r"C:\Users\YOUR_USER\OneDrive\Desktop\The Stack\SOMA\SOMA\conversations.db",
-    r"C:\Users\YOUR_USER\Desktop\The Stack\SOMA\SOMA\conversations.db"
+    r"C:\Users\owner\OneDrive\Desktop\The Stack\SOMA\SOMA\conversations.db",
+    r"C:\Users\owner\Desktop\The Stack\SOMA\SOMA\conversations.db"
 ]
 
 MEM_DB_PATHS = [
-    r"C:\Users\YOUR_USER\OneDrive\Desktop\The Stack\SOMA\soma-memory.db",
+    r"C:\Users\owner\OneDrive\Desktop\The Stack\SOMA\soma-memory.db",
     os.path.join(BASE_DIR, "soma-memory.db"),
-    r"C:\Users\YOUR_USER\Desktop\The Stack\SOMA\soma-memory.db"
+    r"C:\Users\owner\Desktop\The Stack\SOMA\soma-memory.db"
 ]
 
 def find_first_existing(paths: List[str]) -> str:

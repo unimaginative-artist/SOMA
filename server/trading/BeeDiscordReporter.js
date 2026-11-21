@@ -10,7 +10,7 @@ import { Client, GatewayIntentBits, EmbedBuilder } from 'discord.js';
 import dotenv from 'dotenv';
 dotenv.config();
 
-export const DEFAULT_CHANNEL_ID = null; // Set SOMA_TRADING_DISCORD_CHANNEL at runtime
+export const DEFAULT_CHANNEL_ID = '100000006118829960'; // #soma-chat in operator
 
 export class BeeDiscordReporter {
     constructor(options = {}) {

@@ -28,7 +28,7 @@ async function testUnifiedPlatform() {
     assert.equal(bootData.ok, true, 'Bootstrap returned ok: false');
     assert.ok(bootData.token, 'Bootstrap must return signed session token');
     assert.equal(bootData.user?.displayName, 'Owner', `Expected displayName Owner, got ${bootData.user?.displayName}`);
-    assert.ok(['calm_harbor_7431', 'owner_prime'].includes(bootData.user?.handle), `Expected handle calm_harbor_7431 or owner_prime, got ${bootData.user?.handle}`);
+    assert.ok(['calm_harbor_7431', 'barry_prime'].includes(bootData.user?.handle), `Expected handle calm_harbor_7431 or barry_prime, got ${bootData.user?.handle}`);
     assert.ok(['HUMAN_VERIFIED_MATURE', 'ADULT_VERIFIED'].includes(bootData.user?.trustTier), `Expected trustTier HUMAN_VERIFIED_MATURE or ADULT_VERIFIED, got ${bootData.user?.trustTier}`);
     assert.ok(['mature_adult', 'core_adult'].includes(bootData.user?.ageBand), `Expected ageBand mature_adult or core_adult, got ${bootData.user?.ageBand}`);
     console.log(`  ✓ Bootstrapped identity: ${bootData.user.displayName} (@${bootData.user.handle}) [${bootData.user.trustTier} / ${bootData.user.ageBand}]`);
@@ -48,7 +48,7 @@ async function testUnifiedPlatform() {
     assert.equal(sessionRes.status, 200, `Session check expected 200, got ${sessionRes.status}`);
     const sessionData = await sessionRes.json();
     assert.equal(sessionData.ok, true, 'Session check ok: false');
-    assert.ok(['calm_harbor_7431', 'owner_prime'].includes(sessionData.user?.handle));
+    assert.ok(['calm_harbor_7431', 'barry_prime'].includes(sessionData.user?.handle));
     assert.ok(['HUMAN_VERIFIED_MATURE', 'ADULT_VERIFIED'].includes(sessionData.user?.trustTier));
     console.log('  ✓ Session active and verified with device binding.');
 

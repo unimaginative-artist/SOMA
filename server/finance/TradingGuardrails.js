@@ -27,6 +27,7 @@ class TradingGuardrails {
     this.dailyLoss = 0;
     this.dailyTradeCount = 0;
     this.lastTradeTime = 0;
+    this.lastTradeTimeBySymbol = new Map();
     this.dailyResetTime = this.getNextMidnight();
     this.blockedUntil = 0;
 
@@ -87,8 +88,8 @@ class TradingGuardrails {
       return { allowed: false, reason: dailyTradesCheck.message, checks };
     }
 
-    // 6. Cooldown period
-    const cooldownCheck = this._checkCooldown(now);
+    // 6. Per-symbol cooldown period
+    const cooldownCheck = this._checkCooldown(now, order?.symbol);
     checks.push(cooldownCheck);
     if (!cooldownCheck.passed) {
       return { allowed: false, reason: cooldownCheck.message, checks };
@@ -103,8 +104,9 @@ class TradingGuardrails {
       }
     }
 
-    // 8. Market hours check
-    if (this.config.requireMarketHours) {
+    // 8. Market hours check (Crypto trades 24/7/365; only US equities require 9:30-16:00 ET)
+    const isCrypto = order?.symbol && (order.symbol.includes('-') || order.symbol.includes('USDT') || /^(BTC|ETH|SOL|LTC|AVAX|LINK)/i.test(order.symbol));
+    if (this.config.requireMarketHours && !isCrypto) {
       const marketHoursCheck = this._checkMarketHours();
       checks.push(marketHoursCheck);
       if (!marketHoursCheck.passed) {
@@ -112,10 +114,7 @@ class TradingGuardrails {
       }
     }
 
-    // All checks passed
-    this.lastTradeTime = now;
-    this.dailyTradeCount++;
-
+    // Pre-trade checks passed — counters advance only in recordTrade() once filled
     return {
       allowed: true,
       reason: 'All safety checks passed',
@@ -124,17 +123,27 @@ class TradingGuardrails {
   }
 
   /**
-   * Record trade result for tracking
+   * Record trade result for tracking and advance daily/cooldown counters on actual fills
    */
-  recordTrade(order, result) {
+  recordTrade(order = {}, result = {}) {
+    const now = Date.now();
+    const isFilled = result.status === 'filled' || result.filled === true || Number(result.filled_avg_price) > 0;
+    if (isFilled) {
+      this.lastTradeTime = now;
+      if (order.symbol) {
+        this.lastTradeTimeBySymbol.set(String(order.symbol).toUpperCase(), now);
+      }
+      this.dailyTradeCount++;
+    }
+
     const trade = {
-      timestamp: Date.now(),
+      timestamp: now,
       symbol: order.symbol,
       side: order.side,
       qty: order.qty,
       price: result.filled_avg_price,
       value: order.qty * (result.filled_avg_price || 0),
-      success: result.status === 'filled'
+      success: isFilled
     };
 
     this.tradeHistory.push(trade);
@@ -229,8 +238,10 @@ class TradingGuardrails {
     };
   }
 
-  _checkCooldown(now) {
-    const timeSinceLastTrade = now - this.lastTradeTime;
+  _checkCooldown(now, symbol = null) {
+    const symKey = symbol ? String(symbol).toUpperCase() : null;
+    const refTime = symKey ? (this.lastTradeTimeBySymbol.get(symKey) || 0) : this.lastTradeTime;
+    const timeSinceLastTrade = now - refTime;
     const passed = timeSinceLastTrade >= this.config.cooldownMs;
 
     return {
@@ -238,7 +249,7 @@ class TradingGuardrails {
       passed,
       message: passed
         ? 'Cooldown period satisfied'
-        : `Cooldown active: ${Math.ceil((this.config.cooldownMs - timeSinceLastTrade) / 1000)}s remaining`,
+        : `Cooldown active${symKey ? ` (${symKey})` : ''}: ${Math.ceil((this.config.cooldownMs - timeSinceLastTrade) / 1000)}s remaining`,
       value: timeSinceLastTrade,
       threshold: this.config.cooldownMs
     };

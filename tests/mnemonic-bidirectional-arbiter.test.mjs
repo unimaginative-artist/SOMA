@@ -44,7 +44,7 @@ describe('MnemonicArbiter with Bidirectional System 1 Substrate', () => {
     assert.ok(meta.system1Tier);
   });
 
-  test('Recall reranks candidates and resolves memory contradiction via bidirectional cross-attention', async () => {
+  test('Recall applies an available System 1 rerank to competing memories', async () => {
     // Store two memories touching the same subject across time
     await mnemonic.remember('SOMA primary trading timeframe was strictly set to 1-minute scalping.', {
       topic: 'trading_timeframe',
@@ -56,7 +56,17 @@ describe('MnemonicArbiter with Bidirectional System 1 Substrate', () => {
       importance: 0.95
     });
 
+    // Keep this regression deterministic: the external System 1 sidecar may be
+    // offline, and the separate test below covers its fail-open behavior.
+    const originalBridge = mnemonic.system1Bridge;
+    mnemonic.setSystem1Bridge({
+      async rerankMemories(_query, candidates) {
+        return { results: [...candidates].sort((a, b) => b.importance - a.importance)
+          .map(candidate => ({ ...candidate, authoritative: true })) };
+      }
+    });
     const recalled = await mnemonic.recall('What is SOMA primary trading timeframe strategy?', 5);
+    mnemonic.setSystem1Bridge(originalBridge);
     assert.ok(recalled.results);
     assert.ok(recalled.results.length >= 2);
 

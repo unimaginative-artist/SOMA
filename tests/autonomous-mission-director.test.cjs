@@ -240,6 +240,35 @@ test('a started research plan retries only after a recorded failed experiment wi
     save();
     assert.equal(h.director._resemblesTerminalFailure(proposal), null);
     assert.equal(h.director._recentThemeOutcome(proposal), null);
+    fs.writeFileSync(goal.metadata.latestExecutionReceipt, JSON.stringify({ goalId: goal.id,
+      lifecycleState: goal.status, stopReason: 'repeated_audit_rejection' }));
+    assert.equal(h.director._resemblesTerminalFailure(proposal), null,
+      'a recorded terminal audit rejection permits one changed pinned approach');
+    fs.writeFileSync(goal.metadata.latestExecutionReceipt, JSON.stringify({ goalId: goal.id,
+      lifecycleState: goal.status, stopReason: 'research_experiment_rejected' }));
+    ledger.outcomes = [];
+    save();
+    assert.equal(h.director._resemblesTerminalFailure(proposal)?.id, goal.id,
+      'the executor rejection alone does not establish a failed experiment');
+    ledger.outcomes.push({ planId: 'old-plan', state: 'execution_failed', decision: 'rejected' });
+    save();
+    assert.equal(h.director._resemblesTerminalFailure(proposal), null,
+      'the current executor rejection permits a changed pinned approach with a recorded failed experiment');
+    assert.equal(h.director._recentThemeOutcome(proposal), null);
+    fs.writeFileSync(goal.metadata.latestExecutionReceipt, JSON.stringify({ goalId: 'different-goal',
+      lifecycleState: goal.status, stopReason: 'research_experiment_rejected' }));
+    assert.equal(h.director._resemblesTerminalFailure(proposal)?.id, goal.id,
+      'another goal receipt cannot authorize a retry');
+    fs.writeFileSync(goal.metadata.latestExecutionReceipt, JSON.stringify({ goalId: goal.id,
+      lifecycleState: STATUS.COMPLETED, stopReason: 'research_experiment_rejected' }));
+    assert.equal(h.director._resemblesTerminalFailure(proposal)?.id, goal.id,
+      'a mismatched lifecycle cannot authorize a retry');
+    fs.writeFileSync(goal.metadata.latestExecutionReceipt, JSON.stringify({ goalId: goal.id,
+      lifecycleState: goal.status, stopReason: 'unknown_rejection' }));
+    assert.equal(h.director._resemblesTerminalFailure(proposal)?.id, goal.id,
+      'unknown rejection reasons remain blocked');
+    fs.writeFileSync(goal.metadata.latestExecutionReceipt, JSON.stringify({ goalId: goal.id,
+      lifecycleState: goal.status, stopReason: 'research_experiment_rejected' }));
     newPlan.approachFingerprint = oldPlan.approachFingerprint;
     save();
     assert.equal(h.director._resemblesTerminalFailure(proposal)?.id, goal.id, 'the same approach stays blocked');

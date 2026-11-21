@@ -15,6 +15,10 @@ router.get('/digest/status', (_req, res) => {
     });
 });
 
+router.get('/daily-review/status', (_req, res) => {
+    res.json({ success: true, schedule: notificationService.getDailySummaryScheduleStatus() });
+});
+
 router.post('/settings', (req, res) => {
     const { discordWebhookUrl } = req.body;
     const success = notificationService.saveSettings({ discordWebhookUrl });

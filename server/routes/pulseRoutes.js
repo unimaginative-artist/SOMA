@@ -5,12 +5,53 @@ import { exec } from 'child_process';
 import { VirtualShell } from '../../arbiters/VirtualShell.js';
 import { guardSomaText } from '../context/GroundedReasoning.js';
 import identity from '../services/GMNIdentity.js';
+import { PulseTaskService } from '../pulse/PulseTaskService.js';
 
 // Convert module.exports = function(context) { ... } to export default function(context) { ... }
 
 export default function (context) {
   const router = express.Router();
   const { quadBrain, goalPlanner, pulseArbiter, contextManager, astIndexer } = context;
+  let taskService = context.pulseTaskService || null;
+  const tasks = () => (taskService ||= new PulseTaskService());
+
+  // Pulse coding tasks have one durable, isolated execution path. A 202 means
+  // admitted; only a persisted terminal receipt can mean verified completion.
+  router.post('/tasks', async (req, res) => {
+    try { res.status(202).json({ success: true, task: await tasks().submit(req.body) }); }
+    catch (error) { res.status(400).json({ success: false, error: error.message }); }
+  });
+  router.get('/tasks', async (_req, res) => {
+    try { res.json({ success: true, tasks: await tasks().list() }); }
+    catch (error) { res.status(500).json({ success: false, error: error.message }); }
+  });
+  router.get('/tasks/:id', async (req, res) => {
+    const task = await tasks().get(req.params.id);
+    if (!task) return res.status(404).json({ success: false, error: 'Task receipt not found' });
+    res.json({ success: true, task });
+  });
+  router.post('/tasks/:id/cancel', async (req, res) => {
+    const cancelled = await tasks().cancel(req.params.id);
+    res.status(cancelled ? 202 : 404).json({ success: cancelled });
+  });
+  router.post('/tasks/:id/apply', async (req, res) => {
+    try { res.json({ success: true, task: await tasks().applyToWorkspace(req.params.id) }); }
+    catch (error) { res.status(409).json({ success: false, error: error.message }); }
+  });
+  router.get('/tasks/:id/screenshot', async (req, res) => {
+    const task = await tasks().get(req.params.id);
+    if (!task?.browser?.screenshot) return res.status(404).json({ success: false, error: 'No browser screenshot for task' });
+    res.sendFile(task.browser.screenshot);
+  });
+  router.post('/task-schedules', async (req, res) => {
+    try { res.status(201).json({ success: true, schedule: await tasks().schedule(req.body) }); }
+    catch (error) { res.status(400).json({ success: false, error: error.message }); }
+  });
+  router.get('/task-schedules', async (_req, res) => res.json({ success: true, schedules: await tasks().listSchedules() }));
+  router.post('/task-schedules/:id/disable', async (req, res) => {
+    const disabled = await tasks().disableSchedule(req.params.id);
+    res.status(disabled ? 200 : 404).json({ success: disabled });
+  });
 
   // Pulse is created during the security tier, before cognition and autonomy.
   // Rebind its late-arriving dependencies when routes are mounted so requests do
@@ -547,49 +588,10 @@ Return ONLY valid JSON in this format:
   // AGENTIC LOOPS (Self-Healing & Learning)
   // ═══════════════════════════════════════════════════════════
 
-  router.post('/arbiter/modify-code', async (req, res) => {
-    try {
-      const { filepath, request, context: modifyContext } = req.body;
-      const { nemesis } = context;
-
-      if (!filepath || !request) {
-        return res.status(400).json({ success: false, error: 'filepath and request are required' });
-      }
-
-      const resolvedPath = safeResolve(filepath);
-
-      // 1. Nemesis Code Gate (Critique)
-      if (nemesis && modifyContext?.healing) {
-        console.log(`[PulseRoutes] 🛡️ Routing auto-fix through NemesisArbiter for ${filepath}...`);
-        
-        try {
-          const evalResult = await nemesis.evaluate(resolvedPath, request, "Self-Healing Auto-Fix");
-          
-          if (evalResult && evalResult.score < 0.70) {
-            console.warn(`[PulseRoutes] ❌ Nemesis rejected the auto-fix (Score: ${evalResult.score}). Reason: ${evalResult.critique}`);
-            return res.status(406).json({ 
-              success: false, 
-              error: 'NemesisArbiter rejected the proposed fix for safety or quality reasons.',
-              critique: evalResult.critique
-            });
-          }
-          
-          console.log(`[PulseRoutes] ✅ Nemesis approved the auto-fix (Score: ${evalResult.score}).`);
-        } catch (evalError) {
-          console.warn(`[PulseRoutes] ⚠️ Nemesis evaluation failed, proceeding with caution:`, evalError.message);
-        }
-      }
-
-      // 2. Apply Fix
-      fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-      fs.writeFileSync(resolvedPath, request, 'utf8');
-
-      res.json({ success: true, path: resolvedPath });
-    } catch (error) {
-      console.error('[PulseRoutes] modify-code error:', error);
-      res.status(500).json({ success: false, error: error.message });
-    }
-  });
+  router.post('/arbiter/modify-code', (_req, res) => res.status(410).json({
+    success: false,
+    error: 'Direct agent source writes are retired. Submit a scoped /api/pulse/tasks task and inspect its worktree receipt.'
+  }));
 
   router.post('/learning/record', async (req, res) => {
     try {

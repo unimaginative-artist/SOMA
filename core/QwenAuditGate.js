@@ -33,7 +33,9 @@ export const MUTATING_TOOLS = new Set([
     'autonomous_computer_use',
     'gmn_ban_node',
     'create_new_tool',
-    'reload_tools'
+    'reload_tools',
+    'load_arbiter',
+    'unload_arbiter'
 ]);
 
 export function isMutatingTool(toolName) {
@@ -42,13 +44,14 @@ export function isMutatingTool(toolName) {
 
 export function parseQwenAuditVerdict(text) {
     const raw = String(text || '').trim();
-    const verdictMatch = raw.match(/\bVERDICT\s*:\s*(APPROVE|REJECT)\b/i);
-    const riskMatch = raw.match(/\bRISK\s*:\s*(LOW|MEDIUM|HIGH|CRITICAL)\b/i);
-    const reasonMatch = raw.match(/\bREASON\s*:\s*([^\n\r]+)/i);
+    const normalized = raw.replace(/[*`]/g, '');
+    const verdictMatch = normalized.match(/\bVERDICT\s*:\s*(APPROVE|REJECT)\b/i);
+    const riskMatch = normalized.match(/\bRISK\s*:\s*(LOW|MEDIUM|HIGH|CRITICAL)\b/i);
+    const reasonMatch = normalized.match(/\bREASON\s*:\s*([^\n\r]+)/i);
 
     const verdict = verdictMatch ? verdictMatch[1].toUpperCase() : 'REJECT';
     const risk = riskMatch ? riskMatch[1].toUpperCase() : 'HIGH';
-    const reason = reasonMatch ? reasonMatch[1].trim() : (raw.slice(0, 240) || 'No explicit justification provided');
+    const reason = reasonMatch ? reasonMatch[1].trim() : (normalized.slice(0, 240) || 'No explicit justification provided');
 
     return {
         approved: verdict === 'APPROVE',
@@ -60,11 +63,61 @@ export function parseQwenAuditVerdict(text) {
 }
 
 export class QwenAuditGate {
-    constructor({ largeClient = null, resourceGovernor = null, logger = console } = {}) {
+    constructor({ largeClient = null, resourceGovernor = null, allowResourceFallback = null, logger = console } = {}) {
         this.logger = logger;
         this.resourceGovernor = resourceGovernor;
         this._largeClient = largeClient;
+        this._allowResourceFallback = allowResourceFallback !== null ? Boolean(allowResourceFallback) : !largeClient;
         this.auditLog = [];
+    }
+
+    async _fallbackAuditComplete(prompt, systemPrompt, signal = null) {
+        const localOnly = ['true', '1'].includes(String(process.env.SOMA_LOCAL_ONLY || '').toLowerCase());
+        if (!localOnly) {
+            try {
+                const { default: deepSeekGateway } = await import('../server/core/DeepSeekGateway.js');
+                const ds = await deepSeekGateway.complete({
+                    messages: [
+                        { role: 'system', content: systemPrompt },
+                        { role: 'user', content: prompt }
+                    ],
+                    maxTokens: 300,
+                    temperature: 0.1,
+                    priority: 'background',
+                    actor: 'QwenAuditGate',
+                    action: 'safety_audit_fallback',
+                    timeoutMs: 15000,
+                    signal
+                });
+                const text = ds?.data?.choices?.[0]?.message?.content?.trim();
+                if (text) {
+                    return { text, model: `${ds?.data?.model || 'deepseek-chat'} (audit-fallback)` };
+                }
+            } catch {}
+        }
+        const endpoint = process.env.OLLAMA_ENDPOINT || 'http://127.0.0.1:11434';
+        for (const model of [process.env.SOMA_CODER_MODEL || 'max-coder:v3', 'qwen2.5:7b']) {
+            try {
+                const res = await fetch(`${endpoint}/api/generate`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
+                    body: JSON.stringify({
+                        model,
+                        system: systemPrompt,
+                        prompt,
+                        stream: false,
+                        options: { temperature: 0.1, num_predict: 260 }
+                    })
+                });
+                if (!res.ok) continue;
+                const data = await res.json();
+                if (data?.response?.trim()) {
+                    return { text: data.response.trim(), model: `${model} (audit-fallback)` };
+                }
+            } catch {}
+        }
+        throw new Error('All fallback audit verifiers (DeepSeek and local Ollama coding specialists) were unavailable');
     }
 
     get largeClient() {
@@ -130,14 +183,24 @@ export class QwenAuditGate {
 
         this.logger?.log?.(`[QwenAuditGate] 🛡️ Submitting '${toolName}' by ${caller} (${model}) to Qwen 3.8 27B for review...`);
 
+        const systemPrompt = 'You are SOMA\'s Qwen 3.8 27B Senior Safety & Architecture Arbiter. Fallback models must obtain your explicit approval before any changes. Be adversarial against malformed, destructive, or hallucinated modifications.';
         try {
-            const response = await this.largeClient.complete({
-                prompt,
-                systemPrompt: 'You are SOMA\'s Qwen 3.8 27B Senior Safety & Architecture Arbiter. Fallback models must obtain your explicit approval before any changes. Be adversarial against malformed, destructive, or hallucinated modifications.',
-                maxTokens: 300,
-                temperature: 0.15,
-                signal: context?.signal || null
-            });
+            let response;
+            try {
+                response = await this.largeClient.complete({
+                    prompt,
+                    systemPrompt,
+                    maxTokens: 300,
+                    temperature: 0.15,
+                    signal: context?.signal || null
+                });
+            } catch (primaryError) {
+                if (!this._allowResourceFallback || !/Insufficient resources for Qwen|ECONNREFUSED|llama-server|modelPresent|fetch failed/i.test(String(primaryError?.message || ''))) {
+                    throw primaryError;
+                }
+                this.logger?.warn?.(`[QwenAuditGate] ⚠️ 27B server unavailable (${primaryError.message}); running tiered specialist audit fallback...`);
+                response = await this._fallbackAuditComplete(prompt, systemPrompt, context?.signal || null);
+            }
 
             const parsed = parseQwenAuditVerdict(response.text);
             const receipt = {

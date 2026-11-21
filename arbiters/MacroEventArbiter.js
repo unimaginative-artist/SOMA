@@ -30,17 +30,29 @@ class MacroEventArbiter {
     }
 
     startAutonomousLoop() {
-        setInterval(async () => {
+        const intervalMs = Math.max(60_000, Number(process.env.SOMA_MACRO_INTERVAL_MS || 30 * 60_000));
+        this._intervalTimer = setInterval(async () => {
             try {
                 await this.analyzeMacroEvents();
             } catch (e) {
                 console.error('[MacroEventArbiter] Autonomous loop error:', e.message);
             }
-        }, 55000); // Run causal prediction every 55 seconds
+        }, intervalMs);
+        this._intervalTimer.unref?.();
 
-        setTimeout(() => {
+        this._initialTimer = setTimeout(() => {
             this.analyzeMacroEvents().catch(e => {});
-        }, 7000);
+        }, 45_000);
+        this._initialTimer.unref?.();
+    }
+
+    shouldYieldCompute() {
+        return Boolean(
+            global.__SOMA_CHAT_ACTIVE
+            || Date.now() < Number(global.__SOMA_CHAT_RESERVED_UNTIL || 0)
+            || global.__SOMA_ASI_CYCLE_ACTIVE
+            || globalThis.__somaCuriosityMind?._busy
+        );
     }
 
     ensureFile() {
@@ -239,6 +251,9 @@ class MacroEventArbiter {
 
     async analyzeMacroEvents(options = {}) {
         const { force = false } = options;
+        if (!force && this.shouldYieldCompute()) {
+            return { skipped: true, reason: 'deferred_for_higher_priority_compute' };
+        }
         const lens = this.nextQueryLens();
         const query = lens.query;
         let headlines = [];

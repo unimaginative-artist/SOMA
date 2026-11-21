@@ -9,6 +9,16 @@ async function atomicJson(filePath, value) {
     await fs.rename(temporary, filePath);
 }
 
+function buildProactiveBrokerMessage(eventPayload) {
+    return {
+        from: 'ProactivePresence',
+        to: 'broadcast',
+        type: 'soma_proactive',
+        ...eventPayload,
+        payload: eventPayload
+    };
+}
+
 /** Meaningful, consent-aware presence: verified changes, not heartbeat theater. */
 export class ProactivePresence {
     constructor({ system = null, gate = outboundAutonomyGate, statePath = 'data/reality-loop/proactive-presence.json', now = () => Date.now(), maxPerDay = 4, cooldownMs = 30 * 60_000 } = {}) {
@@ -64,9 +74,9 @@ export class ProactivePresence {
         if (!verdict.allowed) return this._suppress(verdict.receipt.reason, text);
         const broker = this.system?.messageBroker;
         if (!broker?.publish) return this._suppress('message_broker_unavailable', text);
-        await broker.publish('soma_proactive', {
+        await broker.publish('soma_proactive', buildProactiveBrokerMessage({
             message: verdict.text, source, kind, verified: Boolean(evidence), evidence, gateReceipt: verdict.receipt
-        });
+        }));
         // Command Bridge listens on the dashboard socket, not the broker.
         try { this.system?.broadcast?.('pulse', { type: 'soma_proactive', message: verdict.text, source, kind }); } catch { /* dashboard offline */ }
         this.state.curiositySent = [...sentToday, now];
@@ -98,9 +108,9 @@ export class ProactivePresence {
         if (!verdict.allowed) return this._suppress(verdict.receipt.reason, text);
         const broker = this.system?.messageBroker;
         if (!broker?.publish) return this._suppress('message_broker_unavailable', text);
-        await broker.publish('soma_proactive', {
+        await broker.publish('soma_proactive', buildProactiveBrokerMessage({
             message: verdict.text, source, kind, verified, evidence, gateReceipt: verdict.receipt
-        });
+        }));
         this.state.sent.push({ at: now, source, kind, message: verdict.text.slice(0, 500), receiptId: verdict.receipt.id });
         await this._persist();
         return { delivered: true, receipt: verdict.receipt };

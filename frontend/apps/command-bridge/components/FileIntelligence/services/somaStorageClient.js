@@ -9,9 +9,9 @@
  * - Auto-classification
  */
 
-// In dev (Vite proxy) use relative URLs; in production Electron (file://) use absolute
+// In dev (Vite proxy) use relative URLs; in production Electron (file://) or orbital browser use dynamic origin
 const BACKEND_URL = import.meta.env?.VITE_SOMA_HTTP ||
-  (import.meta.env?.DEV ? '' : 'http://localhost:3001');
+  (import.meta.env?.DEV ? '' : ((typeof window !== 'undefined' && window.location?.origin && !window.location.origin.startsWith('file:')) ? window.location.origin : 'http://localhost:3001'));
 
 /**
  * Query the SOMA knowledge base with natural language

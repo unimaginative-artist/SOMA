@@ -3,6 +3,8 @@ import fs from 'fs/promises';
 import path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { summarizeTestFailure } from './TestFailureSummary.js';
+import learningSpine from './LearningSpine.cjs';
 
 const execFileAsync = promisify(execFile);
 const clamp = value => Math.max(0, Math.min(1, Number(value) || 0));
@@ -54,6 +56,11 @@ export const CAPABILITY_TRIALS = Object.freeze({
         categories: ['trading'],
         tests: ['tests/test-market-strategy-compiler.mjs', 'tests/test-trading-performance-guard.mjs', 'tests/trading-attribution-integrity.test.mjs'],
         paperOnly: true,
+    },
+    autonomy_outcomes: {
+        label: 'end-to-end autonomy and calibration outcomes',
+        categories: ['asi_kernel', 'self_repair'],
+        tests: ['tests/rsi-outcome-benchmarks.test.mjs', 'tests/asi-five-gaps.test.mjs'],
     },
 });
 
@@ -120,7 +127,7 @@ export class CapabilityTrialRegistry {
         } else {
             try {
                 const { NODE_TEST_CONTEXT: inheritedTestContext, ...testEnv } = process.env;
-                const result = await execFileAsync(process.execPath, ['--test', ...existing], {
+                const result = await execFileAsync(process.execPath, ['--test', '--test-reporter=tap', ...existing], {
                     cwd: this.root,
                     timeout: this.timeoutMs,
                     windowsHide: true,
@@ -160,6 +167,7 @@ export class CapabilityTrialRegistry {
             score: clamp(score),
             evidenceHash: crypto.createHash('sha256').update(output).digest('hex'),
             outputTail: output.trim().split(/\r?\n/).slice(-20),
+            failureSummary: summary.failed > 0 ? summarizeTestFailure(output) : '',
         };
         this.scoreboard.domains[domain] = receipt;
         this.scoreboard.updatedAt = receipt.completedAt;
@@ -277,7 +285,7 @@ export class CapabilityTrialRegistry {
         try {
             const learning = this.system?.learningSpine?.getStatus?.() || null;
             let board = learning?.scoreboard;
-            if (!board) board = JSON.parse(await fs.readFile(path.join(this.root, 'data', 'learning', 'competency-scoreboard.json'), 'utf8'));
+            if (!board || board.version !== 2) board = new learningSpine.LearningSpine({ root: this.root }).getStatus(0).scoreboard;
             const rows = categories.map(category => board?.domains?.[category]).filter(Boolean);
             if (rows.length) evidence.push(clamp(rows.reduce((sum, row) => {
                 const success = Number(row.verified || 0) / Math.max(1, Number(row.attempts || 0));
@@ -307,6 +315,24 @@ export class CapabilityTrialRegistry {
         if (domain === 'planning') {
             const embodiment = this.system?.simulation?.getStatus?.();
             if (embodiment?.stats?.episodesCompleted > 0) evidence.push(clamp(embodiment.stats.successRate));
+        }
+        if (domain === 'autonomy_outcomes') {
+            try {
+                const missionState = JSON.parse(await fs.readFile(path.join(this.root, 'data', 'autonomous-mission-state.json'), 'utf8'));
+                const recent = Array.isArray(missionState?.outcomes) ? missionState.outcomes.slice(-20) : [];
+                if (recent.length) {
+                    const completedCount = recent.filter(item => item?.status === 'completed').length;
+                    evidence.push(clamp(completedCount / recent.length));
+                }
+            } catch { /* optional mission telemetry */ }
+            try {
+                const mindState = JSON.parse(await fs.readFile(path.join(this.root, 'SOMA', 'curiosity-mind.json'), 'utf8'));
+                const beliefs = Array.isArray(mindState?.beliefs) ? mindState.beliefs : [];
+                if (beliefs.length) {
+                    const tested = beliefs.filter(b => b.status === 'verified' || b.status === 'falsified').length;
+                    evidence.push(clamp(tested / beliefs.length));
+                }
+            } catch { /* optional belief calibration telemetry */ }
         }
         return evidence.length ? evidence.reduce((sum, value) => sum + value, 0) / evidence.length : null;
     }

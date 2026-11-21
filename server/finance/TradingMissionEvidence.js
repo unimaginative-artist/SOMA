@@ -5,24 +5,39 @@ import { completedDecisionBars, assessDecisionDataFreshness, maxDecisionAgeForTi
 import { executableStreamQuote } from './TradingExecutionQuote.js';
 import { backtestBars } from './CompiledStrategyBacktester.js';
 import { ALPACA_CRYPTO_FEES } from './TradingResearchPolicy.js';
+import { auditPaperTrades } from './TradeEvidenceScope.js';
+import { hashEvidence, profitFactorEvidence, readObject, tradeIdentity } from './PaperTradeIntegrity.js';
 
 export function createMissionEvidence({ data, quotes, ledger, reports, now = Date.now }) {
     const cache = new Map();
     function forward(candidate) {
+        if (!ledger.db && ledger.initialize) ledger.initialize();
         if (!ledger.db) throw new Error('Authoritative trade ledger is not ready');
-        const rows = ledger.db.prepare("SELECT pnl,entry_price,qty,entry_fee,exit_fee,slippage_pct FROM trades WHERE status='closed' AND symbol=? AND strategy_version=? ORDER BY exit_time,id")
-            .all(candidate.symbol, candidate.id);
+        const all = ledger.db.prepare("SELECT * FROM trades WHERE status='closed' ORDER BY exit_time,id").all();
+        const scoped = row => row.symbol === candidate.symbol && row.strategy_version === candidate.id && row.strategy === candidate.strategyId;
+        const recorded = all.filter(row => row.symbol === candidate.symbol && row.strategy_version === candidate.id);
+        const dsl = candidate.compiledStrategy?.dsl;
+        const rows = dsl ? auditPaperTrades(all).included.filter(row => scoped(row)
+            && tradeIdentity(row).parameterHash === hashEvidence(dsl) && tradeIdentity(row).timeframe === dsl.execution?.timeframe) : [];
         if (rows.some(row => !Number.isFinite(row.pnl) || !(row.entry_price > 0) || !(row.qty > 0))) throw new Error('Current-version ledger evidence is malformed');
         const returns = rows.map(row => row.pnl / (row.entry_price * row.qty));
-        const gains = rows.reduce((sum, row) => sum + Math.max(0, row.pnl), 0);
-        const losses = rows.reduce((sum, row) => sum + Math.max(0, -row.pnl), 0);
+        const incompleteCount = all.filter(scoped).length - rows.length;
+        const recordedPnls = recorded.map(row => {
+            const accounting = readObject(row.paper_integrity_json);
+            return accounting.pnlReconciliationStatus === 'quarantined_pnl_mismatch' && Number.isFinite(accounting.reportedPnl)
+                ? Math.min(row.pnl, accounting.reportedPnl) : row.pnl;
+        });
+        if (recorded.some(row => !Number.isFinite(row.pnl) || !(row.entry_price > 0) || !(row.qty > 0))) throw new Error('Recorded current-version risk history is malformed');
         const notional = rows.reduce((sum, row) => sum + row.entry_price * row.qty, 0);
         const fees = rows.reduce((sum, row) => sum + Math.max(0, Number(row.entry_fee) || 0) + Math.max(0, Number(row.exit_fee) || 0), 0);
         const feeBps = notional > 0 ? fees / notional * 10_000 : null;
         const slippages = rows.filter(row => row.slippage_pct != null)
             .map(row => Number(row.slippage_pct)).filter(Number.isFinite);
         const modeledRoundTripFeeBps = 2 * ALPACA_CRYPTO_FEES.takerBps;
-        return { trades: rows.length, netPnl: gains - losses, profitFactor: losses ? gains / losses : gains ? 999 : 0,
+        return { trades: rows.length, netPnl: rows.reduce((sum, row) => sum + row.pnl, 0), incompleteCount,
+            riskHistory: { trades: recorded.length, netPnl: recordedPnls.reduce((sum, pnl) => sum + pnl, 0),
+                comparable: profitFactorEvidence(recordedPnls, { minTrades: 10 }) },
+            ...profitFactorEvidence(rows.map(row => row.pnl), { incomplete: incompleteCount > 0 }),
             meanNetReturn: returns.length ? returns.reduce((a, b) => a + b, 0) / returns.length : 0,
             costReconciliation: { observedRoundTripFeeBps: feeBps, modeledRoundTripFeeBps,
                 averageAbsoluteEntrySlippageBps: slippages.length
@@ -36,7 +51,7 @@ export function createMissionEvidence({ data, quotes, ledger, reports, now = Dat
         let snapshot = cache.get(key);
         if (refresh || !snapshot || now() - snapshot.at > 60_000) {
             const [raw, quote] = await Promise.all([
-                data.getAlpacaCryptoBars(candidate.symbol, timeframe, 1000), quotes.getCryptoQuote(candidate.symbol)
+                data.getAlpacaCryptoBars(candidate.symbol, timeframe, 2000), quotes.getCryptoQuote(candidate.symbol)
             ]);
             const bars = completedDecisionBars(raw, { timeframe, now: now() });
             const native = bars.length >= 200 && bars.every(bar => !bar.isMock && bar.source === 'alpaca_crypto_us');
@@ -62,7 +77,12 @@ export function createMissionEvidence({ data, quotes, ledger, reports, now = Dat
                     if (!candidates.some(row => row.key === candidate.key)) candidates.push(candidate);
                 } catch (error) { excluded.push({ source, symbol: input.symbol, strategyId: input.strategyId, reason: error.message }); }
             };
-            const external = reports();
+            const external = reports() || {};
+            if (Array.isArray(external.hollyStrategies)) {
+                for (const pick of external.hollyStrategies) {
+                    if (pick?.compiledCandidate) add(pick.compiledCandidate, 'holly_daily_playbook');
+                }
+            }
             add(selectExecutablePaperCandidate(external.simToLive || {}), 'sim_to_paper_queue');
             add(selectQualifiedOfflinePaperCandidate(external.offline || {}), 'qualified_offline_research');
             for (const lane of ECOSYSTEM_LANES.filter(lane => !lane.researchOnly)) {

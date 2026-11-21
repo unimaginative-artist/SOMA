@@ -411,7 +411,7 @@ const MissionControlApp = ({ somaBackend, isConnected }) => {
         let reconnectTimer = null;
         let closed = false;
 
-        const backendHost = window.location.port === '5173' ? 'localhost:3001' : window.location.host;
+        const backendHost = window.location.port === '5173' ? `${window.location.hostname}:3001` : window.location.host;
         const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
 
         const connect = () => {
@@ -431,6 +431,9 @@ const MissionControlApp = ({ somaBackend, isConnected }) => {
                         if (message.type !== 'mission_control_pulse') return;
                         missionPulseAtRef.current = Date.now();
                         setMissionPulse(message.payload || null);
+                        if (typeof message.payload?.autonomous?.isRunning === 'boolean') {
+                            setTradingActive(message.payload.autonomous.isRunning);
+                        }
                     } catch {
                         // Ignore malformed telemetry frames.
                     }
@@ -863,9 +866,10 @@ const MissionControlApp = ({ somaBackend, isConnected }) => {
         fetch('/api/autonomous/status')
             .then(r => r.ok ? r.json() : null)
             .then(data => {
-                if (data?.isRunning) {
-                    setTradingActive(true);
-                    setIsTraining(true);
+                const running = Boolean(data?.isRunning);
+                setTradingActive(running);
+                setIsTraining(running);
+                if (running) {
                     console.log('[MissionControl] Synced: autonomous engine already running');
                 }
             })
@@ -2009,30 +2013,38 @@ const MissionControlApp = ({ somaBackend, isConnected }) => {
     };
 
     const killSwitch = async () => {
-        if (mode === TradeMode.AUTONOMOUS) return missionControl.command('pause');
+        if (mode === TradeMode.AUTONOMOUS) {
+            missionControl.command('pause').catch(() => {});
+        }
         setTradingActive(false);
+        setIsTraining(false);
         try {
-            // Stop autonomous engine + hit both brokers in parallel
-            const [autonomousResult, alpacaResult, binanceResult] = await Promise.allSettled([
+            // Stop autonomous engine, BeeBots swarm, low-latency loop, and both brokers in parallel
+            const [, beebotsResult, , alpacaResult, binanceResult] = await Promise.allSettled([
                 fetch('/api/autonomous/stop', { method: 'POST' }),
+                fetch('/api/soma/trading/beebots/stop', { method: 'POST' }).then(r => r.json()),
+                fetch('/api/lowlatency/stop', { method: 'POST' }),
                 fetch('/api/alpaca/emergency-stop', { method: 'POST' }).then(r => r.json()),
                 fetch('/api/binance/emergency-stop', { method: 'POST' }).then(r => r.json())
             ]);
 
-            const messages = [];
-            if (alpacaResult.status === 'fulfilled' && alpacaResult.value.success) {
+            const messages = ['Autonomous: stopped'];
+            if (beebotsResult.status === 'fulfilled' && beebotsResult.value?.success !== false) {
+                messages.push('BeeBots: stopped');
+            }
+            if (alpacaResult.status === 'fulfilled' && alpacaResult.value?.success) {
                 messages.push(`Alpaca: ${alpacaResult.value.message}`);
             } else if (alpacaResult.status === 'rejected') {
-                messages.push(`Alpaca: Could not reach broker`);
+                messages.push('Alpaca: Could not reach broker');
             }
-            if (binanceResult.status === 'fulfilled' && binanceResult.value.success) {
+            if (binanceResult.status === 'fulfilled' && binanceResult.value?.success) {
                 messages.push(`Binance: ${binanceResult.value.message}`);
             } else if (binanceResult.status === 'rejected') {
-                messages.push(`Binance: Could not reach broker`);
+                messages.push('Binance: Could not reach broker');
             }
 
             setTrades([]);
-            addToast(`EMERGENCY STOP — ${messages.length > 0 ? messages.join(' | ') : 'All positions halted'}`, 'warning');
+            addToast(`EMERGENCY STOP — ${messages.join(' | ')}`, 'warning');
         } catch (err) {
             addToast(`EMERGENCY STOP: Halted locally. ${err.message}`, 'warning');
         }
@@ -2171,7 +2183,7 @@ const MissionControlApp = ({ somaBackend, isConnected }) => {
         console.log("MANUAL EXECUTION:", tradeOrder);
 
         try {
-            // Execute trade via backend
+            // Execute trade via backend (including SL/TP/trailing stops & active mode)
             const response = await fetch('/api/finance/execute', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -2180,7 +2192,11 @@ const MissionControlApp = ({ somaBackend, isConnected }) => {
                     side: tradeOrder.side,
                     quantity: tradeOrder.quantity,
                     type: tradeOrder.type,
-                    price: tradeOrder.price
+                    price: tradeOrder.price,
+                    stopLoss: tradeOrder.stopLoss ?? undefined,
+                    takeProfit: tradeOrder.takeProfit ?? undefined,
+                    trailPercent: tradeOrder.trailPercent ?? undefined,
+                    isPaper: isDemoMode
                 })
             });
 

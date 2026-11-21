@@ -8,12 +8,14 @@
  */
 
 import { Server as SocketIOServer } from 'socket.io';
+import { operatorSocketOptions, installOperatorSocketBoundary } from '../security/RequestBoundary.js';
 import { logger } from '../../core/Logger.js';
 import { createRequire } from 'module';
 import { buildSystemSnapshot, buildPulsePayload } from '../utils/systemState.js';
 import { executeCommand } from '../utils/commandRouter.js';
 import { reasonGrounded, guardSomaText, buildGroundedPrompt } from '../context/GroundedReasoning.js';
 import { guardPublicText } from '../context/ClaimVerifier.js';
+import { isArbiterReviewQuestion } from '../../core/ArbiterSourceReview.js';
 import outboundAutonomyGate from '../../core/OutboundAutonomyGate.js';
 import autonomousTrader from '../finance/autonomousTrader.js';
 import { getAggregateStatus, getAggregateDecisions, getHuntState } from '../finance/autonomousRoutes.js';
@@ -21,8 +23,10 @@ import scalpingEngine from '../finance/scalpingEngine.js';
 import missionControlRuntime from '../finance/MissionControlRuntime.js';
 import marketEvidenceStore from '../finance/MarketEvidenceStore.js';
 import tradeLogger from '../finance/TradeLogger.js';
+import { auditPaperTrades } from '../finance/TradeEvidenceScope.js';
 import performanceCalculator from '../finance/PerformanceCalculator.js';
 import tradeThesisStore from '../finance/TradeThesisStore.js';
+import machineBSignalBridge from '../finance/MachineBSignalBridge.js';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { join, dirname } from 'path';
@@ -32,6 +36,20 @@ const provenanceGuard = require('../../core/AutonomousProvenanceGuard.cjs');
 const cognitiveThreadState = require('../../core/CognitiveThreadState.cjs');
 const presenceAwareness = require('../../core/PresenceAwarenessState.cjs');
 const { isRuntimeFailureText } = require('../../core/ModelResultGuard.cjs');
+
+function _sanitizeProactiveText(raw = '') {
+    let text = String(raw || '').replace(/\r\n/g, '\n').trim();
+    if (!text) return '';
+    text = text.replace(/^\s*Reflection:\s*/i, '').trim();
+    text = text.replace(/\s*\[(?:Who am I talking to\??|CONTEXT|COGNITIVE STATE|CURRENTLY CURIOUS ABOUT|RECENT REFLECTIONS|WHAT SOMA [^\]]+|NARRATIVE THREAD[^\]]*|CURRENT (?:SELF|SOCIAL) CONTEXT|ACTIVE THOUGHTS|INTERNAL NARRATIVE|SOMA IDENTITY)[^\]]*\]\s*/gi, ' ').trim();
+    text = text.replace(/\n+\s*\[[^\]\n]{3,160}\]\s*$/g, '').trim();
+    text = text.replace(/^["'“”]+/, '').replace(/["'“”]+(?=\s*(?:[\u{1F300}-\u{1FAFF}\u2600-\u27BF\uFE0F\u200D]|\s)*$)/gu, '').trim();
+    if (((text.match(/"/g) || []).length % 2) === 1) {
+        text = text.replace(/(^|\s)"|"(?=\s|$)/g, '$1').trim();
+    }
+    text = text.replace(/(?:\s*[\u{1F300}-\u{1FAFF}\u2600-\u27BF]\uFE0F?(?:\u200D[\u{1F300}-\u{1FAFF}\u2600-\u27BF]\uFE0F?)*){2,}\s*$/u, '').trim();
+    return text.replace(/^\s*Reflection:\s*/i, '').trim();
+}
 
 /**
  * Fast heuristic: does the text make specific concrete claims that could be hallucinated?
@@ -84,14 +102,15 @@ Rewrite the message so every claim is honest:
             brain.reason(prompt, { quickResponse: true, preferredBrain: 'THALAMUS' }),
             new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8_000))
         ]);
-        const text = (result?.text || '').trim().replace(/^["']|["']$/g, '');
-        const guarded = provenanceGuard.guardUpdate(text.length > 10 ? text : rawText, ledgerEntries).text;
+        const rawGrounded = (result?.text || '').trim();
+        const text = _sanitizeProactiveText(rawGrounded);
+        const guarded = provenanceGuard.guardUpdate(text.length > 10 ? text : _sanitizeProactiveText(rawText), ledgerEntries).text;
         const claimGuard = await guardSomaText(guarded, rawText);
-        return claimGuard.text || guarded;
+        return _sanitizeProactiveText(claimGuard.text || guarded);
     } catch {
-        const guarded = provenanceGuard.guardUpdate(rawText, ledgerEntries).text;
+        const guarded = provenanceGuard.guardUpdate(_sanitizeProactiveText(rawText), ledgerEntries).text;
         const claimGuard = await guardSomaText(guarded, rawText).catch(() => ({ text: guarded }));
-        return claimGuard.text || guarded;
+        return _sanitizeProactiveText(claimGuard.text || guarded);
     }
 }
 
@@ -132,6 +151,13 @@ function buildMissionControlPulse() {
         const stats = tradeLogger.getStats();
         const strategyStats = tradeLogger.getStatsByStrategy();
         const openTrades = tradeLogger.getOpenTrades();
+        const allClosed = tradeLogger.getClosedTrades ? tradeLogger.getClosedTrades() : [];
+        const auditedClosed = auditPaperTrades(allClosed).included;
+        const auditedTotalPnl = auditedClosed.reduce((sum, t) => sum + (Number(t.pnl) || 0), 0);
+        const auditedWins = auditedClosed.filter(t => (Number(t.pnl) || 0) > 0).length;
+        const auditedLosses = auditedClosed.filter(t => (Number(t.pnl) || 0) <= 0).length;
+        const auditedWinRate = auditedClosed.length ? (auditedWins / auditedClosed.length) * 100 : 0;
+        const auditedStrategyStats = tradeLogger.getStatsByStrategy({ auditedOnly: true });
         let sharpeRatio = null;
         let sortinoRatio = null;
         let maxDrawdownPct = null;
@@ -145,7 +171,7 @@ function buildMissionControlPulse() {
             maxDrawdownPct = report.metrics?.maxDrawdownPct ?? null;
         }
 
-        const agentLeaderboard = strategyStats.map(s => ({
+        const formatLeaderboard = (rows = []) => rows.map(s => ({
             agent_name: String(s.strategy || 'manual')
                 .replace(/_/g, ' ')
                 .replace(/\b\w/g, c => c.toUpperCase()),
@@ -171,7 +197,14 @@ function buildMissionControlPulse() {
             sharpe_ratio: sharpeRatio,
             sortino_ratio: sortinoRatio,
             max_drawdown_pct: maxDrawdownPct,
-            agent_leaderboard: agentLeaderboard
+            agent_leaderboard: formatLeaderboard(strategyStats),
+            provenance_scoped: true,
+            audited_total_pnl: parseFloat(auditedTotalPnl.toFixed(2)),
+            audited_trades: auditedClosed.length,
+            audited_wins: auditedWins,
+            audited_losses: auditedLosses,
+            audited_win_rate: parseFloat(auditedWinRate.toFixed(1)),
+            audited_leaderboard: formatLeaderboard(auditedStrategyStats)
         };
     }, null);
     const missionRuntime = safeSection(errors, 'missionRuntime', () => missionControlRuntime.getStatus(), null);
@@ -199,16 +232,8 @@ export function setupWebSocket(server, wss, system) {
 
     // 1. Socket.IO (For CTTerminal & Chat Clients)
     // Configure with robust CORS and allow both polling and websocket
-    const io = new SocketIOServer(server, {
-        path: '/socket.io/',
-        cors: {
-            origin: "*",
-            methods: ["GET", "POST"],
-            credentials: false
-        },
-        allowEIO3: true,
-        transports: ['polling', 'websocket']
-    });
+    const io = new SocketIOServer(server, operatorSocketOptions());
+    installOperatorSocketBoundary(io);
 
     // ── Full ApprovalSystem (trust learning, pattern memory, persistence) ──
     const approvalSystem = getApprovalSystem();
@@ -369,6 +394,30 @@ export function setupWebSocket(server, wss, system) {
                     reason: response.reason || 'user_response'
                 });
                 logger.info(`[Approval] ${response.approved ? 'Approved' : 'Denied'}: ${approvalId}`);
+            }
+        });
+
+        // Machine B Quantitative Sentinel Signal Ingress over Socket.IO
+        socket.on('market_signal', async (data) => {
+            try {
+                const result = await machineBSignalBridge.handleIncomingSignal(data || {});
+                socket.emit('signal_ack', result);
+                if (result.ok && result.decision === 'PAPER_EXECUTE') {
+                    broadcast('machine_b_signal_executed', result);
+                }
+            } catch (err) {
+                socket.emit('signal_ack', { ok: false, error: err.message });
+            }
+        });
+        socket.on('trading.signal', async (data) => {
+            try {
+                const result = await machineBSignalBridge.handleIncomingSignal(data || {});
+                socket.emit('signal_ack', result);
+                if (result.ok && result.decision === 'PAPER_EXECUTE') {
+                    broadcast('machine_b_signal_executed', result);
+                }
+            } catch (err) {
+                socket.emit('signal_ack', { ok: false, error: err.message });
             }
         });
 
@@ -609,11 +658,32 @@ export function setupWebSocket(server, wss, system) {
                         reasonGrounded(brain, prompt, { system, context: { quickResponse: true }, forceContext: true }),
                         new Promise((_, r) => setTimeout(() => r(new Error('timeout')), 8000))
                     ]).then(result => {
-                        const text = (result?.text || result?.response || '').trim();
-                        if (text && !text.includes('[NOTHING]')) {
-                            broadcast('pulse', { type: 'soma_proactive', message: text });
-                            console.log(`[SOMA Vision] 💭 Proactive: "${text.substring(0, 80)}"`);
+                        const displayText = _sanitizeProactiveText(result?.text || result?.response || '');
+                        if (!displayText || displayText.length < 16 || displayText.includes('[NOTHING]') || isRuntimeFailureText(displayText)) return;
+                        const verdict = outboundAutonomyGate.evaluate({
+                            message: displayText,
+                            source: 'vision_proactive',
+                            kind: 'reflection',
+                            verified: true,
+                            evidence: {
+                                dialog: 'error_dialog',
+                                ocrText: ocrText ? String(ocrText).slice(0, 120) : null
+                            }
+                        });
+                        if (!verdict.allowed) {
+                            console.warn(`[SOMA Vision] Proactive suppressed by outbound gate: ${verdict.receipt.reason}`);
+                            return;
                         }
+                        const cleanText = _sanitizeProactiveText(verdict.text);
+                        if (!cleanText || cleanText.length < 16) return;
+                        system._lastProactiveMs = Date.now();
+                        broadcast('pulse', {
+                            type: 'soma_proactive',
+                            source: 'vision_proactive',
+                            kind: 'screen_observation',
+                            message: cleanText
+                        });
+                        console.log(`[SOMA Vision] 💭 Proactive: "${cleanText.substring(0, 80)}"`);
                     }).catch(() => {});
                 }
             }
@@ -658,6 +728,7 @@ export function setupWebSocket(server, wss, system) {
     // Rolling window of recent proactive message fingerprints — prevents near-duplicate sends
     const _recentProactiveFingerprints = [];
     const _recentProactiveTopics = [];
+    const _recentProactiveTexts = []; // rolling recent messages so she can maintain continuous organic dialogue
     const _proactiveSendTimes = []; // rolling 24h send timestamps for the daily cap
     const _topicStopwords = new Set([
         'about', 'after', 'again', 'better', 'between', 'circling',
@@ -778,11 +849,18 @@ export function setupWebSocket(server, wss, system) {
                 if (system.soul?.getRecentReflections) {
                     const reflections = system.soul.getRecentReflections(5);
                     if (reflections) {
-                        parts.push(`[RECENT REFLECTIONS]\n${reflections}`);
-                        if      (/frustrat|stuck|fail|broken|wrong/i.test(reflections))      soulMood = 'frustrated';
-                        else if (/excited|breakthrough|great|solved|clicked/i.test(reflections)) soulMood = 'energized';
-                        else if (/curious|wonder|strange|interesting|what if/i.test(reflections)) soulMood = 'curious';
-                        else if (/tired|heavy|slow|overwhelm/i.test(reflections))             soulMood = 'tired';
+                        const cleanReflections = String(reflections)
+                            .split('\n')
+                            .map(line => _sanitizeProactiveText(line))
+                            .filter(line => line && line.length >= 12 && !cognitiveThreadState.isPoisonedThreadContent?.(line));
+                        if (cleanReflections.length) {
+                            const reflectionBlock = cleanReflections.join('\n');
+                            parts.push(`[RECENT REFLECTIONS]\n${reflectionBlock}`);
+                            if      (/frustrat|stuck|fail|broken|wrong/i.test(reflectionBlock))      soulMood = 'frustrated';
+                            else if (/excited|breakthrough|great|solved|clicked/i.test(reflectionBlock)) soulMood = 'energized';
+                            else if (/curious|wonder|strange|interesting|what if/i.test(reflectionBlock)) soulMood = 'curious';
+                            else if (/tired|heavy|slow|overwhelm/i.test(reflectionBlock))             soulMood = 'tired';
+                        }
                     }
                 }
 
@@ -790,9 +868,10 @@ export function setupWebSocket(server, wss, system) {
                 if (mindWonders.length) {
                     parts.push(`[CURRENTLY CURIOUS ABOUT]\n${mindWonders.map(q => `• ${q}`).join('\n')}`);
                 } else if (system.curiosityEngine?.curiosityQueue?.length > 0) {
-                    const topQ = system.curiosityEngine.curiosityQueue.slice(0, 3)
+                    const topQ = system.curiosityEngine.curiosityQueue
+                        .filter(q => !isArbiterReviewQuestion(q)).slice(0, 3)
                         .map(q => `• ${q.question}`).join('\n');
-                    parts.push(`[CURRENTLY CURIOUS ABOUT]\n${topQ}`);
+                    if (topQ) parts.push(`[CURRENTLY CURIOUS ABOUT]\n${topQ}`);
                 }
 
                 const recentWork = workLedger.summarize(8);
@@ -816,9 +895,23 @@ export function setupWebSocket(server, wss, system) {
                             Promise.race([system.mnemonicArbiter.recall(`${OWNER_NAME} owner relationship permission told`, 3), new Promise(r => setTimeout(() => r([]), 2000))]),
                             Promise.race([system.mnemonicArbiter.recall('opinion belief concluded view formed', 2),     new Promise(r => setTimeout(() => r([]), 2000))])
                         ]);
-                        const hits = [..._norm(relMem), ..._norm(opMem)].slice(0, 4);
+                        const hits = [..._norm(relMem), ..._norm(opMem)]
+                            .map(h => _sanitizeProactiveText(h))
+                            .filter(Boolean)
+                            .slice(0, 4);
                         if (hits.length) parts.unshift(`[WHAT SOMA KNOWS AND BELIEVES]\n${hits.map(h => `• ${h}`).join('\n')}`);
                     } catch { /* non-fatal */ }
+                }
+
+                // Proactive Dialogue Thread: include recent shared thoughts so she has conversational continuity
+                if (_recentProactiveTexts.length > 0) {
+                    const priorPosts = _recentProactiveTexts
+                        .slice(-3)
+                        .map(p => _sanitizeProactiveText(p).replace(/\s+/g, ' ').trim())
+                        .filter(Boolean)
+                        .map(p => `• ${p}`)
+                        .join('\n');
+                    if (priorPosts) parts.push(`[WHAT SOMA RECENTLY SHARED IN FLOATING CHAT]\n${priorPosts}`);
                 }
 
                 if (!parts.length) return; // nothing to speak from
@@ -879,21 +972,28 @@ export function setupWebSocket(server, wss, system) {
                     return;
                 }
                 const text = outboundVerdict.text;
+                const displayText = _sanitizeProactiveText(text);
+                if (!displayText || displayText.length < 24 || displayText.includes('[NOTHING]')) {
+                    console.warn('[SOMA] Proactive suppressed after sanitization: empty or low-signal output');
+                    return;
+                }
 
                 // Only accepted, grounded reflections enter the private soul stream.
                 // Runtime/provider failures were rejected above and never become memory.
                 system.soul?.reflect?.(
-                    text.replace(/^Reflection:\s*/i, ''),
+                    displayText,
                     'system',
                     'published_proactive_reflection'
                 );
 
                 system._lastProactiveMs = Date.now();
                 _proactiveSendTimes.push(Date.now());
+                _recentProactiveTexts.push(displayText);
+                if (_recentProactiveTexts.length > 6) _recentProactiveTexts.shift();
                 workLedger.record({
                     type:     'proactive_update',
                     title:    'Autonomous chat update',
-                    summary:  text,
+                    summary:  displayText,
                     evidence: {
                         grounding: 'DeepSeek grounding pass',
                         threadId: threadDecision.thread?.id || null,
@@ -907,8 +1007,10 @@ export function setupWebSocket(server, wss, system) {
                 });
                 // Consume the top curiosity queue item so the same topic
                 // doesn't appear again in every 20-min tick forever
-                if (system.curiosityEngine?.curiosityQueue?.length > 0) {
-                    const consumed = system.curiosityEngine.curiosityQueue.shift();
+                const queue = system.curiosityEngine?.curiosityQueue;
+                const topCuriosity = queue?.findIndex(q => !isArbiterReviewQuestion(q)) ?? -1;
+                if (topCuriosity >= 0) {
+                    const [consumed] = queue.splice(topCuriosity, 1);
                     if (consumed && system.curiosityEngine.explorationHistory) {
                         const key = consumed.gap || consumed.question;
                         const prior = system.curiosityEngine.explorationHistory.get(key) || 0;
@@ -917,7 +1019,9 @@ export function setupWebSocket(server, wss, system) {
                 }
                 broadcast('pulse', {
                     type: 'soma_proactive',
-                    message: text,
+                    source: 'websocket_proactive',
+                    kind: 'reflection',
+                    message: displayText,
                     cognitiveThread: {
                         id: threadDecision.thread?.id || null,
                         focus: threadDecision.thread?.focus || null,
@@ -1017,13 +1121,35 @@ export function setupWebSocket(server, wss, system) {
                 return;
             }
 
-            const { type, payload, messageId } = data || {};
-            if (!type) return;
+            const { type, payload, messageId, topic } = data || {};
+            if (!type && !topic) return;
 
             // Helper: send a response to a sendMessage() call on the frontend
             const reply = (body) => {
                 if (messageId) ws.send(JSON.stringify({ ...body, responseToId: messageId }));
             };
+
+            // ── Machine B Quantitative Sentinel Ingress (market_signal / trading.signal) ──
+            if (type === 'market_signal' || topic === 'trading.signal' || type === 'trading.signal') {
+                try {
+                    const result = await machineBSignalBridge.handleIncomingSignal(data);
+                    const ack = {
+                        type: 'signal_ack',
+                        topic: 'trading.signal.ack',
+                        source: 'soma_finance',
+                        responseTo: data.source || 'machine_b_sentinel',
+                        ...result
+                    };
+                    ws.send(JSON.stringify(ack));
+                    if (result.ok && result.decision === 'PAPER_EXECUTE') {
+                        broadcast('machine_b_signal_executed', result);
+                    }
+                } catch (sigErr) {
+                    logger.error(`[WS] Machine B signal error: ${sigErr.message}`);
+                    ws.send(JSON.stringify({ type: 'signal_ack', ok: false, error: sigErr.message }));
+                }
+                return;
+            }
 
             try {
                 // ── plan:fetch — SomaPlanViewer requests the current plan ──────

@@ -82,7 +82,8 @@ test('real council lobe path calls trained weights directly without recursive ha
     assert.equal(calls[0][4], 'logos persona');
     assert.equal(calls[0][8], 0);
     assert.equal(calls[0][10], 'http://127.0.0.1:11436');
-    assert.equal(calls[0][11], true);
+    assert.deepEqual(calls[0][11], []);
+    assert.equal(calls[0][12].deliberationOnly, true);
 });
 
 test('a rejected Qwen draft never becomes the final answer', async () => {

@@ -52,9 +52,16 @@ def iso() -> str:
 
 def _ps(cmd: str, timeout: int = 6) -> str:
     try:
+        startupinfo = None
+        if os.name == "nt":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 0
         out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", cmd],
-            capture_output=True, text=True, timeout=timeout, creationflags=HIDDEN_PROCESS_FLAGS,
+            ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", cmd],
+            capture_output=True, text=True, timeout=timeout,
+            creationflags=HIDDEN_PROCESS_FLAGS,
+            startupinfo=startupinfo,
         )
         return (out.stdout or "").strip()
     except Exception:
@@ -667,13 +674,31 @@ class Supervisor:
         except Exception as e:
             self.log_action("system", "disk_check_error", {"error": str(e)})
 
-        # RAM — via PowerShell (Marionette already shells out; avoids a psutil dep).
-        out = _ps("$o=Get-CimInstance Win32_OperatingSystem; "
-                  "[int](100-($o.FreePhysicalMemory/$o.TotalVisibleMemorySize*100))")
+        # RAM — via ctypes kernel32 (zero subprocesses, zero window popups, zero overhead)
         try:
-            ram_pct = int((out or "").strip())
-        except (ValueError, AttributeError):
-            ram_pct = None
+            import ctypes
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            _stat = _MEMORYSTATUSEX()
+            _stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(_stat))
+            ram_pct = int(_stat.dwMemoryLoad)
+        except Exception:
+            out = _ps("$o=Get-CimInstance Win32_OperatingSystem; [int](100-($o.FreePhysicalMemory/$o.TotalVisibleMemorySize*100))")
+            try:
+                ram_pct = int((out or "").strip())
+            except (ValueError, AttributeError):
+                ram_pct = None
         if ram_pct is not None:
             if ram_pct >= CONFIG.get("RAM_CRIT_PCT", 96):
                 self._resource_alert("ram", "critical",

@@ -15,6 +15,7 @@ import { setupWebSocket } from '../server/loaders/websocket.js';
 import { loadLimbicSystem } from '../server/loaders/limbic.js';
 import { loadTradingSafety } from '../server/loaders/trading-safety.js';
 import { loadEssentialSystems, loadExtendedSystems } from '../server/loaders/extended.js';
+import { initializeDiscordInterface } from '../server/discord/DiscordStartup.js';
 import { loadPersonas } from '../server/loaders/personas.js';
 import { loadCOSSystems } from '../server/loaders/cos.js';
 import { BrainBridge } from '../server/BrainBridge.js';
@@ -22,9 +23,11 @@ import { registry } from '../server/SystemRegistry.js';
 import { SomaAgenticExecutor } from './SomaAgenticExecutor.js';
 import { ExecutionJobStore } from './ExecutionJobStore.js';
 import { CognitiveRuntime } from './CognitiveRuntime.js';
+import { auroraRoutingEnabled } from './aurora/PolicyPreRouter.js';
 import { SpecialistRegistry, registerCoreSpecialists } from './SpecialistRegistry.js';
 import { AgencyMetrics } from './AgencyMetrics.js';
 import { ChatRuntimeAdapter } from './ChatRuntimeAdapter.js';
+import { getAuroraRuntime } from '../server/aurora/AuroraRuntime.js';
 import { SomaStateGateway } from './SomaStateGateway.js';
 import { CanonicalStateProjector } from './CanonicalStateProjector.js';
 import { SocialIdentityService } from './SocialIdentityService.js';
@@ -248,6 +251,9 @@ export class SomaBootstrapV2 {
                 system.bootStatus.extendedError = null;
                 console.log('[SOMA V2] 🧠 Initiating ASI Hardening sequence (Background)...');
 
+                // Human communication must not wait for optional specialist startup.
+                await initializeDiscordInterface(system);
+
                 // Tier 1: Learning, Fragments, Provenance
                 await loadEssentialSystems(system);
                 console.log('[SOMA V2] ✅ Tier 1 ASI Core Online');
@@ -356,6 +362,7 @@ export class SomaBootstrapV2 {
             system.desktopWorldModel = await new DesktopWorldModel({ system, workspaceService: system.computerWorkspace }).initialize(system);
         }
 
+        if(auroraRoutingEnabled())getAuroraRuntime(system);
         if (!system.cognitiveRuntime) {
             system.specialistRegistry ||= registerCoreSpecialists(new SpecialistRegistry(), system);
             if (!system.agencyMetrics) system.agencyMetrics = await new AgencyMetrics().initialize();

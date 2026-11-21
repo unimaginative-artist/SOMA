@@ -55,7 +55,7 @@ test('reasoning effort is opt-in, validated, and forwarded without changing othe
     assert.equal(result.bodies[1].reasoning_effort, 'low'); assert.equal(result.invalid, true);
 });
 
-test('gateway meters calls and preserves human requests when background anomaly circuit opens', () => {
+test('gateway blocks background work before network or billing and still meters foreground work', () => {
     const source = `
         globalThis.fetch = async () => ({
             ok: true,
@@ -63,10 +63,9 @@ test('gateway meters calls and preserves human requests when background anomaly 
         });
         const { default: gateway } = await import(${JSON.stringify(gatewayUrl)});
         const base = { apiKey: 'test', messages: [{ role: 'user', content: 'test request' }], maxTokens: 10 };
-        await gateway.complete({ ...base, actor: 'BackgroundTest', action: 'test', priority: 'background' });
         let backgroundBlocked = false;
         try { await gateway.complete({ ...base, actor: 'BackgroundTest', action: 'test', priority: 'background' }); }
-        catch (error) { backgroundBlocked = error.code === 'DEEPSEEK_ANOMALY_BLOCKED'; }
+        catch (error) { backgroundBlocked = error.code === 'DEEPSEEK_LOCAL_ONLY'; }
         const human = await gateway.complete({ ...base, actor: 'HumanTest', action: 'chat', priority: 'human' });
         const { default: ledger } = await import(${JSON.stringify(pathToFileURL(path.resolve(here, '../server/core/CostLedger.js')).href)});
         console.log(JSON.stringify({ backgroundBlocked, human: human.data.choices[0].message.content, report: ledger.getDailyReport() }));
@@ -78,8 +77,8 @@ test('gateway meters calls and preserves human requests when background anomaly 
     }));
     assert.equal(result.backgroundBlocked, true);
     assert.equal(result.human, 'ok');
-    assert.equal(result.report.calls, 2);
-    assert.deepEqual(result.report.groups.map(group => group.actor).sort(), ['BackgroundTest', 'HumanTest']);
+    assert.equal(result.report.calls, 1);
+    assert.deepEqual(result.report.groups.map(group => group.actor), ['HumanTest']);
 });
 
 test('budget reservations prevent concurrent calls from crossing the cap', () => {

@@ -21,6 +21,7 @@ import { Worker } from 'worker_threads';
 import { EventEmitter } from 'events';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import resourceLocks from '../core/training/GpuTrainingLock.cjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -114,6 +115,7 @@ export class BrainBridge extends EventEmitter {
 
             console.log('[BrainBridge] Starting BrainWorker thread...');
             this._worker = new Worker(workerPath, { workerData });
+            const workerThreadId = this._worker.threadId;
 
             // Timeout: if worker doesn't become ready in 120s, give up
             const startupTimeout = setTimeout(() => {
@@ -191,6 +193,8 @@ export class BrainBridge extends EventEmitter {
             });
 
             this._worker.on('exit', (code) => {
+                try { resourceLocks.releaseExitedWorkerLease(workerThreadId); }
+                catch (error) { console.warn('[BrainBridge] Resource ownership cleanup deferred:', error.message); }
                 this._useWorker = false;
                 this._workerStarting = false;
                 clearTimeout(startupTimeout);
@@ -223,6 +227,10 @@ export class BrainBridge extends EventEmitter {
         this._stats.totalCalls++;
         const startTime = Date.now();
         const routedContext = await this._resolveRouting(query, context);
+        const allowTools = routedContext.publicContextOnly !== true && routedContext.deliberationOnly !== true
+            && routedContext.forceMultiLobe !== true && routedContext.deepThinking !== true && !routedContext.isAgenticTask;
+        const offeredTools = new Set(allowTools && Array.isArray(routedContext.tools)
+            ? routedContext.tools.map(tool => tool.name || tool.function?.name).filter(Boolean) : []);
 
         let result;
         if (!this._useWorker || routedContext.largeCouncil === true) {
@@ -283,7 +291,7 @@ export class BrainBridge extends EventEmitter {
                     startTime,
                     onToken: callbacks.onToken || null,
                     onCouncilProgress: callbacks.onCouncilProgress || null,
-                    allowTools: routedContext.publicContextOnly !== true,
+                    allowTools, offeredTools, signal: routedContext.signal,
                     cleanup
                 });
 
@@ -305,17 +313,22 @@ export class BrainBridge extends EventEmitter {
         if (routedContext.publicContextOnly && result?.toolCall) {
             return { text: '', degraded: true, errorCode: 'PUBLIC_TOOL_CALL_BLOCKED' };
         }
-        if (result && result.toolCall && !routedContext.isAgenticTask && this._direct.toolRegistry) {
+        if ((routedContext.deliberationOnly === true || routedContext.forceMultiLobe === true || routedContext.deepThinking === true)
+            && (result?.toolCall || result?.tool_calls?.length)) {
+            return { text: '', degraded: true, errorCode: 'INFERENCE_DELIBERATION_TOOL_BLOCKED' };
+        }
+        if (result?.toolCall && !routedContext.isAgenticTask && !offeredTools.has(result.toolCall.tool)) {
+            return { text: '', degraded: true, errorCode: 'INFERENCE_UNOFFERED_TOOL_BLOCKED' };
+        }
+        const dispatcher = this._direct.toolDispatcher || this._direct.toolRegistry;
+        if (result && result.toolCall && !routedContext.isAgenticTask && dispatcher) {
             const toolCall = result.toolCall;
             console.log(`[BrainBridge] 🛠️ Tool execution triggered: ${toolCall.tool} (ID: ${this._msgId})`);
             
             try {
-                const toolOutput = await this._direct.toolRegistry.execute(toolCall.tool, toolCall.args, {
+                const toolOutput = await dispatcher.execute(toolCall.tool, toolCall.args, {
                     actor: 'BrainBridge',
-                    modelProvider: result?.provider || 'local',
-                    model: result?.model,
-                    localModel: result?.provider === 'local' || result?.provider === 'ollama',
-                    authorityTier: result?.provider === 'deepseek' ? 'frontier' : 'local'
+                    modelProvider: 'local', localModel: true, signal: routedContext.signal
                 });
                 const outputStr = JSON.stringify(toolOutput);
                 
@@ -328,6 +341,8 @@ export class BrainBridge extends EventEmitter {
                 // Follow-up reasoning with tool result
                 const followupContext = {
                     ...routedContext,
+                    tools: [],
+                    deliberationOnly: true,
                     history: [...(routedContext.history || [])],
                     recentLearnings: (routedContext.recentLearnings || '') + `\n\nTOOL OUTPUT (${toolCall.tool}):\n${outputStr}`,
                     // FORCE natural language for the follow-up
@@ -368,14 +383,16 @@ export class BrainBridge extends EventEmitter {
     // ── Proxy other QuadBrain methods ──────────────────────────
     async _executeWorkerTool(msg) {
         const request = this._pending.get(msg.requestId);
-        if (!request || request.allowTools !== true) {
+        if (!request || request.allowTools !== true || !request.offeredTools?.has(msg.tool) || request.signal?.aborted) {
             this._worker?.postMessage({ type: 'tool_result', callId: msg.callId, error: 'Tool request denied: no active authorized execution context' });
             return;
         }
         try {
-            const result = await this._direct.toolRegistry.execute(msg.tool, msg.args, {
-                actor: 'BrainBridgeWorker', modelProvider: msg.modelProvider || 'local',
-                localModel: true, authorityTier: 'local'
+            const dispatcher = this._direct.toolDispatcher || this._direct.toolRegistry;
+            const result = await dispatcher.execute(msg.tool, msg.args, {
+                actor: 'BrainBridgeWorker',
+                modelProvider: msg.modelProvider === 'deepseek' ? 'deepseek' : 'ollama',
+                model: msg.model, signal: request.signal
             });
             this._worker?.postMessage({ type: 'tool_result', callId: msg.callId, result });
         } catch {
@@ -400,6 +417,11 @@ export class BrainBridge extends EventEmitter {
             },
             localRollouts: { ...this._localRollouts }
         };
+    }
+
+    async getWorkerStatus() {
+        if (!this._useWorker) return null;
+        return this._requestWorker('status', {}, 5000);
     }
 
     // Delegate everything else to the direct brain
@@ -435,6 +457,13 @@ export class BrainBridge extends EventEmitter {
     async _resolveRouting(query, context = {}) {
         const valid = new Set(['LOGOS', 'AURORA', 'PROMETHEUS', 'THALAMUS']);
         const explicit = String(context.activeLobe || context.preferredBrain || context.brain || '').toUpperCase();
+        if (context.forceMultiLobe === true || context.deepThinking === true) {
+            // A preferred proposer is not permission to collapse deliberation.
+            return { ...context, deliberationOnly: true, tools: [], onToken: null, routingDecision: {
+                mode: 'multi_lobe', lobe: null, preferredLobe: valid.has(explicit) ? explicit : null,
+                method: 'explicit_deliberation', confidence: 1
+            } };
+        }
         if (valid.has(explicit)) {
             return this._applyLocalRollout(query, {
                 ...context,
@@ -482,7 +511,8 @@ export class BrainBridge extends EventEmitter {
         increment(this._stats.byProvider, result.provider || 'unknown');
         increment(this._stats.byLobe, result.brain || 'unknown');
         increment(this._stats.byModel, result.model || 'unknown');
-        const requested = context?.routingDecision?.lobe || context?.activeLobe;
+        const requested = context?.routingDecision?.mode === 'multi_lobe'
+            ? null : context?.routingDecision?.lobe || context?.activeLobe;
         if (requested && result.brain && requested !== result.brain) this._stats.routeMismatches++;
     }
 

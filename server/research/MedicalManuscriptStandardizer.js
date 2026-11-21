@@ -388,7 +388,9 @@ export class MedicalManuscriptStandardizer {
     const hasLimitations = Boolean(context.limitations || /limitation|uncertain|requires replication|not significant|abstract only|risk/i.test(rawText));
     const quality = this.scoreChecklist({ type, evidenceRows, claims, hasMethods, hasLimitations, hasSafety: true });
     const journalTarget = context.journalTarget || this.selectJournalTarget(type, quality, riskOfBias);
-    const reviewState = context.reviewState || this.determineReviewState(quality, citationIntegrity, riskOfBias);
+    const reviewState = !evidenceRows.length && citationIntegrity.status !== 'blocked_claims_present'
+      ? { state: 'needs_evidence', next: 'Attach evidence before assessing this draft.' }
+      : context.reviewState || this.determineReviewState(quality, citationIntegrity, riskOfBias);
     const figureTablePlan = context.figureTablePlan || this.generateFigureTablePlan({ type, evidenceRows, claims, riskOfBias, citationIntegrity });
     const title = context.title || 'SOMA MedLab Research Manuscript';
     const objective = context.objective || context.researchQuestion || context.mission?.researchQuestion || 'Evaluate a research-only biomedical hypothesis with transparent evidence boundaries.';
@@ -397,11 +399,9 @@ export class MedicalManuscriptStandardizer {
     const evidenceGrade = context.evidenceGrade || { overall: 'hypothesis only', labels: [] };
     const safetyReport = context.safetyReport || { firewallNotice: MEDICAL_FIREWALL_NOTICE, sanitized: false, flags: [] };
     const replicationPlan = context.replicationPlan || [];
-    const methods = context.methods || [
-      'Evidence sources were collected from available search metadata, PubMed/PMC records, extracted abstracts, open-access full text when available, and SOMA dry-lab simulation outputs.',
-      'Claims were separated from interpretation and labeled by evidence boundary.',
-      'No wet-lab experiment, clinical trial, patient intervention, diagnosis, treatment recommendation, or dosing protocol was performed.'
-    ].join(' ');
+    const methods = context.methods
+      ? `Reported methods (supplied with this draft): ${context.methods}`
+      : `No methods were supplied. This draft contains ${evidenceRows.length} evidence row(s); their presence does not establish how they were collected.`;
     const limitations = context.limitations || [
       'Search and extraction may be incomplete.',
       'Some sources may be abstract-only or metadata-only.',
@@ -427,13 +427,13 @@ export class MedicalManuscriptStandardizer {
       '',
       '## Structured Abstract',
       '',
-      `**Background:** SOMA identified a biomedical research question requiring cautious evidence mapping and explicit claim boundaries.`,
+      '**Background:** This draft distinguishes research hypotheses from supported findings.',
       '',
       `**Objective:** ${objective}`,
       '',
       `**Methods:** ${methods}`,
       '',
-      `**Results:** Evidence grade was classified as ${evidenceGrade.overall || 'hypothesis only'}. ${evidenceRows.length} evidence row(s) were available for this draft. ${claims.length} claim boundary item(s) were extracted.`,
+      `**Results:** Evidence grade: ${evidenceGrade.overall || 'hypothesis only'}. ${evidenceRows.length} evidence row(s) and ${claims.length} claim boundary item(s) are present in this draft.`,
       '',
       `**Limitations:** ${limitations.join(' ')}`,
       '',
@@ -525,7 +525,7 @@ export class MedicalManuscriptStandardizer {
       '',
       '## AI Assistance Disclosure',
       '',
-      'SOMA generated this research-only manuscript draft using automated literature triage, local reasoning, and rule-based manuscript checks. Human expert review is required before any external scientific use.',
+      'SOMA formatted the supplied material as a research-only draft. Human expert review is required before any external scientific use.',
       '',
       '## Reporting Checklist',
       '',

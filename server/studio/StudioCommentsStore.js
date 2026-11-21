@@ -105,6 +105,11 @@ class StudioCommentsStore {
     count(postId) {
         return this.list(postId).length;
     }
+
+    counts(postIds = []) {
+        const posts = this._load().posts;
+        return new Map(postIds.map(id => [id, (posts[id] || []).length]));
+    }
 }
 
 export default new StudioCommentsStore();

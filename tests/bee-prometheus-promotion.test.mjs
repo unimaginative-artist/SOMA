@@ -10,6 +10,7 @@ import { SomaBeeService } from '../server/trading/SomaBeeService.js';
 import { TradeLogger } from '../server/finance/TradeLogger.js';
 import { SimToLiveReconciler } from '../core/signals/generator/SimToLiveReconciler.js';
 import { selectExecutablePaperCandidate } from '../server/finance/PaperCandidateSelector.js';
+import { auditPaperTrades } from '../server/finance/TradeEvidenceScope.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'soma-bee-promotion-'));
 const marketLedgerPath = path.join(root, 'market-ledger.json');
@@ -89,7 +90,7 @@ test('shared tuning rejects unsafe values and retains defensive risk limits', ()
     assert.equal(tuner.getBeeAdjustments('bizzy').minConviction, 3);
 });
 
-test('engine applies tuned breakout, RSI, and ATR settings and logs exact SQLite trade ID', () => {
+test('engine applies tuned breakout, RSI, and ATR settings and logs exact SQLite trade ID', t => {
     const tuner = new BeeAutonomicTuner();
     tuner.loadState({ bizzy: { k1: 0.8, k2: 0.4, stopAtr: 2, targetAtr: 3 }, boozy: { rsiOversold: 24 } });
     const engine = new SomaBeeTradingEngine({
@@ -102,6 +103,7 @@ test('engine applies tuned breakout, RSI, and ATR settings and logs exact SQLite
     });
     const market = {
         instId: 'BTC-USDT-SWAP', price: 103, bid: 102, ask: 103,
+        candleTimeframe: '1H', quoteTimestamp: Date.now(),
         open24h: 100, high24h: 110, low24h: 90, atr_14: 2,
         larry_williams: { status: 'INSIDE_RANGE' }
     };
@@ -110,17 +112,25 @@ test('engine applies tuned breakout, RSI, and ATR settings and logs exact SQLite
     assert.equal(adjusted.larry_williams.sell_trigger, 92);
     assert.equal(engine.generateAlgorithmicFallback('bizzy', { larry_williams: { status: 'ABOVE_BUY_TRIGGER' } }).choice, 'LONG');
     assert.equal(engine.generateAlgorithmicFallback('boozy', { rsi_14: 27, bollinger: { percent_b: 0.5 } }).choice, 'HOLD');
-    const position = engine.openPosition('bizzy', 'LONG', market, 3, { confidence: 0.9 });
+    const position = engine.openPosition('bizzy', 'LONG', market, 3, { confidence: 0.9, isFallback: true });
     assert.ok(position?.tradeId);
     assert.equal(position.stopLoss, 99);
     assert.equal(position.takeProfit, 109);
-    const closed = engine.closePosition('bizzy', 109, 'TAKE_PROFIT');
+    const closed = engine.closePosition('bizzy', 109, 'TAKE_PROFIT', { bid: 109, ask: 110, quoteTimestamp: Date.now() });
     assert.ok(closed);
     const row = logger.db.prepare('SELECT * FROM trades WHERE id = ?').get(position.tradeId);
     assert.equal(row.strategy, 'beebots_bizzy');
     assert.equal(row.symbol, 'BTC-USD');
     assert.equal(row.status, 'closed');
-    assert.equal(row.pnl, closed.pnl);
+    assert.equal(Number(row.pnl.toFixed(2)), closed.pnl);
+    const audit = auditPaperTrades([row]);
+    assert.equal(audit.included.length, 1, JSON.stringify(audit.excluded));
+    const evidence = JSON.parse(row.paper_integrity_json);
+    assert.equal(evidence.pnlReconciliationStatus, 'reconciled');
+    assert.equal(evidence.stages.length, 11);
+    assert.equal(evidence.stages.at(-1).status, 'included');
+    t.diagnostic(JSON.stringify({ producer: 'beebots_paper', tradeId: row.id, orderId: row.order_id,
+        receiptId: evidence.stages.at(-1).id, stages: evidence.stages.length, status: evidence.pnlReconciliationStatus }));
     assert.ok(row.entry_fee > 0 && row.exit_fee > 0);
     assert.ok(row.modeled_execution_cost > 0);
     assert.ok(closed.pnl < closed.grossPnl);
@@ -196,14 +206,14 @@ test('promotion requires exact paper identity, real research validation, and pri
         marketLedgerPath, sharedParamsPath, tradeLogger: fakeLogger, simDaemon,
         performanceGuard: { evaluate: () => ({ allowed: true, reasons: [], action: 'allow', stats: {} }) }
     });
-    assert.equal(candidateBridge.getPromotionStatus().bees.bizzy.paperStats.trades, 99);
+    assert.equal(candidateBridge.getPromotionStatus().bees.bizzy.paperStats.trades, 0);
     paper[0].symbol = 'BTC-USD';
     assert.equal(candidateBridge.getPromotionStatus().bees.bizzy.liveEligible, false);
     simDaemon.readReport = () => ({ liveCandidates: [{ key: 'beebots_bizzy:BTC-USD', id: research.id }] });
     const ready = candidateBridge.getPromotionStatus().bees.bizzy;
     assert.equal(ready.researchReady, true);
-    assert.equal(ready.verdict.passed, true);
-    assert.equal(ready.liveEligible, true);
+    assert.equal(ready.verdict.passed, false);
+    assert.equal(ready.liveEligible, false);
     research.strategy.parameters = { k1: 0.75 };
     fs.writeFileSync(marketLedgerPath, JSON.stringify(entries));
     const parameterSync = candidateBridge.syncValidatedResearchParameters();
@@ -212,7 +222,7 @@ test('promotion requires exact paper identity, real research validation, and pri
     assert.equal(candidateBridge.loadSharedParameters().tuning.bizzy.k1, 0.75);
 });
 
-test('primary reconciler applies each BeeBot capital allocation to the drawdown gate', async () => {
+test('primary reconciler does not infer continuous equity from BeeBot allocation or legacy rows', async () => {
     const attribution_json = JSON.stringify({ source: 'soma_beebots', mode: 'paper', strategyId: 'beebots_bizzy' });
     const trades = Array.from({ length: 100 }, (_, i) => ({
         strategy: 'beebots_bizzy', symbol: 'BTC-USD', status: 'closed',
@@ -224,13 +234,14 @@ test('primary reconciler applies each BeeBot capital allocation to the drawdown 
         calibrationTracker: { observe() {}, discountFor: () => 1, summary: () => ({}), save() {} }
     });
     const report = await reconciler.runReconciliation();
-    const bee = report.quarantined.find(item => item.strategyId === 'beebots_bizzy');
+    const bee = report.paperQueue.find(item => item.strategyId === 'beebots_bizzy');
     assert.ok(bee);
-    assert.ok(bee.paper.maxDrawdownPct > 12);
+    assert.equal(bee.paper.maxDrawdownPct, null);
+    assert.equal(bee.paper.trades, 0);
     assert.equal(report.liveCandidates.some(item => item.strategyId === 'beebots_bizzy'), false);
 });
 
-test('validated research plus 100 tagged paper outcomes reaches human-review candidate tier', async () => {
+test('validated research plus 100 merely tagged outcomes cannot reach live review', async () => {
     const attribution_json = JSON.stringify({ source: 'soma_beebots', mode: 'paper', strategyId: 'beebots_bizzy' });
     const trades = Array.from({ length: 100 }, (_, i) => ({
         strategy: 'beebots_bizzy', symbol: 'BTC-USD', status: 'closed',
@@ -243,10 +254,8 @@ test('validated research plus 100 tagged paper outcomes reaches human-review can
     });
     const report = await reconciler.runReconciliation();
     const candidate = report.liveCandidates.find(item => item.strategyId === 'beebots_bizzy');
-    assert.ok(candidate);
-    assert.equal(candidate.paper.trades, 100);
-    assert.equal(candidate.live.requiresHumanApproval, true);
-    assert.equal(report.paperIncumbents.some(item => item.strategyId === 'beebots_bizzy'), true);
+    assert.equal(candidate, undefined);
+    assert.equal(report.paperIncumbents.some(item => item.strategyId === 'beebots_bizzy'), false);
 });
 
 test('OKX BeeBot research cannot be selected as an Alpaca executable paper canary', () => {

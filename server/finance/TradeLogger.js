@@ -15,22 +15,31 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import marketEvidenceStore from './MarketEvidenceStore.js';
+import { appendPaperStage, checkPaperChain, completeIdentity, describePaperFill, PAPER_PRODUCERS, readObject, reconcilePaperPnl, validPaperFee, validPaperFill } from './PaperTradeIntegrity.js';
+import { auditStoredPaperFees, PaperFillReceipts } from './PaperFillReceipts.js';
+import { auditPaperTrades, classifyPaperTrade } from './TradeEvidenceScope.js';
 
 class TradeLogger {
     constructor(dbPath = null, options = {}) {
+        const resolvedEnvPath = process.env.SOMA_TRADES_DB_PATH ? path.resolve(process.env.SOMA_TRADES_DB_PATH) : null;
         const dataDir = path.join(process.cwd(), 'data', 'trading');
-        if (!fs.existsSync(dataDir)) {
+        if (!dbPath && !resolvedEnvPath && !fs.existsSync(dataDir)) {
             fs.mkdirSync(dataDir, { recursive: true });
         }
 
-        this.dbPath = dbPath || path.join(dataDir, 'trades.db');
-        this.recordEvidence = options.recordEvidence !== false;
+        this.dbPath = dbPath || resolvedEnvPath || path.join(dataDir, 'trades.db');
+        this.recordEvidence = options.recordEvidence !== undefined
+            ? options.recordEvidence !== false
+            : !resolvedEnvPath;
+        const tolerance = Number(options.paperPnlTolerance ?? process.env.SOMA_PAPER_PNL_TOLERANCE ?? 0.0001);
+        this.paperPnlTolerance = Number.isFinite(tolerance) && tolerance >= 0 && tolerance <= 0.01 ? tolerance : 0.0001;
         this.db = null;
         this._stmts = {};
         this.telemetryRetention = {
-            lifecycleRows: Math.max(1000, Number(options.lifecycleRetentionRows || process.env.SOMA_TRADING_LIFECYCLE_ROWS || 100000)),
-            learningRows: Math.max(1000, Number(options.learningRetentionRows || process.env.SOMA_TRADING_LEARNING_ROWS || 50000))
+            lifecycleRows: Math.max(1000, Number(options.lifecycleRetentionRows || process.env.SOMA_TRADING_LIFECYCLE_ROWS || 25000)),
+            learningRows: Math.max(1000, Number(options.learningRetentionRows || process.env.SOMA_TRADING_LEARNING_ROWS || 10000))
         };
         this.telemetryDedupeWindowMs = Math.max(0, Number(options.telemetryDedupeWindowMs ?? 60000));
         this._telemetryFingerprints = new Map();
@@ -38,9 +47,36 @@ class TradeLogger {
     }
 
     /**
+     * Redirect this TradeLogger instance to an isolated SQLite database (used by tests).
+     */
+    useDatabasePath(nextDbPath, options = {}) {
+        const resolved = path.resolve(nextDbPath);
+        if (this.db && this.dbPath !== resolved) {
+            this.close();
+        }
+        const dir = path.dirname(resolved);
+        if (!fs.existsSync(dir)) {
+            fs.mkdirSync(dir, { recursive: true });
+        }
+        this.dbPath = resolved;
+        if (options.recordEvidence !== undefined) {
+            this.recordEvidence = options.recordEvidence !== false;
+        } else {
+            this.recordEvidence = false;
+        }
+        this._stmts = {};
+        this.initialize();
+        return this;
+    }
+
+    /**
      * Initialize database and create tables
      */
     initialize() {
+        const dbDir = path.dirname(this.dbPath);
+        if (!fs.existsSync(dbDir)) {
+            fs.mkdirSync(dbDir, { recursive: true });
+        }
         this.db = new Database(this.dbPath);
         this.db.pragma('journal_mode = WAL'); // Better concurrent read performance
         this.db.pragma('synchronous = NORMAL');
@@ -74,11 +110,17 @@ class TradeLogger {
                 exit_fee REAL DEFAULT 0,
                 modeled_execution_cost REAL DEFAULT 0,
                 modeled_funding_reserve REAL DEFAULT 0,
+                stop_loss REAL,
+                take_profit REAL,
+                trailing_stop_pct REAL,
+                max_hold_ms INTEGER,
+                mode TEXT,
+                broker TEXT,
                 created_at TEXT DEFAULT (datetime('now'))
             )
         `);
 
-        // Migration: add signal_scores_json to existing DBs
+        // Migration: add signal_scores_json and protective exit metadata to existing DBs
         try {
             this.db.exec(`ALTER TABLE trades ADD COLUMN signal_scores_json TEXT`);
         } catch { /* column already exists */ }
@@ -95,6 +137,16 @@ class TradeLogger {
         try { this.db.exec(`ALTER TABLE trades ADD COLUMN strategy_version TEXT`); } catch {}
         try { this.db.exec(`ALTER TABLE trades ADD COLUMN candidate_key TEXT`); } catch {}
         try { this.db.exec(`ALTER TABLE trades ADD COLUMN attribution_json TEXT`); } catch {}
+        if (!this.db.prepare('PRAGMA table_info(trades)').all().some(column => column.name === 'paper_integrity_json')) {
+            this.db.exec('ALTER TABLE trades ADD COLUMN paper_integrity_json TEXT');
+        }
+        try { this.db.exec(`ALTER TABLE trades ADD COLUMN stop_loss REAL`); } catch {}
+        try { this.db.exec(`ALTER TABLE trades ADD COLUMN take_profit REAL`); } catch {}
+        try { this.db.exec(`ALTER TABLE trades ADD COLUMN trailing_stop_pct REAL`); } catch {}
+        try { this.db.exec(`ALTER TABLE trades ADD COLUMN max_hold_ms INTEGER`); } catch {}
+        try { this.db.exec(`ALTER TABLE trades ADD COLUMN mode TEXT`); } catch {}
+        try { this.db.exec(`ALTER TABLE trades ADD COLUMN broker TEXT`); } catch {}
+        this.paperFills = new PaperFillReceipts(this.db);
 
         // Create daily snapshots table
         this.db.exec(`
@@ -111,6 +163,22 @@ class TradeLogger {
                 win_rate REAL,
                 created_at TEXT DEFAULT (datetime('now'))
             )
+        `);
+
+        // Create cumulative trade totals table for permanent metric retention
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS cumulative_trade_totals (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                archived_trades_count INTEGER DEFAULT 0,
+                archived_wins INTEGER DEFAULT 0,
+                archived_losses INTEGER DEFAULT 0,
+                archived_pnl REAL DEFAULT 0,
+                archived_profit REAL DEFAULT 0,
+                archived_loss REAL DEFAULT 0,
+                updated_at TEXT DEFAULT (datetime('now'))
+            );
+            INSERT OR IGNORE INTO cumulative_trade_totals (id, archived_trades_count, archived_wins, archived_losses, archived_pnl, archived_profit, archived_loss)
+            VALUES (1, 0, 0, 0, 0, 0, 0);
         `);
 
         // Create indexes
@@ -172,12 +240,22 @@ class TradeLogger {
 
         // Prepare statements for performance
         this._stmts.insertTrade = this.db.prepare(`
-            INSERT INTO trades (order_id, symbol, side, qty, entry_price, filled_price, expected_price, slippage_pct, strategy, strategy_version, candidate_key, attribution_json, regime, status, entry_time, signal_scores_json, entry_fee)
-            VALUES (@order_id, @symbol, @side, @qty, @entry_price, @filled_price, @expected_price, @slippage_pct, @strategy, @strategy_version, @candidate_key, @attribution_json, @regime, 'open', @entry_time, @signal_scores_json, @entry_fee)
+            INSERT INTO trades (order_id, symbol, side, qty, entry_price, filled_price, expected_price, slippage_pct, strategy, strategy_version, candidate_key, attribution_json, regime, status, entry_time, signal_scores_json, entry_fee, stop_loss, take_profit, trailing_stop_pct, max_hold_ms, mode, broker)
+            VALUES (@order_id, @symbol, @side, @qty, @entry_price, @filled_price, @expected_price, @slippage_pct, @strategy, @strategy_version, @candidate_key, @attribution_json, @regime, 'open', @entry_time, @signal_scores_json, @entry_fee, @stop_loss, @take_profit, @trailing_stop_pct, @max_hold_ms, @mode, @broker)
         `);
 
         this._stmts.updateSignalScores = this.db.prepare(`
             UPDATE trades SET signal_scores_json = @signal_scores_json WHERE id = @id AND signal_scores_json IS NULL
+        `);
+
+        this._stmts.updateTradeDca = this.db.prepare(`
+            UPDATE trades SET
+                qty = @qty,
+                entry_price = @entry_price,
+                filled_price = @filled_price,
+                entry_fee = @entry_fee,
+                attribution_json = COALESCE(@attribution_json, attribution_json)
+            WHERE id = @id AND status = 'open'
         `);
 
         this._stmts.closeTrade = this.db.prepare(`
@@ -220,10 +298,16 @@ class TradeLogger {
     /**
      * Log a trade entry
      */
-    logTradeEntry(trade) {
+    logTradeEntry(trade, { returnFillReceipt = false } = {}) {
         if (!this.db) return null;
 
-        const result = this._stmts.insertTrade.run({
+        const stopLoss = Number(trade.stopLoss ?? trade.stop_loss);
+        const takeProfit = Number(trade.takeProfit ?? trade.take_profit);
+        const trailingStopPct = Number(trade.trailingStopPct ?? trade.trailing_stop_pct);
+        const maxHoldMs = Number(trade.maxHoldMs ?? trade.maxPositionAgeMs ?? trade.max_hold_ms);
+
+        const observedEntry = Date.parse(trade.paperExecutionAt);
+        const entry = {
             order_id: trade.orderId || null,
             symbol: trade.symbol,
             side: trade.side,
@@ -237,14 +321,59 @@ class TradeLogger {
             candidate_key: trade.attribution?.candidateKey || trade.candidateKey || null,
             attribution_json: trade.attribution ? JSON.stringify(trade.attribution) : null,
             regime: trade.regime || null,
-            entry_time: new Date().toISOString(),
+            entry_time: trade.mode === 'paper' && Number.isFinite(observedEntry) && observedEntry <= Date.now()
+                ? new Date(observedEntry).toISOString() : new Date().toISOString(),
             signal_scores_json: trade.signalScores ? JSON.stringify(trade.signalScores) : null,
-            entry_fee: Number(trade.entryFee ?? trade.fee ?? 0) || 0
-        });
+            entry_fee: Number(trade.entryFee ?? trade.fee ?? 0) || 0,
+            stop_loss: Number.isFinite(stopLoss) && stopLoss > 0 ? stopLoss : null,
+            take_profit: Number.isFinite(takeProfit) && takeProfit > 0 ? takeProfit : null,
+            trailing_stop_pct: Number.isFinite(trailingStopPct) && trailingStopPct > 0 ? trailingStopPct : null,
+            max_hold_ms: Number.isFinite(maxHoldMs) && maxHoldMs > 0 ? Math.round(maxHoldMs) : null,
+            mode: trade.mode || null,
+            broker: trade.broker || null
+        };
+        const identity = trade.mode === 'paper' ? describePaperFill(entry.broker, trade.paperFill, 'entry') : null;
+        const outcome = this.db.transaction(() => {
+            const replay = identity && this.paperFills.repeat(identity);
+            if (replay) return { receipt: replay };
+            if (trade.mode === 'paper' && trade.paperFill && entry.order_id
+                && this.db.prepare('SELECT 1 FROM trades WHERE lower(trim(order_id)) = lower(trim(?)) LIMIT 1').get(entry.order_id)) return null;
+            const receipted = identity && validPaperFee(trade.paperFill) && validPaperFill(trade.paperFill, {
+                symbol: entry.symbol, side: entry.side, qty: entry.qty, price: entry.filled_price, fee: entry.entry_fee, orderId: entry.order_id
+            });
+            if (trade.mode === 'paper' && Object.hasOwn(PAPER_PRODUCERS, entry.broker)) {
+                entry.entry_fee = receipted ? trade.paperFill.fee : 0;
+            }
+            const result = this._stmts.insertTrade.run(entry);
+            let receipt = null;
+            if (trade.mode === 'paper' && trade.paperFill) {
+                const row = { ...entry, id: Number(result.lastInsertRowid), status: 'open' };
+                const stages = [];
+                const producer = Object.hasOwn(PAPER_PRODUCERS, row.broker) ? PAPER_PRODUCERS[row.broker] : null;
+                if (receipted) receipt = this.paperFills.apply(identity, { ...row, entry_fee: 0, exit_fee: 0 });
+                if (receipt && completeIdentity(row) && trade.paperAdmission?.source === producer.admission && trade.paperAdmission?.admitted === true) {
+                    const add = (stage, status, provenance) => appendPaperStage(stages, row, stage, status, row.entry_time, provenance);
+                    add('proposal', 'proposed', { source: row.broker, signalSource: trade.attribution.signalSource, signal: trade.paperAdmission.signal, sourceProposalId: trade.paperAdmission.sourceProposalId });
+                    add('approval', 'policy_not_human_approval', { source: producer.admission, decision: 'passed', checkedAt: trade.paperAdmission.checkedAt });
+                    add('admission', 'admitted', trade.paperAdmission);
+                    add('order', 'submitted_to_simulator', { orderId: trade.paperFill.orderId, requestedQty: trade.paperFill.requestedQty });
+                    add('fill', trade.paperFill.status, { fill: trade.paperFill, feeReceipt: receipt });
+                    add('position', 'opened', { qty: row.qty, entryPrice: row.filled_price });
+                }
+                this._storePaperIntegrity(result.lastInsertRowid, { version: 1, feeReceiptVersion: 1, mode: 'paper', source: 'internal_paper_simulator',
+                    incompleteReasons: [...(stages.length ? [] : ['entry_fill_admission_or_identity_missing']), ...(receipt ? [] : ['fee_receipt_missing'])],
+                    costTreatment: producer?.costs, pnlTolerance: this.paperPnlTolerance, stages });
+            }
+            return { result, receipt };
+        }).immediate();
+        if (!outcome) return null;
+        const { result, receipt } = outcome;
+        if (!result) return returnFillReceipt ? receipt : null;
+        const answer = returnFillReceipt ? receipt : result.lastInsertRowid;
 
         try {
-            if (!this.recordEvidence) return result.lastInsertRowid;
-            const evidenceType = trade.evidenceType || 'paper_trade';
+            if (!this.recordEvidence) return answer;
+            const evidenceType = trade.evidenceType || (trade.mode === 'paper' ? 'paper_trade' : 'manual_broker_order');
             marketEvidenceStore.append(evidenceType, {
                 tradeId: result.lastInsertRowid,
                 orderId: trade.orderId || null,
@@ -259,7 +388,7 @@ class TradeLogger {
                 strategy: trade.strategy || 'manual',
                 attribution: trade.attribution || null,
                 regime: trade.regime || null,
-                mode: trade.mode || (evidenceType === 'paper_trade' ? 'paper' : 'broker'),
+                mode: trade.mode || null,
                 broker: trade.broker || null,
                 status: 'open'
             }, {
@@ -272,86 +401,223 @@ class TradeLogger {
             // Evidence logging is auxiliary; trade persistence remains authoritative.
         }
 
-        return result.lastInsertRowid;
+        return answer;
+    }
+
+    /**
+     * Synchronize open trade row when a Smart DCA safety order (SO1/SO2) fills,
+     * keeping SQLite qty, blended VWAP entry_price, and cumulative entry_fee accurate.
+     */
+    updateTradeDcaFill(tradeIdOrSymbol, dcaUpdate = {}) {
+        if (!this.db || !this._stmts.updateTradeDca) return false;
+
+        const outcome = this.db.transaction(() => {
+            const bySymbol = typeof tradeIdOrSymbol === 'string' && isNaN(tradeIdOrSymbol);
+            const openTrade = bySymbol
+                ? this.db.prepare("SELECT * FROM trades WHERE symbol = ? AND status = 'open' ORDER BY id DESC LIMIT 1").get(tradeIdOrSymbol)
+                : tradeIdOrSymbol == null ? null : this.paperFills.findTrade.get(tradeIdOrSymbol);
+            if (!openTrade) return null;
+            const integrity = readObject(openTrade.paper_integrity_json);
+            const modern = openTrade.mode === 'paper' && (integrity.version === 1
+                || dcaUpdate.paperFill || Object.hasOwn(PAPER_PRODUCERS, openTrade.broker));
+            const f = dcaUpdate.paperFill;
+            const identity = modern && describePaperFill(openTrade.broker, f, 'add');
+            const replay = identity && this.paperFills.repeat(identity, openTrade);
+            if (replay) return { receipt: replay };
+            if (openTrade.status !== 'open') return null;
+            if (modern && (bySymbol || !identity || integrity.feeReceiptVersion !== 1 || !integrity.stages?.length
+                || !this.paperFills.covers(openTrade.id, integrity.stages)
+                || !validPaperFee(f) || !validPaperFill(f, {
+                    symbol: openTrade.symbol, side: openTrade.side, qty: f.filledQty, price: f.filledPrice, fee: f.fee
+                }))) {
+                this._storePaperIntegrity(openTrade.id, { ...integrity, incompleteReasons: [...new Set([
+                    ...(integrity.incompleteReasons ?? []), 'fee_receipt_missing'
+                ])] });
+                return null;
+            }
+            const receipt = modern ? this.paperFills.apply(identity, openTrade) : null;
+            const nextQty = modern ? openTrade.qty + f.filledQty : Number(dcaUpdate.qty ?? openTrade.qty);
+            const nextEntryPrice = modern ? (openTrade.filled_price * openTrade.qty + f.filledPrice * f.filledQty) / nextQty
+                : Number(dcaUpdate.entryPrice ?? openTrade.entry_price);
+            const nextFilledPrice = modern ? nextEntryPrice : Number(dcaUpdate.filledPrice ?? nextEntryPrice);
+            const nextEntryFee = receipt?.cumulativeEntryFeesAfter ?? (dcaUpdate.entryFee != null
+                ? Number(dcaUpdate.entryFee) : Number(openTrade.entry_fee || 0) + Number(dcaUpdate.addedFee || 0));
+            if (![nextQty, nextEntryPrice, nextEntryFee].every(Number.isFinite) || nextQty <= 0
+                || nextEntryFee < (openTrade.entry_fee ?? 0)) throw new Error('Invalid DCA fee or position update');
+            const attribution = readObject(openTrade.attribution_json);
+            const nextAttributionJson = modern ? JSON.stringify({
+                ...attribution, dcaSafetyOrdersFilled: integrity.stages.filter(stage => stage.stage === 'add_fill').length + 1
+            }) : dcaUpdate.attribution ? JSON.stringify(dcaUpdate.attribution) : openTrade.attribution_json ? JSON.stringify({
+                ...attribution, dcaSafetyOrdersFilled: dcaUpdate.safetyOrdersFilled ?? attribution.dcaSafetyOrdersFilled ?? 1
+            }) : null;
+            const update = this._stmts.updateTradeDca.run({
+                id: openTrade.id,
+                qty: nextQty,
+                entry_price: nextEntryPrice,
+                filled_price: nextFilledPrice,
+                entry_fee: nextEntryFee,
+                attribution_json: nextAttributionJson
+            });
+            if (update.changes !== 1) throw new Error('DCA update did not affect exactly one open trade');
+            if (receipt) {
+                const at = new Date().toISOString();
+                appendPaperStage(integrity.stages, openTrade, 'add_order', 'submitted_to_simulator', at, { orderId: f.orderId, requestedQty: f.requestedQty });
+                appendPaperStage(integrity.stages, openTrade, 'add_fill', f.status, at, { fill: f, feeReceipt: receipt });
+                appendPaperStage(integrity.stages, openTrade, 'position_update', 'averaged', at, { qty: nextQty, entryPrice: nextEntryPrice });
+                this._storePaperIntegrity(openTrade.id, integrity);
+            }
+            return { receipt, openTrade, nextQty, nextEntryPrice, nextEntryFee };
+        }).immediate();
+        if (!outcome) return false;
+        const { receipt, openTrade, nextQty, nextEntryPrice, nextEntryFee } = outcome;
+        if (!openTrade) return receipt;
+
+        try {
+            this.logLifecycleEvent({
+                lifecycleId: dcaUpdate.lifecycleId || null,
+                tradeId: openTrade.id,
+                orderId: openTrade.order_id || null,
+                symbol: openTrade.symbol,
+                stage: 'dca_safety_fill',
+                status: 'filled',
+                payload: {
+                    step: dcaUpdate.step || `SO${dcaUpdate.safetyOrdersFilled || 1}`,
+                    addedQty: dcaUpdate.addedQty ?? null,
+                    fillPrice: dcaUpdate.fillPrice ?? null,
+                    blendedEntryPrice: nextEntryPrice,
+                    totalQty: nextQty,
+                    cumulativeEntryFee: nextEntryFee
+                }
+            });
+        } catch {
+            // Auxiliary lifecycle log
+        }
+
+        return receipt ? { ...receipt, positionQty: nextQty, positionEntryPrice: nextEntryPrice } : true;
     }
 
     /**
      * Log a trade exit (close an open trade)
      */
-    logTradeExit(tradeIdOrSymbol, exitData) {
+    logTradeExit(tradeIdOrSymbol, exitData, { returnFillReceipt = false } = {}) {
         if (!this.db) return false;
+        const { changed, alreadyClosed, receipt, params } = this.db.transaction(
+            () => this._closeTradeInTransaction(tradeIdOrSymbol, exitData)
+        ).immediate();
+        if (returnFillReceipt && !changed) return receipt ?? null;
+        if (!changed) return alreadyClosed === true;
 
-        let tradeId = tradeIdOrSymbol;
-        let openTrade = null;
-
-        // If passed a symbol, find the most recent open trade for it
-        if (typeof tradeIdOrSymbol === 'string' && isNaN(tradeIdOrSymbol)) {
-            openTrade = this.db.prepare(
-                `SELECT id, entry_price, qty, side, entry_fee FROM trades WHERE symbol = ? AND status = 'open' ORDER BY id DESC LIMIT 1`
-            ).get(tradeIdOrSymbol);
-
-            if (!openTrade) {
-                console.warn(`[TradeLogger] No open trade found for ${tradeIdOrSymbol}`);
-                return false;
+        try {
+            if (this.recordEvidence) {
+                const closedTrade = this.paperFills.findTrade.get(params.id);
+                marketEvidenceStore.append('performance', {
+                    tradeId: params.id, orderId: closedTrade.order_id, symbol: closedTrade.symbol,
+                    strategy: closedTrade.strategy, exitPrice: params.exit_price, pnl: params.pnl,
+                    pnlPct: params.pnl_pct, exitFee: params.exit_fee, exitReason: params.exit_reason,
+                    status: 'closed', closedAt: params.exit_time
+                }, { source: 'TradeLogger', symbol: closedTrade.symbol, strategyId: closedTrade.strategy });
             }
-            tradeId = openTrade.id;
-        } else {
-            openTrade = this.db.prepare(
-                `SELECT id, entry_price, qty, side, entry_fee FROM trades WHERE id = ? AND status = 'open'`
-            ).get(tradeId);
-            if (!openTrade) {
-                return this.db.prepare(`SELECT status FROM trades WHERE id = ?`).get(tradeId)?.status === 'closed';
-            }
+        } catch {
+            // Non-blocking evidence mirror.
         }
+        return returnFillReceipt ? receipt : true;
+    }
 
-        // Numeric trade IDs are the normal runtime path, so fee-aware automatic
-        // calculation must work for both an ID and a symbol lookup.
-        if (openTrade && exitData.exitPrice && exitData.pnl == null) {
-            const multiplier = openTrade.side === 'buy' ? 1 : -1;
-            const entryFee = Number(openTrade.entry_fee || 0);
-            const exitFee = Number(exitData.exitFee ?? exitData.fee ?? 0) || 0;
-            exitData.pnl = (exitData.exitPrice - openTrade.entry_price) * openTrade.qty * multiplier - entryFee - exitFee;
-            exitData.pnlPct = exitData.pnl / (openTrade.entry_price * openTrade.qty);
-        }
+    _closeTradeInTransaction(tradeIdOrSymbol, exitData) {
+        const openTrade = typeof tradeIdOrSymbol === 'string' && isNaN(tradeIdOrSymbol)
+            ? this.db.prepare("SELECT * FROM trades WHERE order_id = ? ORDER BY (status = 'open') DESC, id DESC LIMIT 1").get(tradeIdOrSymbol)
+                ?? this.db.prepare("SELECT * FROM trades WHERE symbol = ? AND status = 'open' ORDER BY id DESC LIMIT 1").get(tradeIdOrSymbol)
+            : tradeIdOrSymbol == null ? null : this.paperFills.findTrade.get(tradeIdOrSymbol);
+        if (!openTrade) return {};
+        const tradeId = openTrade.id;
+        const paper = openTrade.mode === 'paper';
+        const fill = exitData.paperFill;
+        const identity = paper ? describePaperFill(openTrade.broker, fill, 'exit') : null;
+        const replay = identity && this.paperFills.repeat(identity, openTrade);
+        if (replay) return { receipt: replay, alreadyClosed: replay.action === 'duplicate_ignored' && openTrade.status === 'closed' };
+        if (openTrade.status !== 'open') return { alreadyClosed: openTrade.status === 'closed' && !fill };
 
-        const closedAt = new Date().toISOString();
-        const update = this._stmts.closeTrade.run({
+        const observedExit = Date.parse(exitData.paperExecutionAt);
+        const closedAt = paper && Number.isFinite(observedExit) && observedExit >= Date.parse(openTrade.entry_time)
+            && observedExit <= Date.now() ? new Date(observedExit).toISOString() : new Date().toISOString();
+        const reportedPnl = exitData.pnl ?? null;
+        const params = {
             id: tradeId,
             exit_price: exitData.exitPrice || 0,
-            pnl: exitData.pnl || 0,
+            pnl: reportedPnl || 0,
             pnl_pct: exitData.pnlPct || 0,
             exit_time: closedAt,
             exit_reason: exitData.reason || 'manual',
             exit_fee: Number(exitData.exitFee ?? exitData.fee ?? 0) || 0,
             modeled_execution_cost: Number(exitData.modeledExecutionCost ?? 0) || 0,
             modeled_funding_reserve: Number(exitData.modeledFundingReserve ?? 0) || 0
-        });
-        if (update.changes !== 1) return false;
-
-        try {
-            if (!this.recordEvidence) return true;
-            const closedTrade = this.db.prepare(`SELECT * FROM trades WHERE id = ?`).get(tradeId);
-            marketEvidenceStore.append('performance', {
-                tradeId,
-                orderId: closedTrade?.order_id || null,
-                symbol: closedTrade?.symbol || (typeof tradeIdOrSymbol === 'string' ? tradeIdOrSymbol : null),
-                strategy: closedTrade?.strategy || exitData.strategy || 'manual',
-                exitPrice: exitData.exitPrice || 0,
-                pnl: exitData.pnl || 0,
-                pnlPct: exitData.pnlPct || 0,
-                exitFee: Number(exitData.exitFee ?? exitData.fee ?? 0) || 0,
-                exitReason: exitData.reason || 'manual',
-                status: 'closed',
-                closedAt
-            }, {
-                source: 'TradeLogger',
-                symbol: closedTrade?.symbol || (typeof tradeIdOrSymbol === 'string' ? tradeIdOrSymbol : null),
-                strategyId: closedTrade?.strategy || exitData.strategy || 'manual'
-            });
-        } catch {
-            // Non-blocking evidence mirror.
+        };
+        const integrity = readObject(openTrade.paper_integrity_json);
+        const modern = paper && integrity.version === 1;
+        let receipt = null;
+        if (paper && (modern || Object.hasOwn(PAPER_PRODUCERS, openTrade.broker))) {
+            if (identity && validPaperFee(fill) && validPaperFill(fill, {
+                symbol: openTrade.symbol, side: openTrade.side === 'buy' ? 'sell' : 'buy',
+                qty: openTrade.qty, price: params.exit_price, fee: params.exit_fee
+            })) receipt = this.paperFills.apply(identity, openTrade);
+            params.exit_fee = receipt?.cumulativeExitFeesAfter ?? openTrade.exit_fee;
         }
-        return true;
+        if (paper && (!Number.isFinite(params.exit_fee) || params.exit_fee < (openTrade.exit_fee ?? 0))) {
+            throw new Error('Non-monotonic exit fee');
+        }
+        if (exitData.exitPrice && reportedPnl === null) {
+            const direction = openTrade.side === 'buy' ? 1 : -1;
+            params.pnl = (params.exit_price - openTrade.entry_price) * openTrade.qty * direction
+                - Number(openTrade.entry_fee || 0) - params.exit_fee;
+            params.pnl_pct = params.pnl / (openTrade.entry_price * openTrade.qty);
+        }
+
+        if (!paper) return { changed: this._stmts.closeTrade.run(params).changes === 1, params };
+        const row = { ...openTrade, ...params, status: 'closed' };
+        const accounting = reconcilePaperPnl(modern ? { ...row, paper_integrity_json: { ...integrity, reportedPnl } }
+            : { ...row, pnl: reportedPnl });
+        if (modern && Number.isFinite(accounting.calculatedPnl)) {
+            params.pnl = row.pnl = accounting.calculatedPnl;
+            params.pnl_pct = accounting.calculatedPnl / (row.filled_price * row.qty);
+        }
+        const saved = { ...integrity, ...accounting };
+        const duplicate = !!row.order_id && this.db.prepare(
+            'SELECT count(*) AS n FROM trades WHERE lower(trim(order_id)) = lower(trim(?))'
+        ).get(row.order_id).n > 1;
+        if (modern && saved.stages?.length && receipt) {
+            const add = (stage, status, provenance) => appendPaperStage(saved.stages, row, stage, status, closedAt, provenance);
+            add('exit_order', 'submitted_to_simulator', { orderId: fill.orderId, requestedQty: fill.requestedQty });
+            add('exit_fill', fill.status, { fill, feeReceipt: receipt });
+            add('close', 'closed', { reason: params.exit_reason });
+            add('pnl_calculation', accounting.pnlReconciliationStatus, accounting);
+            if (this.paperFills.covers(tradeId, saved.stages)
+                && checkPaperChain({ ...row, paper_integrity_json: saved }, saved.stages, { beforeInclusion: true })) {
+                const candidate = structuredClone(saved);
+                appendPaperStage(candidate.stages, row, 'ledger_inclusion', 'included', closedAt, { source: 'paper_evidence_policy' });
+                if (classifyPaperTrade({ ...row, paper_integrity_json: candidate }, { duplicate }).eligible) {
+                    saved.stages = candidate.stages;
+                }
+            }
+            if (saved.stages.at(-1).stage !== 'ledger_inclusion') add('ledger_inclusion', 'quarantined', { source: 'paper_evidence_policy' });
+        }
+        if (modern && !receipt) {
+            saved.incompleteReasons = [...(saved.incompleteReasons || []), 'exit_fill_receipt_missing'];
+        }
+        const result = this._stmts.closeTrade.run(params);
+        if (result.changes !== 1) throw new Error('Paper close did not affect exactly one open trade');
+        const decision = classifyPaperTrade({ ...row, paper_integrity_json: saved }, { duplicate });
+        saved.ledgerEligibility = decision.eligible ? 'included' : 'quarantined';
+        saved.rejectionReasons = decision.reasons;
+        this._storePaperIntegrity(tradeId, saved);
+        return { changed: true, receipt, params };
+    }
+
+    closeTrade(tradeIdOrSymbol, exitData = {}) {
+        return this.logTradeExit(tradeIdOrSymbol, exitData);
+    }
+
+    _storePaperIntegrity(id, evidence) {
+        this.db.prepare('UPDATE trades SET paper_integrity_json = ? WHERE id = ?').run(JSON.stringify(evidence), id);
     }
 
     /**
@@ -401,7 +667,7 @@ class TradeLogger {
         }
 
         query += ` ORDER BY exit_time ASC`;
-        return this.db.prepare(query).all(...params);
+        return auditStoredPaperFees(this.db.prepare(query).all(...params), this.paperFills.covers);
     }
 
     /**
@@ -418,12 +684,18 @@ class TradeLogger {
      */
     reconcileStaleOpenTrades({ activeOrderIds = [], maxAgeMs = 12 * 60 * 60 * 1000, now = Date.now() } = {}) {
         if (!this.db) return { reconciled: [], retained: [] };
-        const active = new Set(activeOrderIds.map(String));
+        const guardianIds = typeof global.SOMA_PAPER_GUARDIAN?.getActiveOrderIds === 'function'
+            ? global.SOMA_PAPER_GUARDIAN.getActiveOrderIds()
+            : [];
+        const active = new Set([...activeOrderIds, ...guardianIds].map(String));
         const reconciled = [];
         const retained = [];
         for (const trade of this.getOpenTrades()) {
+            const hasGuardianTargets = (Number(trade.stop_loss) > 0 || Number(trade.take_profit) > 0)
+                && (trade.mode || 'paper') === 'paper'
+                && Boolean(global.SOMA_PAPER_GUARDIAN?.isRunning);
             const ageMs = now - new Date(trade.entry_time || trade.created_at || 0).getTime();
-            if (active.has(String(trade.order_id || '')) || !Number.isFinite(ageMs) || ageMs < maxAgeMs) {
+            if (active.has(String(trade.order_id || '')) || hasGuardianTargets || !Number.isFinite(ageMs) || ageMs < maxAgeMs) {
                 retained.push(trade.id);
                 continue;
             }
@@ -438,13 +710,105 @@ class TradeLogger {
     }
 
     /**
+     * Atomically move synthetic unit-test / smoke-test fixture rows out of the
+     * authoritative `trades` ledger into `quarantined_test_trades` for audit preservation.
+     */
+    quarantineSyntheticTrades({ dryRun = false, reason = 'unit_test_ledger_pollution_oct2026' } = {}) {
+        if (!this.db) this.initialize();
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS quarantined_test_trades (
+                quarantined_at TEXT NOT NULL,
+                quarantine_reason TEXT NOT NULL,
+                original_id INTEGER PRIMARY KEY,
+                row_json TEXT NOT NULL
+            )
+        `);
+
+        const candidates = this.db.prepare(`
+            SELECT * FROM trades
+            WHERE exit_reason IN ('TEST_RESET', 'TEST_CLEANUP')
+               OR LOWER(COALESCE(strategy, '')) = 'test'
+               OR order_id LIKE 'partial_test_%'
+               OR order_id LIKE 'loss_trade_%'
+               OR order_id LIKE 'port_%'
+               OR order_id LIKE 'held_%'
+               OR order_id LIKE 'test_entry_%'
+               OR order_id LIKE 'test_exit_%'
+               OR (order_id LIKE 'mb_order_%' AND entry_time >= '2026-10-27' AND entry_time < '2026-10-29')
+               OR (order_id LIKE 'pos_%' AND broker IS NULL AND COALESCE(entry_fee, 0) = 0 AND COALESCE(exit_fee, 0) = 0)
+               OR (symbol = 'BTC-USD' AND entry_price < 1000 AND broker = 'autonomous_paper')
+            ORDER BY id ASC
+        `).all();
+
+        const closedPnl = candidates
+            .filter(r => r.status === 'closed')
+            .reduce((sum, r) => sum + Number(r.pnl || 0), 0);
+
+        if (dryRun || candidates.length === 0) {
+            return {
+                dryRun: Boolean(dryRun),
+                quarantinedCount: candidates.length,
+                quarantinedClosedPnl: Number(closedPnl.toFixed(4)),
+                ids: candidates.map(r => r.id)
+            };
+        }
+
+        const nowIso = new Date().toISOString();
+        const insertQuarantine = this.db.prepare(`
+            INSERT OR REPLACE INTO quarantined_test_trades (quarantined_at, quarantine_reason, original_id, row_json)
+            VALUES (@quarantined_at, @quarantine_reason, @original_id, @row_json)
+        `);
+        const hasPaperFills = this.db.prepare(
+            "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('paper_fills', 'paper_fill_fees', 'paper_fill_actions')"
+        ).get().n === 3;
+        const selectFills = hasPaperFills ? this.db.prepare('SELECT * FROM paper_fills WHERE trade_id = ?') : null;
+        const deleteFillActions = hasPaperFills ? this.db.prepare('DELETE FROM paper_fill_actions WHERE fill_id IN (SELECT fill_id FROM paper_fills WHERE trade_id = ?)') : null;
+        const deleteFillFees = hasPaperFills ? this.db.prepare('DELETE FROM paper_fill_fees WHERE fill_id IN (SELECT fill_id FROM paper_fills WHERE trade_id = ?)') : null;
+        const deleteFills = hasPaperFills ? this.db.prepare('DELETE FROM paper_fills WHERE trade_id = ?') : null;
+        const deleteTrade = this.db.prepare(`DELETE FROM trades WHERE id = ?`);
+
+        const runQuarantine = this.db.transaction((rows) => {
+            for (const row of rows) {
+                const fills = selectFills ? selectFills.all(row.id) : [];
+                insertQuarantine.run({
+                    quarantined_at: nowIso,
+                    quarantine_reason: reason,
+                    original_id: row.id,
+                    row_json: JSON.stringify(fills.length ? { ...row, _paperFills: fills } : row)
+                });
+                if (hasPaperFills) {
+                    deleteFillActions.run(row.id);
+                    deleteFillFees.run(row.id);
+                    deleteFills.run(row.id);
+                }
+                deleteTrade.run(row.id);
+            }
+        });
+
+        runQuarantine(candidates);
+        return {
+            dryRun: false,
+            quarantinedCount: candidates.length,
+            quarantinedClosedPnl: Number(closedPnl.toFixed(4)),
+            ids: candidates.map(r => r.id)
+        };
+    }
+
+    /**
      * Get aggregate stats
      */
     getStats(days = null, { since = null } = {}) {
         if (!this.db) return this._emptyStats();
 
+        let archived = { archived_trades_count: 0, archived_wins: 0, archived_losses: 0, archived_pnl: 0, archived_profit: 0, archived_loss: 0 };
+        try {
+            if (days === null && since === null) {
+                archived = this.db.prepare('SELECT * FROM cumulative_trade_totals WHERE id = 1').get() || archived;
+            }
+        } catch {}
+
         const trades = this.getClosedTrades(days, { since });
-        if (trades.length === 0) return this._emptyStats();
+        if (trades.length === 0 && (archived.archived_trades_count || 0) === 0) return this._emptyStats();
 
         const wins = trades.filter(t => t.pnl > 0);
         const losses = trades.filter(t => t.pnl <= 0);
@@ -452,17 +816,24 @@ class TradeLogger {
         const totalProfit = wins.reduce((sum, t) => sum + t.pnl, 0);
         const totalLoss = losses.reduce((sum, t) => sum + Math.abs(t.pnl), 0);
 
+        const totalTradesCount = trades.length + (archived.archived_trades_count || 0);
+        const totalWinsCount = wins.length + (archived.archived_wins || 0);
+        const totalLossesCount = losses.length + (archived.archived_losses || 0);
+        const combinedPnl = totalPnl + (archived.archived_pnl || 0);
+        const combinedProfit = totalProfit + (archived.archived_profit || 0);
+        const combinedLoss = totalLoss + (archived.archived_loss || 0);
+
         return {
-            totalTrades: trades.length,
-            wins: wins.length,
-            losses: losses.length,
-            winRate: trades.length > 0 ? (wins.length / trades.length * 100) : 0,
-            totalPnl,
-            totalProfit,
-            totalLoss,
-            avgWin: wins.length > 0 ? totalProfit / wins.length : 0,
-            avgLoss: losses.length > 0 ? totalLoss / losses.length : 0,
-            profitFactor: totalLoss > 0 ? totalProfit / totalLoss : totalProfit > 0 ? Infinity : 0,
+            totalTrades: totalTradesCount,
+            wins: totalWinsCount,
+            losses: totalLossesCount,
+            winRate: totalTradesCount > 0 ? (totalWinsCount / totalTradesCount * 100) : 0,
+            totalPnl: combinedPnl,
+            totalProfit: combinedProfit,
+            totalLoss: combinedLoss,
+            avgWin: totalWinsCount > 0 ? combinedProfit / totalWinsCount : 0,
+            avgLoss: totalLossesCount > 0 ? combinedLoss / totalLossesCount : 0,
+            profitFactor: combinedLoss > 0 ? combinedProfit / combinedLoss : combinedProfit > 0 ? Infinity : 0,
             largestWin: wins.length > 0 ? Math.max(...wins.map(t => t.pnl)) : 0,
             largestLoss: losses.length > 0 ? Math.min(...losses.map(t => t.pnl)) : 0,
             avgSlippage: trades.filter(t => t.slippage_pct != null).length > 0
@@ -474,8 +845,40 @@ class TradeLogger {
     /**
      * Get stats by strategy
      */
-    getStatsByStrategy() {
+    getStatsByStrategy({ auditedOnly = false } = {}) {
         if (!this.db) return [];
+        if (auditedOnly) {
+            const included = auditPaperTrades(this.getClosedTrades(null)).included;
+            const grouped = new Map();
+            for (const row of included) {
+                const key = row.strategy || 'unknown';
+                let agg = grouped.get(key);
+                if (!agg) {
+                    agg = { strategy: key, total_trades: 0, wins: 0, losses: 0, sumPnl: 0, sumWin: 0, sumLoss: 0 };
+                    grouped.set(key, agg);
+                }
+                const pnl = Number(row.pnl || 0);
+                agg.total_trades += 1;
+                agg.sumPnl += pnl;
+                if (pnl > 0) {
+                    agg.wins += 1;
+                    agg.sumWin += pnl;
+                } else {
+                    agg.losses += 1;
+                    agg.sumLoss += pnl;
+                }
+            }
+            return Array.from(grouped.values()).map(g => ({
+                strategy: g.strategy,
+                total_trades: g.total_trades,
+                wins: g.wins,
+                losses: g.losses,
+                total_pnl: Number(g.sumPnl.toFixed(2)),
+                avg_pnl: Number((g.sumPnl / g.total_trades).toFixed(2)),
+                avg_win: g.wins > 0 ? Number((g.sumWin / g.wins).toFixed(2)) : null,
+                avg_loss: g.losses > 0 ? Number((g.sumLoss / g.losses).toFixed(2)) : null
+            })).sort((a, b) => b.total_pnl - a.total_pnl);
+        }
 
         return this.db.prepare(`
             SELECT
@@ -653,8 +1056,37 @@ class TradeLogger {
     }
 
     /** Keep the audit ledger replayable without allowing heartbeat noise to grow forever. */
-    maintainTelemetry({ force = false } = {}) {
+    maintainTelemetry({ force = false, vacuum = false } = {}) {
         if (!this.db) return { lifecycleDeleted: 0, learningDeleted: 0 };
+        const archiveDir = path.join(path.dirname(this.dbPath), 'archive');
+
+        // Pre-prune archival: save lifecycle events into gzipped monthly files before deletion
+        try {
+            const cutoffRow = this.db.prepare(
+                `SELECT id, created_at FROM trade_lifecycle_events ORDER BY id DESC LIMIT 1 OFFSET ?`
+            ).get(this.telemetryRetention.lifecycleRows - 1);
+            if (cutoffRow && cutoffRow.id > 0) {
+                const oldRows = this.db.prepare(
+                    `SELECT * FROM trade_lifecycle_events WHERE id < ? ORDER BY id ASC LIMIT 25000`
+                ).all(cutoffRow.id);
+                if (oldRows.length > 0) {
+                    if (!fs.existsSync(archiveDir)) fs.mkdirSync(archiveDir, { recursive: true });
+                    const monthMap = new Map();
+                    for (const r of oldRows) {
+                        const m = (r.created_at || '').slice(0, 7) || 'legacy';
+                        if (!monthMap.has(m)) monthMap.set(m, []);
+                        monthMap.get(m).push(JSON.stringify(r));
+                    }
+                    for (const [m, lines] of monthMap.entries()) {
+                        const gz = zlib.gzipSync(Buffer.from(lines.join('\n') + '\n', 'utf8'));
+                        fs.appendFileSync(path.join(archiveDir, `lifecycle-${m}.jsonl.gz`), gz);
+                    }
+                }
+            }
+        } catch (e) {
+            console.warn('[TradeLogger] Telemetry archival notice:', e.message);
+        }
+
         const prune = this.db.transaction(() => {
             const beforeLifecycle = this.db.prepare('SELECT COUNT(*) AS count FROM trade_lifecycle_events').get().count;
             const beforeLearning = this.db.prepare('SELECT COUNT(*) AS count FROM learning_events').get().count;
@@ -669,6 +1101,9 @@ class TradeLogger {
         const result = prune();
         this.db.pragma('optimize');
         if (force) this.db.pragma('wal_checkpoint(TRUNCATE)');
+        if (vacuum) {
+            try { this.db.exec('VACUUM'); } catch {}
+        }
         return result;
     }
 

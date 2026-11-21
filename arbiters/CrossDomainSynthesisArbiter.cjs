@@ -528,14 +528,15 @@ ${evidence}`;
             evidence: insight.evidence,
         }).catch(() => {});
 
-        messageBroker.publish('curiosity:stimulate', {
-            topic: insight.hypothesis || insight.synthesis,
-            source: 'CrossDomainSynthesisArbiter',
-            strength: Math.max(0.35, insight.confidence || 0.5),
-            evidence: insight.evidence,
-        }).catch(() => {});
-
         const selfImprovementSignal = /\b(arbiter|loader|memory|redis|sqlite|vector|latency|deadlock|loop|verification|self-mod|self modification|capability|routing|test|sandbox|code)\b/i.test(text);
+        if (selfImprovementSignal) {
+            messageBroker.publish('curiosity:stimulate', {
+                topic: insight.hypothesis || insight.synthesis,
+                source: 'CrossDomainSynthesisArbiter',
+                strength: Math.max(0.35, insight.confidence || 0.5),
+                evidence: insight.evidence,
+            }).catch(() => {});
+        }
         if (selfImprovementSignal && insight.confidence >= 0.55) {
             const opportunity = {
                 type: 'cross_domain_self_improvement_opportunity',
@@ -577,8 +578,20 @@ ${evidence}`;
         }
     }
 
+    shouldYieldCompute() {
+        return Boolean(
+            global.__SOMA_CHAT_ACTIVE
+            || Date.now() < Number(global.__SOMA_CHAT_RESERVED_UNTIL || 0)
+            || global.__SOMA_ASI_CYCLE_ACTIVE
+            || globalThis.__somaCuriosityMind?._busy
+        );
+    }
+
     async runSynthesisCycle(options = {}) {
         if (this.running) return { ok: false, skipped: true, reason: 'already_running' };
+        if (!options.force && this.shouldYieldCompute()) {
+            return { ok: false, skipped: true, reason: 'deferred_for_higher_priority_compute' };
+        }
         this.running = true;
         this.stats.cycles++;
         const startedAt = Date.now();

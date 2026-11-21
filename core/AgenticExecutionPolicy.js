@@ -1,6 +1,9 @@
+import path from 'node:path';
+
 const INSPECTION_TOOLS = new Set([
-    'read_file', 'search_code', 'list_files', 'system_search', 'web_fetch',
-    'github_search', 'memory_recall', 'computer_read', 'computer_search', 'computer_list'
+    'read_file', 'search_code', 'list_files', 'find_files', 'system_search', 'web_fetch',
+    'github_search', 'memory_recall', 'computer_read', 'computer_search', 'computer_list', 'computer_roots',
+    'list_arbiters', 'inspect_arbiter', 'audit_arbiters', 'arbiter_loader_health'
 ]);
 
 const ARTIFACT_TOOLS = new Set([
@@ -22,11 +25,18 @@ function stable(value) {
 
 export function inspectionSignature(tool, args = {}) {
     if (!INSPECTION_TOOLS.has(tool)) return null;
-    const normalized = { ...(args || {}) };
+    const canonicalPath = value => {
+        const text = String(value || '.').replace(/\\/g, '/');
+        return (path.win32.isAbsolute(text) ? path.win32.normalize(text) : path.resolve(text)).replace(/\\/g, '/').toLowerCase();
+    };
+    const normalized = tool === 'list_files'
+        ? { directory: canonicalPath(args.directory), filter: String(args.filter || '') }
+        : { ...(args || {}) };
+    if (['search_code', 'find_files'].includes(tool)) normalized.directory = canonicalPath(normalized.directory);
     if (tool === 'read_file') {
         const start = Math.max(1, Number(normalized.startLine || 1));
         const end = Math.max(start, Number(normalized.endLine || (start + Number(normalized.maxLines || 500) - 1)));
-        normalized.path = String(normalized.path || '').replace(/\\/g, '/').toLowerCase();
+        normalized.path = canonicalPath(normalized.path);
         // Range buckets catch repeated/overlapping reads without blocking a
         // legitimate move to a different part of a large file.
         normalized.rangeBucket = `${Math.floor((start - 1) / 100)}:${Math.floor((end - 1) / 100)}`;
@@ -56,7 +66,7 @@ export function repeatedInspectionCount(observations = [], tool, args = {}) {
 }
 
 export function successfulToolObservation(observation = {}) {
-    return Boolean(observation?.tool && !observation?.result?.error && observation?.outcome?.ok !== false);
+    return Boolean(observation?.tool && !observation?.result?.error && observation?.result?.success !== false && observation?.outcome?.ok !== false);
 }
 
 export function evidenceProgress(observations = [], { completionEvidence = null } = {}) {

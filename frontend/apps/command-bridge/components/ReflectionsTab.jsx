@@ -1,3 +1,4 @@
+import StoryEditorialPanel from './StoryEditorialPanel';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Sparkles, Search, Plus, Send, Trash2,
@@ -2257,6 +2258,7 @@ const ReflectionsTab = ({ mode = 'full', onClose, context, onSendToSoma }) => {
                       </div>
                     )}
 
+                    <StoryEditorialPanel editorial={storyStatus?.editorial} />
                     {storyStatus?.currentStory && (
                       <div className="rounded-xl border border-fuchsia-500/15 bg-fuchsia-500/[0.045] p-4">
                         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
@@ -2272,9 +2274,10 @@ const ReflectionsTab = ({ mode = 'full', onClose, context, onSendToSoma }) => {
                             <button
                               type="button"
                               onClick={() => handleStoryExport('full-chapter')}
+                              disabled={true}
                               className="inline-flex items-center justify-center gap-2 rounded-lg border border-amber-400/25 bg-amber-400/10 px-3 py-2 text-xs font-bold text-amber-100 transition-all hover:bg-amber-400/20">
                               <Sparkles className="h-3.5 w-3.5" />
-                              Full Chapter
+                              Legacy drafting paused
                             </button>
                             <button
                               type="button"

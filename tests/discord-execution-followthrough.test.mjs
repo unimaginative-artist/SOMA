@@ -30,6 +30,7 @@ test('Discord simple inspection uses an isolated read-only host while the main e
         forkReadOnlyInspection() {
             forked = true;
             return { execute: async goal => ({ state: 'completed', verification: { passed: true },
+                evidence: ['inspection-receipt'],
                 summary: `Listed ${goal.description}`, toolsUsed: ['list_files', 'record_observation'], iterations: 2 }) };
         }
     } };
@@ -49,6 +50,7 @@ test('Discord MAX architecture analysis uses an isolated MAX-root inspection whi
             return { execute: async function(goal) {
                 observedRoot = this.inspectionRoot;
                 return { state: 'completed', verification: { passed: true },
+                    evidence: ['max-inspection-receipt'],
                     summary: `Inspected ${goal.description}`, toolsUsed: ['list_files', 'record_observation'] };
             } };
         }
@@ -133,7 +135,9 @@ test('persistent engineering and trading intake cannot bypass missing-file prefl
     const { arbiter, msg, goals, replies } = harness();
     for (const input of ['Fix fictional-trading-strategy.js for trading', 'Update fictional-trading-strategy.js to use Prometheus for trading']) {
         assert.equal((await arbiter._handleAdminOperationalAction(msg, input)).handled, true);
-        assert.match(replies.at(-1), /haven't queued/);
+        const reply = replies.at(-1);
+        const content = typeof reply === 'string' ? reply : reply?.content;
+        assert.match(content, /haven't queued/);
     }
     assert.equal(goals.length, 0);
 });

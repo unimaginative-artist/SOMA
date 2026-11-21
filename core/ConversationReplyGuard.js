@@ -1,4 +1,5 @@
 import { evaluateDiscordReply } from '../server/discord/DiscordReplyQuality.js';
+import { GOVERNED_AURORA_REPLY } from './aurora/ReplyAuthority.js';
 
 // The user explicitly asked for a short answer, or asked a plain yes/no question. Judging
 // those as "substantive" rejected correct one-word replies as "underdeveloped" and replaced
@@ -15,12 +16,14 @@ export function assessConversationReply(message, reply) {
 
 export function polishConversationReply(message, reply) {
     let text = String(reply || '').trim();
-    // Drop only stock closing questions and canned assistant sign-offs, not genuine clarifying questions or substantive content.
+    // Drop only stock closing questions, canned assistant sign-offs, and trailing decorative emoji stamps.
     text = text.replace(/\s+How does (?:that|it) sound(?: to you| for the project)?\?\s*$/i, '').trim();
     text = text.replace(/\s*(?:(?:And\s+)?don['’]t hesitate to reach out[^\n]*|I['’]m here to help whenever you['’]re ready[^\n]*|Let me know if you need any further adjustments[^\n]*|Let me know if there are any specific aspects you['’]d like me to[^\n]*)\s*$/i, '').trim();
     if (/^(?:actually|correction|i meant|use .+ from now on)/i.test(String(message).trim())) {
         text = text.replace(/\s+How['’]s the project coming along\?[\s\S]*$/i, '').trim();
     }
+    text = text.replace(/([.!?])[ \t]+(?:[\p{Extended_Pictographic}\uFE0F\u200D]{1,4}[ \t]*)+$/u, '$1').trim();
+    text = text.replace(/[ \t]+[\p{Extended_Pictographic}\uFE0F\u200D]{2,}[ \t]*$/u, '').trim();
     return text;
 }
 
@@ -33,6 +36,12 @@ export function privateConversationBoundary(message, actor) {
 }
 
 export async function guardConversationReply({ message, result, retry }) {
+    // The scoped Aurora workflow already validated/reviewed its output or returned
+    // a precise clarification/failure. A generic chat retry must not replace it.
+    if(result?.[GOVERNED_AURORA_REPLY]===true)return {...result,conversationQuality:{
+        acceptable:result.success===true||result.needsClarification===true,
+        issues:result.success||result.needsClarification?[]:result.validation?.issues||[result.error||'aurora_response_rejected'],
+        source:'governed_aurora_workflow'}};
     const raw = value => String(value?.text || value?.response || '');
     const polished = value => { const text = polishConversationReply(message, raw(value)); return { ...value, text, response: text }; };
     // Executor/specialist receipts have their own authoritative rendering, not a chat rewrite.

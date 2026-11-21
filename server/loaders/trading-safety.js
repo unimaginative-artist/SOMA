@@ -12,6 +12,7 @@
 import { RiskManager } from '../../arbiters/RiskManager.js';
 import TradingGuardrails from '../../server/finance/TradingGuardrails.js';
 import PositionGuardian from '../../server/finance/PositionGuardian.js';
+import PaperPositionGuardian from '../../server/finance/PaperPositionGuardian.js';
 import alpacaService from '../../server/finance/AlpacaService.js';
 import tradeLogger from '../../server/finance/TradeLogger.js';
 import simulationLearningEngine from '../../server/finance/SimulationLearningEngine.js';
@@ -77,7 +78,22 @@ export async function loadTradingSafety(system) {
         }
 
         // Start the guardian loop
+        if (!alpacaService.isConnected) {
+            await alpacaService.initialize().catch(err => {
+                console.warn('[TradingSafety] Alpaca auto-init warning:', err.message);
+            });
+        }
         guardian.start();
+
+        // 4b. Paper Position Guardian (server-side SL/TP/trailing/max-hold for SQLite paper positions)
+        const paperGuardian = new PaperPositionGuardian({
+            alpacaService,
+            riskManager,
+            guardrails,
+            tradeLogger
+        });
+        global.SOMA_PAPER_GUARDIAN = paperGuardian;
+        paperGuardian.start();
 
         // Listen for RiskManager events
         riskManager.on('risk:trading_halted', (data) => {
@@ -104,7 +120,10 @@ export async function loadTradingSafety(system) {
         // Start the market regime detector (tracks 5 regimes per symbol for regime-conditioned UCB1)
         // Dash format matches what AutonomousTrader passes to getRegime(symbol);
         // slash-format keys silently fell back to the SPY anchor regime.
-        const REGIME_WATCHLIST = ['SPY', 'QQQ', 'AAPL', 'BTC-USD', 'ETH-USD', 'SOL-USD'];
+        const REGIME_WATCHLIST = [
+            'SPY', 'QQQ', 'AAPL', 'GLD', 'TLT', 'IBIT',
+            'BTC-USD', 'ETH-USD', 'SOL-USD', 'AVAX-USD', 'LINK-USD', 'LTC-USD'
+        ];
         marketRegimeDetector.start(REGIME_WATCHLIST);
 
         // Start sim-to-live reconciliation: sim nominates, paper validates, live stays human-gated.
@@ -122,6 +141,9 @@ export async function loadTradingSafety(system) {
         // 12. BeeBots Autonomous Trading Engine (Bizzy BTC, Boozy ETH, Breezy SOL)
         const beeService = new SomaBeeService();
         system.beeService = beeService;
+        beeService.startAutoProofGated({ bootDelayMs: 60_000 }).catch((err) => {
+            console.warn('[TradingSafety] BeeBots auto-proof-gated startup warning:', err.message);
+        });
 
         // A/B framework initializes on import (no separate start needed)
 
@@ -130,6 +152,7 @@ export async function loadTradingSafety(system) {
             riskManager,
             guardrails,
             guardian,
+            paperGuardian,
             tradeLogger,
             alpacaService,
             simulationLearningEngine,
@@ -149,6 +172,7 @@ export async function loadTradingSafety(system) {
         console.log('      Trade Logger active (SQLite at data/trading/trades.db)');
         console.log('      Mission Control Runtime active (market lab learning, paper/live gates, audit journal)');
         console.log('      Position Guardian running (5s polling, stop/TP enforcement)');
+        console.log('      Paper Position Guardian running (10s polling, SQLite SL/TP/trailing/max-hold exits)');
         console.log('      Simulation Learning Engine active (5min cycle, adaptive parameters)');
         console.log('      Retraining Pipeline active (every 100 trades: learn → evaluate promotion)');
         console.log('      Drift Detector active (15min Sharpe watchdog, defensive mode on 20% drop)');
@@ -160,6 +184,7 @@ export async function loadTradingSafety(system) {
             riskManager,
             guardrails,
             guardian,
+            paperGuardian,
             tradeLogger,
             simulationLearningEngine,
             missionControlRuntime,

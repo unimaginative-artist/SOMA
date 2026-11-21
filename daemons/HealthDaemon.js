@@ -15,7 +15,7 @@ export class HealthDaemon extends BaseDaemon {
             ...config,
             interval: config.intervalMs || 30000 // 30 seconds default
         });
-        this.dbPath = path.join(process.cwd(), 'soma-memory.db');
+        this.dbPath = process.env.SOMA_MEMORY_DB_PATH || path.join(process.cwd(), 'SOMA', 'soma-memory.db');
     }
 
     async tick() {

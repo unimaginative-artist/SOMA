@@ -538,7 +538,7 @@ export class UniversalLearningPipeline extends EventEmitter {
       const lesson = defaultLearningSpine.recordInteractionOutcome(interaction);
       this.stats.totalDistilledLessons = (this.stats.totalDistilledLessons || 0) + 1;
       this.emit('distilled_lesson', lesson);
-      if (this.messageBroker?.publish && (lesson.trainingValue || 0) >= 0.65) {
+      if (lesson.verified === true && this.messageBroker?.publish && (lesson.trainingValue || 0) >= 0.65) {
         this.messageBroker.publish('insight.generated', {
           insight: `${lesson.signal} ${lesson.lesson}`,
           content: `${lesson.signal}\n\nLesson: ${lesson.lesson}\nNext step: ${lesson.nextStep}`,

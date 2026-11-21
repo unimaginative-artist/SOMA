@@ -22,7 +22,36 @@ export class VirtualShell {
     ];
   }
 
-  async execute(command, timeout = 10000) {
+  async execute(command, optionsOrTimeout = 10000) {
+    const options = typeof optionsOrTimeout === 'object' && optionsOrTimeout !== null
+      ? optionsOrTimeout
+      : { timeout: Number(optionsOrTimeout) || 10000 };
+    const timeout = options.timeout || 10000;
+    const sandboxRoot = options.sandboxRoot ? path.resolve(options.sandboxRoot) : null;
+
+    if (sandboxRoot) {
+      if (options.cwd) {
+        const resolvedCwd = path.resolve(options.cwd);
+        const rel = path.relative(sandboxRoot, resolvedCwd);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) {
+          return {
+            stdout: '',
+            stderr: 'SECURITY VIOLATION: Execution directory outside authorized sandbox.',
+            exitCode: 1,
+            cwd: this.cwd
+          };
+        }
+        this.cwd = resolvedCwd;
+      } else {
+        const rel = path.relative(sandboxRoot, this.cwd);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) {
+          this.cwd = sandboxRoot;
+        }
+      }
+    } else if (options.cwd) {
+      this.cwd = path.resolve(options.cwd);
+    }
+
     // 1. Safety Check
     if (this.blacklist.some(bad => command.includes(bad))) {
         return { 
@@ -38,7 +67,7 @@ export class VirtualShell {
     let finalResult = { stdout: '', stderr: '', exitCode: 0, cwd: this.cwd };
 
     for (const sub of subCommands) {
-        const result = await this._executeSingle(sub, timeout);
+        const result = await this._executeSingle(sub, timeout, sandboxRoot);
         finalResult.stdout += (finalResult.stdout ? '\n' : '') + result.stdout;
         finalResult.stderr += (finalResult.stderr ? '\n' : '') + result.stderr;
         finalResult.exitCode = result.exitCode;
@@ -51,7 +80,7 @@ export class VirtualShell {
     return finalResult;
   }
 
-  async _executeSingle(command, timeout = 10000) {
+  async _executeSingle(command, timeout = 10000, sandboxRoot = null) {
     return new Promise((resolve) => {
       const start = Date.now();
       let output = '';
@@ -61,6 +90,17 @@ export class VirtualShell {
       if (command.startsWith('cd ')) {
         const target = command.substring(3).trim().replace(/[\\\/]/g, path.sep);
         const newPath = path.resolve(this.cwd, target);
+        if (sandboxRoot) {
+          const rel = path.relative(sandboxRoot, newPath);
+          if (rel.startsWith('..') || path.isAbsolute(rel)) {
+            return resolve({
+              stdout: '',
+              stderr: 'SECURITY VIOLATION: Directory navigation outside authorized project sandbox is forbidden.',
+              exitCode: 1,
+              cwd: this.cwd
+            });
+          }
+        }
         console.log(`[VirtualShell] Changing directory: ${this.cwd} -> ${newPath}`);
         this.cwd = newPath;
         this.history.push({ command, output: '', cwd: this.cwd, exitCode: 0 });
@@ -71,6 +111,7 @@ export class VirtualShell {
       const proc = spawn(command, {
         cwd: this.cwd,
         shell: true,
+        windowsHide: true,
         timeout
       });
 

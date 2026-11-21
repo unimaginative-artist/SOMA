@@ -125,6 +125,8 @@ test('Studio identity contract enforces sessions through pairing and revocation'
 });
 
 test('Studio social contract shares authenticated post and comment state', async () => {
+    const anonymousFeedStream = await request('/feed/events');
+    assert.equal(anonymousFeedStream.response.status, 401);
     const owner = await request('/identity/register', {
         method: 'POST',
         deviceId: 'dev-social-owner',
@@ -132,6 +134,16 @@ test('Studio social contract shares authenticated post and comment state', async
     });
     assert.equal(owner.response.status, 200);
     const ownerToken = owner.data.token;
+    const streamAbort = new AbortController();
+    const stream = await fetch(base + '/feed/events', {
+        signal: streamAbort.signal,
+        headers: { authorization: `Bearer ${ownerToken}`, 'x-studio-device-id': 'dev-social-owner' },
+    });
+    assert.equal(stream.status, 200);
+    assert.match(stream.headers.get('content-type') || '', /text\/event-stream/);
+    const streamReader = stream.body.getReader();
+    const connected = await streamReader.read();
+    assert.match(new TextDecoder().decode(connected.value), /"type":"connected"/);
     await request('/verification/attestation', {
         method: 'POST',
         headers: { 'x-studio-verification-secret': 'contract-verification-secret' },
@@ -146,6 +158,16 @@ test('Studio social contract shares authenticated post and comment state', async
     assert.equal(created.data.post.authorId, owner.data.user.userId);
     assert.equal(created.data.post.authorName, 'Social Owner');
     assert.equal(created.data.post.canEdit, true);
+    const eventTimeout = setTimeout(() => streamAbort.abort(), 3000);
+    try {
+        const update = await streamReader.read();
+        const eventText = new TextDecoder().decode(update.value);
+        assert.match(eventText, /"type":"changed"/);
+        assert.equal(eventText.includes('Canonical first post'), false, 'stream must not leak raw post content');
+    } finally {
+        clearTimeout(eventTimeout);
+        streamAbort.abort();
+    }
     const postId = created.data.post.id;
 
     const liked = await request(`/feed/${postId}/like`, {
@@ -433,4 +455,49 @@ test('Studio social contract shares authenticated post and comment state', async
     assert.equal(removed.response.status, 200);
     const orphanedComments = await request(`/posts/${postId}/comments`, { token: ownerToken, deviceId: 'dev-social-owner' });
     assert.equal(orphanedComments.response.status, 404);
+
+    // Reverse the client direction: the second device authors, the first reads
+    // and comments, and both records must exist in the durable stores.
+    const reversePost = await request('/feed', {
+        method: 'POST', token: other.data.token, deviceId: 'dev-social-other',
+        body: { text: 'Reverse-direction contract post' },
+    });
+    assert.equal(reversePost.response.status, 201);
+    const reverseId = reversePost.data.post.id;
+    const ownerView = await request('/feed?limit=20', { token: ownerToken, deviceId: 'dev-social-owner' });
+    assert.equal(ownerView.data.posts.some(post => post.id === reverseId), true);
+    const reverseComment = await request(`/posts/${reverseId}/comments`, {
+        method: 'POST', token: ownerToken, deviceId: 'dev-social-owner',
+        body: { text: 'Reply from the first device' },
+    });
+    assert.equal(reverseComment.response.status, 200);
+    const otherView = await request(`/posts/${reverseId}/comments`, { token: other.data.token, deviceId: 'dev-social-other' });
+    assert.equal(otherView.data.comments.some(comment => comment.text === 'Reply from the first device'), true);
+    const persistedFeed = JSON.parse(fs.readFileSync(path.join(tempRoot, 'SOMA', 'studio-feed.json'), 'utf8'));
+    const persistedComments = JSON.parse(fs.readFileSync(path.join(tempRoot, 'SOMA', 'studio-comments.json'), 'utf8'));
+    assert.equal(persistedFeed.posts.some(post => post.id === reverseId), true);
+    assert.equal(persistedComments.posts[reverseId].some(comment => comment.text === 'Reply from the first device'), true);
+
+    const reverseEdit = await request(`/feed/${reverseId}`, {
+        method: 'PATCH', token: other.data.token, deviceId: 'dev-social-other',
+        body: { text: 'Reverse-direction post edited' },
+    });
+    assert.equal(reverseEdit.response.status, 200);
+    assert.equal(reverseEdit.data.post.text, 'Reverse-direction post edited');
+    const forbiddenReverseDelete = await request(`/feed/${reverseId}`, {
+        method: 'DELETE', token: ownerToken, deviceId: 'dev-social-owner', body: {},
+    });
+    assert.equal(forbiddenReverseDelete.response.status, 403);
+    const reverseCommentDelete = await request(`/posts/${reverseId}/comments/${reverseComment.data.comment.id}`, {
+        method: 'DELETE', token: ownerToken, deviceId: 'dev-social-owner', body: {},
+    });
+    assert.equal(reverseCommentDelete.response.status, 200);
+    const afterCommentDelete = await request(`/posts/${reverseId}/comments`, { token: other.data.token, deviceId: 'dev-social-other' });
+    assert.equal(afterCommentDelete.data.comments.length, 0);
+    const reverseDelete = await request(`/feed/${reverseId}`, {
+        method: 'DELETE', token: other.data.token, deviceId: 'dev-social-other', body: {},
+    });
+    assert.equal(reverseDelete.response.status, 200);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tempRoot, 'SOMA', 'studio-feed.json'), 'utf8')).posts.some(post => post.id === reverseId), false);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tempRoot, 'SOMA', 'studio-comments.json'), 'utf8')).posts[reverseId], undefined);
 });

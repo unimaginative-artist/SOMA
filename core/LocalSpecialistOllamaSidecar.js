@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const SPECIALIST_ENDPOINT = process.env.SOMA_SPECIALIST_OLLAMA_ENDPOINT || 'http://127.0.0.1:11436';
-const SPECIALIST_MODEL = process.env.SOMA_DISCORD_SPECIALIST_MODEL || 'soma-logos:v2';
+const SPECIALIST_MODEL = process.env.SOMA_DISCORD_SPECIALIST_MODEL || process.env.SOMA_CODER_MODEL || 'qwen2.5-coder:7b';
+const SPECIALIST_KEEP_ALIVE = '5m';
 let readinessPromise = null;
 
 function ollamaExecutable() {
@@ -41,9 +42,11 @@ export function ensureLocalSpecialistOllamaSidecar() {
                     OLLAMA_HOST: SPECIALIST_ENDPOINT.replace(/^https?:\/\//, ''),
                     OLLAMA_MAX_LOADED_MODELS: '1',
                     OLLAMA_NUM_PARALLEL: '1',
-                    OLLAMA_KEEP_ALIVE: '-1'
+                    OLLAMA_KEEP_ALIVE: SPECIALIST_KEEP_ALIVE
                 },
-                detached: true,
+                // On win32, detached:true sets DETACHED_PROCESS which overrides windowsHide:true
+                // and causes ollama.exe child runners to pop visible Windows Terminal windows.
+                detached: process.platform !== 'win32',
                 stdio: 'ignore',
                 windowsHide: true
             });
@@ -55,7 +58,7 @@ export function ensureLocalSpecialistOllamaSidecar() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 model: SPECIALIST_MODEL,
-                prompt: 'Reply OK.', stream: false, keep_alive: -1,
+                prompt: 'Reply OK.', stream: false, keep_alive: SPECIALIST_KEEP_ALIVE,
                 options: { num_predict: 1, temperature: 0 }
             }),
             signal: AbortSignal.timeout(180_000)

@@ -1,3 +1,4 @@
+import StoryEditorialPanel from './StoryEditorialPanel';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
@@ -705,6 +706,7 @@ const SocialModule = ({ isConnected }) => {
                   </span>
                 )}
               </div>
+              <StoryEditorialPanel editorial={storyStatus?.editorial} />
               {story ? (
                 <div className="rounded-lg border border-white/10 bg-black/25 p-4">
                   <div className="mb-3 flex items-start justify-between gap-3">
@@ -748,11 +750,11 @@ const SocialModule = ({ isConnected }) => {
                 <button
                   type="button"
                   onClick={() => runStoryAction('full-chapter')}
-                  disabled={!story}
+                  disabled={true}
                   className="inline-flex items-center justify-center gap-2 rounded-lg border border-amber-400/25 bg-amber-400/10 px-4 py-2 text-sm font-bold text-amber-100 hover:bg-amber-400/20 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Sparkles className="h-4 w-4" />
-                  Full Chapter
+                  Legacy drafting paused
                 </button>
                 <button
                   type="button"

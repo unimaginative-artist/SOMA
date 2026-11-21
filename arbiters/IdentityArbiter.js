@@ -82,6 +82,10 @@ export class IdentityArbiter extends BaseArbiterV4 {
      * Register a persona metadata into the active map and lobe index
      */
     registerPersona(name, metadata) {
+        const previous = this.personas.get(name);
+        if (previous?.editable === false) return;
+        const previousLobe = previous?.lobe || previous?.domain;
+        if (previous) this.lobeIndex.get(previousLobe || 'GENERAL')?.delete(name);
         this.personas.set(name, metadata);
         
         // Index by Lobe (Expertise)
@@ -98,8 +102,10 @@ export class IdentityArbiter extends BaseArbiterV4 {
     updatePersona(name, updates = {}) {
         if (!this.personas.has(name)) throw new Error(`Persona not found: ${name}`);
         const current = this.personas.get(name);
+        if (current.editable === false) throw new Error('Reviewed personas are not editable');
         const next = { ...current, ...updates };
         this.personas.set(name, next);
+        if (this.activePersona?.name === name) this.activePersona = { ...next, name };
         return next;
     }
 

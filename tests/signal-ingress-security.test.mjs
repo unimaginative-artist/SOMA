@@ -7,6 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { createSignalRouter } from '../server/finance/SignedSignalRouter.js';
 import { signSignal, signJournalRead } from '../server/finance/SignalIngressProtocol.js';
+import { TradeLogger } from '../server/finance/TradeLogger.js';
+import { PaperPositionGuardian } from '../server/finance/PaperPositionGuardian.js';
+import { PaperExecutionSimulator } from '../server/finance/PaperExecutionSimulator.js';
+import { auditPaperTrades } from '../server/finance/TradeEvidenceScope.js';
+import { ClusterTradingSentinel } from '../scripts/trading/ClusterTradingSentinel.js';
 
 const SECRET = 'test-only-signal-secret-longer-than-32-bytes';
 
@@ -150,4 +155,49 @@ test('signed BUY under stopped intent leaves a durable observation receipt and n
             assert.equal(f.trades.length, 0);
         } finally { await new Promise(resolve => server.close(resolve)); }
     } finally { await f.close(); }
+});
+
+test('signed RSI HTTP ingress and the paper guardian persist an eligible round trip; legacy signals do not', async t => {
+    const prefix = path.join(os.tmpdir(), 'soma-signed-rsi-');
+    const root = fs.mkdtempSync(prefix);
+    const logger = new TradeLogger(path.join(root, 'trades.db'), { recordEvidence: false });
+    const simulator = new PaperExecutionSimulator({ rejectProbability: 0 });
+    const f = await fixture({ tradeLogger: logger, paperSimulator: simulator });
+    try {
+        const host = new URL(f.url).host;
+        const sentinel = new ClusterTradingSentinel({ primaryHost: host, localFallbackHost: host, signalSecret: SECRET, token: 'fixture-only' });
+        sentinel.ledgerFile = path.join(root, 'sender-ledger.json');
+        const dispatch = await sentinel.dispatchSignal({ symbol: 'ETH-USDT-SWAP', signal: 'BUY', currentPrice: 2500,
+            rsi: 29, atr: 10, divergence: 'BULLISH', confidence: 0.85 });
+        assert.equal(dispatch.receipt?.decision, 'PAPER_EXECUTE', JSON.stringify(dispatch));
+        const identity = JSON.parse(fs.readFileSync(sentinel.ledgerFile, 'utf8')).at(-1).strategyIdentity;
+        for (const [key, body] of [
+            ['legacy-rsi', payload()],
+            ['live-flag-rsi', payload({ mode: 'live', strategyIdentity: identity })]
+        ]) {
+            const ack = await post(f.url, body, key).then(response => response.json());
+            assert.equal(ack.decision, 'PAPER_EXECUTE', JSON.stringify(ack));
+        }
+        const guardian = new PaperPositionGuardian({ tradeLogger: logger, simulator, riskGateway: null, defaultMaxHoldMs: 1000,
+            quoteFetcher: async () => ({ price: 2550, mid: 2550, bid: 2549, ask: 2551, source: 'fixture' }) });
+        const exits = await guardian.evaluateNow({ now: Date.now() + 2000 });
+        assert.equal(exits.closed.length, 3);
+        assert.ok(exits.closed.every(row => row.reason === 'PAPER_MAX_HOLD_EXPIRED'));
+        const audit = auditPaperTrades(logger.getClosedTrades());
+        assert.equal(audit.included.length, 1, JSON.stringify(audit.excluded));
+        const record = JSON.parse(audit.included[0].paper_integrity_json);
+        assert.equal(record.stages.length, 11);
+        assert.equal(record.pnlReconciliationStatus, 'reconciled');
+        assert.equal(record.stages[0].parameterHash, identity.parameterHash);
+        assert.equal(record.stages.find(stage => stage.stage === 'admission').provenance.source, 'SignedSignalGuardrails');
+        assert.equal(audit.counts.legacy_excluded, 2);
+        assert.equal(audit.counts.conflicting_mode_rejected, 1);
+        t.diagnostic(JSON.stringify({ producer: 'isolated_paper_sandbox', tradeId: audit.included[0].id, orderId: audit.included[0].order_id,
+            receiptId: record.stages.at(-1).id, stages: record.stages.length, status: record.pnlReconciliationStatus }));
+    } finally {
+        await f.close();
+        logger.close();
+        assert.ok(path.resolve(root).startsWith(prefix));
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 });

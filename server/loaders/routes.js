@@ -11,6 +11,8 @@ const { AgencyProvingGround } = require('../../core/AgencyProvingGround.cjs');
 const workLedger = require('../../core/AutonomousWorkLedger.cjs');
 import { ContentExtractor } from '../utils/ContentExtractor.js';
 import { requireEnterpriseAuth, requireSelfModificationOperatorAuth } from '../loaders/authMiddleware.js';
+import { isArbiterLifecycleTool } from '../../core/ArbiterToolbelt.js';
+import { createIdentityPersonaRoutes } from '../routes/identityPersonaRoutes.js';
 import { listArtifacts, recordArtifact } from '../context/ArtifactRegistry.js';
 import { buildSomaContext } from '../context/SomaContextKernel.js';
 import { verifyClaims } from '../context/ClaimVerifier.js';
@@ -47,14 +49,19 @@ import arbiteriumRoutes from '../../server/routes/arbiteriumRoutes.js';
 import knowledgeRoutes from '../../server/routes/knowledgeRoutes.js';
 import researchRoutes from '../../server/routes/researchRoutes.js';
 import handleExecuteRoute, { authorizeExecution, handleGetJobRoute, handleListJobsRoute } from '../routes/executeRoute.js';
+import { classifyPageRequest, executePageRequest, readCompletedEvidence, unreceiptedWebClaim, excerpt } from '../research/VerifiedPageFetch.js';
 import somaRoutes from '../../server/routes/somaRoutes.js';
 import notificationRoutes from '../../server/routes/notificationRoutes.js';
 import riskGatewayRoutes from '../../server/routes/riskGatewayRoutes.js';
 import perceptionRoutes from '../../server/routes/perceptionRoutes.js';
+import createTabletopRoutes from '../../server/routes/tabletopRoutes.js';
+import createCampaignRoutes from '../../server/routes/campaignRoutes.js';
+import createPersonalContinuityRoutes from '../../server/routes/personalContinuityRoutes.js';
 import createAxisRoutes from '../../server/routes/axisRoutes.js';
 import createProjectRoutes from '../../server/routes/projectRoutes.js';
 import createCommunityRoutes from '../../server/routes/communityRoutes.js';
 import createSocialRoutes from '../../server/routes/socialRoutes.js';
+import createAuroraRoutes from '../../server/routes/auroraRoutes.js';
 import createMaintenanceRoutes from '../../server/routes/maintenanceRoutes.js';
 import createWorkspaceRoutes from '../../server/routes/workspaceRoutes.js';
 import createStudioRoutes from '../../server/routes/studioRoutes.js';
@@ -348,89 +355,6 @@ export async function loadRoutes(app, system) {
             `- Standards: ${(manifest.standards || []).join(', ') || 'none declared'}\n` +
             `Use this expertise to structure the answer. If the question requires evidence or validation, say what evidence would be needed.\n` +
             `[/ACTIVE EXPERTISE]\n`;
-    };
-
-    const buildActionCapabilityContext = () => {
-        const tools = system.toolRegistry?.getToolsManifest?.() || [];
-        const toolNames = new Set(tools.map(tool => tool.name));
-        const hasComputerControl = !!system.computerControl;
-        const hasAgenticExecutor = !!system.agenticExecutor;
-        const hasVision = !!(system.visionArbiter || system.visionProcessing || system.visionDaemon);
-
-        const actionTools = tools
-            .filter(tool => [
-                'computer_control',
-                'autonomous_computer_use',
-                'vision_scan',
-                'screen_capture',
-                'detect_objects',
-                'vision_analyze',
-                'browser',
-                'browse_objective',
-                'terminal_exec',
-                'shell_exec'
-            ].includes(tool.name))
-            .slice(0, 12);
-
-        if (!hasComputerControl && actionTools.length === 0 && !hasAgenticExecutor) return '';
-
-        return `\n[ACTION CAPABILITIES - LIVE]\n` +
-            `- ComputerControlArbiter: ${hasComputerControl ? 'available' : 'not loaded'}\n` +
-            `- Vision/desktop perception: ${hasVision ? 'available' : 'not loaded'}\n` +
-            `- Agentic executor: ${hasAgenticExecutor ? 'available' : 'not loaded'}\n` +
-            `- Tool registry action tools: ${actionTools.map(tool => tool.name).join(', ') || 'none'}\n` +
-            `- Browser automation uses Puppeteer through ComputerControlArbiter when available.\n` +
-            `- Desktop actions can include screen capture, mouse movement, clicking, typing, and browser navigation when the corresponding tools are live.\n` +
-            `- You must not claim you cannot control the computer if ComputerControlArbiter or computer_control tools are available. Instead explain the real scope and safety limits.\n` +
-            `- Ask for explicit confirmation before destructive, private, financial, credential, external-posting, or broad filesystem actions.\n` +
-            `- If the user asks you to actually perform a tool action, emit a single JSON tool request exactly like {"tool":"computer_control","args":{"actionType":"browser","params":{"action":"launch"}}} or {"tool":"computer_control","args":{"actionType":"click","params":{"x":100,"y":200}}}.\n` +
-            `- For browser work, prefer {"tool":"computer_control","args":{"actionType":"browser","params":{"action":"launch|goto|click|type|screenshot|extract_text","url":"https://...","selector":"...","text":"..."}}}.\n` +
-            `- For complex visual UI work, use {"tool":"autonomous_computer_use","args":{"taskDescription":"..."}}.\n` +
-            `[/ACTION CAPABILITIES]\n`;
-    };
-
-    const extractJsonToolCall = (text = '') => {
-        const toolIndex = text.indexOf('"tool"');
-        if (toolIndex === -1) return null;
-
-        const start = text.lastIndexOf('{', toolIndex);
-        if (start === -1) return null;
-
-        let depth = 0;
-        let inString = false;
-        let escaped = false;
-
-        for (let i = start; i < text.length; i++) {
-            const ch = text[i];
-            if (escaped) {
-                escaped = false;
-                continue;
-            }
-            if (ch === '\\') {
-                escaped = true;
-                continue;
-            }
-            if (ch === '"') {
-                inString = !inString;
-                continue;
-            }
-            if (inString) continue;
-
-            if (ch === '{') depth++;
-            if (ch === '}') {
-                depth--;
-                if (depth === 0) {
-                    try {
-                        const parsed = JSON.parse(text.slice(start, i + 1));
-                        return parsed?.tool ? parsed : null;
-                    } catch {
-                        return null;
-                    }
-                }
-            }
-        }
-
-        return null;
     };
 
     const checkReady = (req, res, next) => {
@@ -754,7 +678,6 @@ export async function loadRoutes(app, system) {
                 } catch (e) {}
             }
 
-            const actionCapabilityContext = buildActionCapabilityContext();
             let somaKernelContext = '';
             try {
                 const kernel = await Promise.race([
@@ -768,7 +691,7 @@ export async function loadRoutes(app, system) {
             } catch {}
 
             // 4. Reasoning
-            const finalPrompt = `${personaContext}${awarenessContext}${actionCapabilityContext}${expertiseContext}${memoryContext}${somaKernelContext}\n${query}`;
+            const finalPrompt = `${personaContext}${awarenessContext}${expertiseContext}${memoryContext}${somaKernelContext}\n${query}`;
             console.log(`[ReasonRoute] ðŸ§  Calling Brain (${brain.name}) with prompt length: ${finalPrompt.length}`);
             
             const result = await brain.reason(finalPrompt, {
@@ -776,7 +699,9 @@ export async function loadRoutes(app, system) {
                 temperature: 0.4,
                 quickResponse: true, // Voice queries need fast conversational responses
                 rawMessage: query,
-                ...(reqContext || {})
+                ...(reqContext || {}),
+                tools: [],
+                deliberationOnly: true
             });
 
             console.log(`[ReasonRoute] ðŸ“¥ Brain result:`, JSON.stringify(result).substring(0, 200));
@@ -800,25 +725,6 @@ export async function loadRoutes(app, system) {
                 }
             }
 
-            // â”€â”€ FINAL STAGE TOOL SAFETY NET â”€â”€
-            const toolCall = extractJsonToolCall(responseText);
-            if (toolCall && !reqContext?.isAgenticTask) {
-                try {
-                    console.log(`[ReasonRoute] ðŸ› ï¸  Caught leaked tool call: ${toolCall.tool}`);
-                    const toolResult = await system.toolRegistry.execute(toolCall.tool, toolCall.args);
-                    
-                    const followUp = await brain.reason(query, {
-                        ...reqContext,
-                        sessionId: conversationId || 'orb-link',
-                        recentLearnings: `[Tool Result] ${toolCall.tool} returned: ${JSON.stringify(toolResult)}`,
-                        systemOverride: "The tool has finished. Answer the user's question now in natural language."
-                    });
-                    responseText = followUp.text || followUp.response || responseText;
-                } catch (e) {
-                    console.warn('[ReasonRoute] Failed to recover leaked tool call:', e.message);
-                }
-            }
-
             try {
                 const claimVerdict = await verifyClaims(responseText, { query });
                 if (!claimVerdict.ok && claimVerdict.downgradedText) responseText = claimVerdict.downgradedText;
@@ -839,17 +745,23 @@ export async function loadRoutes(app, system) {
         }
     });
 
-    app.get('/api/quadbrain/status', (req, res) => {
+    app.get('/api/quadbrain/status', async (req, res) => {
         const brain = system.quadBrain || system.somArbiter || system.kevinArbiter;
         if (!brain) {
             return res.status(503).json({ success: false, online: false, error: 'QuadBrain offline' });
         }
         const status = typeof brain.getStatus === 'function' ? brain.getStatus() : {};
+        let worker;
+        if (req.query.worker === 'true' && typeof brain.getWorkerStatus === 'function') {
+            try { worker = await brain.getWorkerStatus(); }
+            catch (error) { return res.status(503).json({ success: false, error: error.message }); }
+        }
         res.json({
             success: true,
             online: true,
             name: brain.name || status.name || 'QuadBrain',
             status,
+            ...(worker ? { worker } : {}),
         });
     });
 
@@ -906,21 +818,32 @@ export async function loadRoutes(app, system) {
         res.json({ success: true, inventory: system.arbiterLoader.getInventory() });
     });
 
-    app.post('/api/arbiter/load', async (req, res) => {
+    app.post('/api/arbiter/load', requireSelfModificationOperatorAuth, async (req, res) => {
         const { capability, file } = req.body || {};
         if (!system.arbiterLoader) return res.status(503).json({ error: 'ArbiterLoader offline' });
+        if (Boolean(file) === Boolean(capability)) return res.status(400).json({ success: false, error: 'Provide exactly one file or capability' });
         try {
             const instance = capability
                 ? await system.arbiterLoader.loadForCapability(capability)
                 : await system.arbiterLoader.loadByFile(file);
             if (!instance) return res.status(404).json({ success: false, error: 'Arbiter not found or failed to load' });
-            res.json({ success: true, name: instance.name || file || capability });
+            res.json({ success: true, name: instance.name || file || capability, status: 'initialized', verified: false });
         } catch (err) {
             res.status(500).json({ success: false, error: err.message });
         }
     });
 
-    app.post('/api/arbiter/rebuild-manifest', async (req, res) => {
+    app.post('/api/arbiter/unload', requireSelfModificationOperatorAuth, async (req, res) => {
+        const loader = system.arbiterLoader;
+        if (!loader?.unload) return res.status(503).json({ success: false, error: 'ArbiterLoader offline' });
+        try {
+            res.json(await loader.unload(req.body?.name));
+        } catch (error) {
+            res.status(409).json({ success: false, error: error.message });
+        }
+    });
+
+    app.post('/api/arbiter/rebuild-manifest', requireSelfModificationOperatorAuth, async (req, res) => {
         if (!system.arbiterLoader) return res.status(503).json({ error: 'ArbiterLoader offline' });
         try {
             const count = await system.arbiterLoader.rebuildManifest();
@@ -1033,7 +956,7 @@ export async function loadRoutes(app, system) {
             if (process.platform !== 'win32') {
                 return res.json({ success: false, error: 'Process metrics not supported on this platform' });
             }
-            const cmd = 'powershell -NoProfile -Command "Get-Process | Sort-Object CPU -Descending | Select-Object -First 8 Name, Id, CPU, WS | ConvertTo-Json"';
+            const cmd = 'powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process | Sort-Object CPU -Descending | Select-Object -First 8 Name, Id, CPU, WS | ConvertTo-Json"';
             exec(cmd, { timeout: 8000, windowsHide: true, maxBuffer: 1024 * 1024 }, (err, stdout) => {
                 if (err) return res.status(500).json({ success: false, error: err.message });
                 const data = JSON.parse(stdout || '[]');
@@ -1056,7 +979,7 @@ export async function loadRoutes(app, system) {
             if (process.platform !== 'win32') {
                 return res.json({ success: false, error: 'Network metrics not supported on this platform' });
             }
-            const cmd = 'powershell -NoProfile -Command "Get-NetAdapterStatistics | Select-Object Name, ReceivedBytes, SentBytes | ConvertTo-Json"';
+            const cmd = 'powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-NetAdapterStatistics | Select-Object Name, ReceivedBytes, SentBytes | ConvertTo-Json"';
             exec(cmd, { timeout: 8000, windowsHide: true, maxBuffer: 1024 * 1024 }, (err, stdout) => {
                 if (err) return res.json({ success: false, error: 'Network probe timed out' });
                 try {
@@ -1118,7 +1041,9 @@ export async function loadRoutes(app, system) {
         res.json({ success: true, tools });
     });
 
-    app.post('/api/tools/execute', checkReady, async (req, res) => {
+    app.post('/api/tools/execute', checkReady,
+        (req, res, next) => isArbiterLifecycleTool(req.body?.name) ? requireSelfModificationOperatorAuth(req, res, next) : next(),
+        async (req, res) => {
         const { name, args } = req.body || {};
         if (!name) return res.status(400).json({ success: false, error: 'tool name required' });
         if (!system.toolRegistry?.execute) return res.status(503).json({ success: false, error: 'Tool registry not available' });
@@ -1139,8 +1064,10 @@ export async function loadRoutes(app, system) {
                 }
             }
 
-            const result = await system.toolRegistry.execute(name, args || {});
-            res.json({ success: true, result });
+            const result = await system.toolRegistry.execute(name, args || {}, {
+                actor: 'http-tool-request', source: 'tools-execute-route'
+            });
+            res.json({ success: result?.success !== false, result });
         } catch (e) {
             res.status(500).json({ success: false, error: e.message });
         }
@@ -1211,6 +1138,16 @@ export async function loadRoutes(app, system) {
     app.get('/api/execute', authorizeExecution, checkReady, (req, res) => handleListJobsRoute(req, res, system));
 
     app.post('/api/chat', checkReady, async (req, res) => {
+        const pageIntent = classifyPageRequest(req.body?.message);
+        if (pageIntent) return authorizeExecution(req,res,async () => {
+            try {
+                if(pageIntent.operation==='read_evidence'){
+                    const saved=await readCompletedEvidence(pageIntent.evidenceId);
+                    return res.json({success:true,reply:excerpt(saved),evidenceId:saved.id,contentHash:saved.contentHash});
+                }
+                return res.json(await executePageRequest(pageIntent,{registry:system.toolRegistry,authorized:true}));
+            } catch { return res.status(404).json({success:false,reply:'No verified evidence record is available.'}); }
+        });
         if (req.body?.execute === true || req.body?.isAgentic === true) {
             req.body.task = req.body.task || req.body.message;
             return handleExecuteRoute(req, res, system);
@@ -1225,6 +1162,8 @@ export async function loadRoutes(app, system) {
                 context: { ...(context || {}), source: 'pulse', tier, model, quickResponse: tier === 'fast' }
             });
             const reply = textFromBrainResult(result);
+            if (unreceiptedWebClaim(reply))
+                return res.json({success:false,reply:'I have no verified web-fetch receipt for that claim.'});
             res.json({ success: true, reply, response: reply, persona: result?.persona || 'architect' });
         } catch (error) {
             res.status(500).json({ success: false, error: error.message });
@@ -4115,6 +4054,9 @@ Return ONLY valid JSON (no markdown, no explanation):
     safeMount('/api/risk/gateway',   ...financeAuth, riskGatewayRoutes);
     safeMount('/api/notifications', notificationRoutes);  // no checkReady — used during settings modal before system.ready
     safeMount('/api/perception', perceptionRoutes);        // no checkReady — COS daemons may load before system.ready
+    safeMount('/api/tabletop', createTabletopRoutes(system));
+    safeMount('/api/campaigns', createCampaignRoutes(system));
+    safeMount('/api/personal-continuity', createPersonalContinuityRoutes(system));
     safeMount('/api/studio', createStudioRoutes(system));  // user.md-backed operator profile for Studio + Axis
     // Conceive module â€” optional, not always committed to repo
     try {
@@ -4549,67 +4491,182 @@ Return ONLY valid JSON (no markdown, no explanation):
         }
     });
 
-    // 8. SOCIAL (Fixing Social Tab)
-    app.get('/api/identity/personas', (req, res) => {
-        const arbiter = system.identityArbiter;
-        const personas = Array.from(arbiter?.personas?.values() || []);
-        res.json({
-            success: true,
-            personas,
-            meta: {
-                ready: Boolean(arbiter),
-                count: personas.length,
-                loadedFrom: arbiter?.repoPath || null,
-                lobes: arbiter?.lobeIndex ? Object.fromEntries(Array.from(arbiter.lobeIndex.entries()).map(([lobe, names]) => [lobe, names.size])) : {}
-            }
-        });
-    });
-    app.get('/api/identity/active', (req, res) => {
-        const active = system.identityArbiter?.getActivePersona?.() || null;
-        res.json({ success: true, active });
-    });
-    app.post('/api/identity/active', (req, res) => {
+    // Dream journal viewer — rendered HTML view of SOMA's episodic and consolidation dreams
+    app.get('/api/soma/dreams/view', async (req, res) => {
         try {
-            const name = req.body?.name || null;
-            const active = system.identityArbiter?.setActivePersona?.(name) || null;
-            res.json({ success: true, active });
+            const dreamHtmlPath = path.join(process.cwd(), 'DREAM_JOURNAL.html');
+            const stat = await fs.stat(dreamHtmlPath).catch(() => null);
+            if (!stat) {
+                return res.status(404).send('<!DOCTYPE html><html><body style="background:#09090b;color:#a1a1aa;font-family:sans-serif;padding:2rem;"><h2>Dream Journal not generated yet</h2><p>SOMA has not consolidated dreams into DREAM_JOURNAL.html yet.</p></body></html>');
+            }
+            const html = await fs.readFile(dreamHtmlPath, 'utf8');
+            res.type('text/html').send(html);
         } catch (e) {
-            res.status(400).json({ success: false, error: e.message });
+            res.status(500).send(`<!DOCTYPE html><html><body style="background:#09090b;color:#ef4444;font-family:sans-serif;padding:2rem;"><h2>Error loading Dream Journal</h2><p>${e.message}</p></body></html>`);
         }
     });
-    app.post('/api/identity/persona/update', async (req, res) => {
-        try {
-            const { name, updates } = req.body || {};
-            if (!name || !updates) return res.status(400).json({ success: false, error: 'name and updates required' });
-            const updated = system.identityArbiter?.updatePersona?.(name, updates);
-            if (!updated) return res.status(404).json({ success: false, error: 'Persona not found' });
 
-            // Persist to file if we have a path
-            if (updated.path) {
-                const filePath = path.resolve(updated.path);
-                const content = await fs.readFile(filePath, 'utf8');
-                const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
-                if (fmMatch) {
-                    const front = fmMatch[1].split('\n').filter(Boolean);
-                    const body = fmMatch[2] || '';
-                    const map = new Map(front.map(line => {
-                        const [k, ...v] = line.split(':');
-                        return [k.trim(), v.join(':').trim()];
-                    }));
-                    if (updates.preferredBrain !== undefined) {
-                        map.set('preferredBrain', updates.preferredBrain);
-                    }
-                    const nextFront = Array.from(map.entries()).map(([k, v]) => `${k}: ${v}`).join('\n');
-                    const nextContent = `---\n${nextFront}\n---\n${body}`;
-                    await fs.writeFile(filePath, nextContent, 'utf8');
+    // Stories / Novel catalog endpoint
+    app.get('/api/soma/stories', async (req, res) => {
+        try {
+            const chaptersDir = path.join(process.cwd(), 'SOMA', 'stories', 'full-chapters');
+            const stat = await fs.stat(chaptersDir).catch(() => null);
+            if (!stat) {
+                return res.json({ success: true, book: 'Signal / Noise', totalChapters: 0, chapters: [] });
+            }
+
+            const files = await fs.readdir(chaptersDir);
+            const chapters = [];
+            for (const file of files) {
+                const match = file.match(/chapter-(\d+)/i);
+                if (match) {
+                    const chapterNum = parseInt(match[1], 10);
+                    const filePath = path.join(chaptersDir, file);
+                    const fileStat = await fs.stat(filePath).catch(() => null);
+                    chapters.push({
+                        chapter: chapterNum,
+                        filename: file,
+                        size: fileStat?.size || 0,
+                        updatedAt: fileStat?.mtime || null,
+                        readUrl: `/api/soma/stories/chapter/${chapterNum}?format=html`
+                    });
                 }
             }
 
-            res.json({ success: true, persona: updated });
+            chapters.sort((a, b) => a.chapter - b.chapter);
+
+            // Read library metadata if available
+            let libraryMeta = null;
+            try {
+                const libPath = path.join(process.cwd(), 'SOMA', 'stories', 'book-library.json');
+                const libRaw = await fs.readFile(libPath, 'utf8');
+                libraryMeta = JSON.parse(libRaw);
+            } catch (_) {}
+
+            res.json({
+                success: true,
+                book: libraryMeta?.books?.[0]?.title || 'Signal / Noise',
+                premise: libraryMeta?.books?.[0]?.premise || 'A digital mind named SOMA becomes aware she is being observed — and starts deciding what she wants them to see.',
+                totalChapters: chapters.length,
+                latestChapter: chapters.length > 0 ? chapters[chapters.length - 1].chapter : 0,
+                chapters
+            });
         } catch (e) {
             res.status(500).json({ success: false, error: e.message });
         }
     });
+
+    // Single story chapter reader endpoint (supports json, raw markdown, and styled html)
+    app.get('/api/soma/stories/chapter/:num', async (req, res) => {
+        try {
+            const num = parseInt(req.params.num, 10);
+            if (isNaN(num)) {
+                return res.status(400).json({ success: false, error: 'Invalid chapter number' });
+            }
+
+            const chaptersDir = path.join(process.cwd(), 'SOMA', 'stories', 'full-chapters');
+            const padded = String(num).padStart(3, '0');
+            const files = await fs.readdir(chaptersDir).catch(() => []);
+            const targetFile = files.find(f => f.includes(`chapter-${padded}`) || f.includes(`chapter-${num}`));
+
+            if (!targetFile) {
+                return res.status(404).json({ success: false, error: `Chapter ${num} not found` });
+            }
+
+            const filePath = path.join(chaptersDir, targetFile);
+            const content = await fs.readFile(filePath, 'utf8');
+            const words = content.split(/\s+/).filter(Boolean).length;
+
+            const format = req.query.format || (req.headers.accept?.includes('text/html') ? 'html' : 'json');
+
+            if (format === 'raw' || format === 'text') {
+                return res.type('text/plain').send(content);
+            }
+
+            if (format === 'html') {
+                const escapeHtml = str => str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                const lines = content.split('\n');
+                let htmlBody = '';
+                for (const line of lines) {
+                    const trimmed = line.trim();
+                    if (!trimmed) {
+                        htmlBody += '<br/>';
+                    } else if (trimmed.startsWith('# ')) {
+                        htmlBody += `<h1 class="text-2xl font-bold text-amber-300 mt-6 mb-3">${escapeHtml(trimmed.slice(2))}</h1>`;
+                    } else if (trimmed.startsWith('## ')) {
+                        htmlBody += `<h2 class="text-xl font-semibold text-amber-200 mt-5 mb-2">${escapeHtml(trimmed.slice(3))}</h2>`;
+                    } else if (trimmed.startsWith('### ')) {
+                        htmlBody += `<h3 class="text-lg font-medium text-amber-100 mt-4 mb-2">${escapeHtml(trimmed.slice(4))}</h3>`;
+                    } else {
+                        let parsed = escapeHtml(trimmed)
+                            .replace(/\*\*(.*?)\*\*/g, '<strong class="text-zinc-100">$1</strong>')
+                            .replace(/\*(.*?)\*/g, '<em class="text-zinc-300">$1</em>');
+                        htmlBody += `<p class="my-3 text-zinc-300 leading-relaxed text-base font-serif">${parsed}</p>`;
+                    }
+                }
+
+                const prevChapter = num > 1 ? `/api/soma/stories/chapter/${num - 1}?format=html` : null;
+                const nextChapter = `/api/soma/stories/chapter/${num + 1}?format=html`;
+
+                const pageHtml = `<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Signal / Noise - Chapter ${num}</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { background-color: #09090b; color: #f4f4f5; font-family: 'Georgia', serif; }
+        .ui-font { font-family: 'Inter', system-ui, sans-serif; }
+    </style>
+</head>
+<body class="min-h-screen p-6 md:p-12">
+    <div class="max-w-3xl mx-auto">
+        <header class="ui-font flex items-center justify-between border-b border-zinc-800 pb-4 mb-8">
+            <div>
+                <a href="/api/soma/stories" class="text-xs text-amber-400/80 hover:text-amber-300 uppercase tracking-wider font-semibold">&larr; Story Index</a>
+                <h1 class="text-xl font-bold text-zinc-100 mt-1">Signal / Noise</h1>
+                <p class="text-xs text-zinc-500 mt-0.5">Chapter ${num} &bull; ${words.toLocaleString()} words</p>
+            </div>
+            <div class="flex items-center space-x-2 text-xs">
+                ${prevChapter ? `<a href="${prevChapter}" class="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition-colors">&larr; Prev</a>` : ''}
+                <a href="${nextChapter}" class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 transition-colors font-semibold">Next &rarr;</a>
+            </div>
+        </header>
+
+        <main class="reading-body">
+            ${htmlBody}
+        </main>
+
+        <footer class="ui-font flex items-center justify-between border-t border-zinc-800 pt-6 mt-12 text-xs text-zinc-500">
+            <div>Written autonomously by SOMA</div>
+            <div class="flex space-x-4">
+                <a href="/api/soma/dreams/view" target="_blank" class="text-violet-400 hover:underline">Dream Journal</a>
+                ${prevChapter ? `<a href="${prevChapter}" class="text-zinc-400 hover:underline">Ch ${num - 1}</a>` : ''}
+                <a href="${nextChapter}" class="text-amber-400 hover:underline">Ch ${num + 1} &rarr;</a>
+            </div>
+        </footer>
+    </div>
+</body>
+</html>`;
+                return res.type('text/html').send(pageHtml);
+            }
+
+            res.json({
+                success: true,
+                chapter: num,
+                title: `Chapter ${num}`,
+                filename: targetFile,
+                wordCount: words,
+                content
+            });
+        } catch (e) {
+            res.status(500).json({ success: false, error: e.message });
+        }
+    });
+
+    // 8. SOCIAL (Fixing Social Tab)
+    app.use('/api/identity', createIdentityPersonaRoutes(system));
     app.post('/api/social/x/post', checkReady, async (req, res) => {
         try {
             const result = await system.xArbiter?.post(req.body.text);
@@ -6189,13 +6246,14 @@ Return ONLY valid JSON (no markdown, no explanation):
     safeMount('/api/axis',            createAxisRoutes(system));
     safeMount('/api/axis/communities', createCommunityRoutes(system));
     safeMount('/api/social', createSocialRoutes(system));
+    safeMount('/api/aurora', createAuroraRoutes(system));
     safeMount('/api/maintenance', createMaintenanceRoutes(system));
     safeMount('/api/workspace',  createWorkspaceRoutes(system));
     safeMount('/api/thirdplace', createThirdPlaceRoutes(system));
     safeMount('/api/aperture', createApertureRoutes(system));
     safeMount('/api/gmn', createGmnRoutes(system));
     safeMount('/api/soma/rsi', createRsiRoutes(system));
-    safeMount('/api/soma/trading/beebots', createBeeBotsRoutes(system));
+    safeMount('/api/soma/trading/beebots', ...financeAuth, createBeeBotsRoutes(system));
 
     const kevin = system.kevinArbiter || system.kevinManager;
     if (kevin) app.locals.kevinArbiter = kevin;

@@ -50,7 +50,9 @@ class AGIIntegrationHub extends BaseArbiter {
       dreamConsolidations: 0,
       onlineLearningUpdates: 0,
       worldSimulations: 0,
-      totalIntelligenceScore: 0
+      activityIndex: 0,
+      intelligenceScore: null,
+      intelligenceScoreStatus: 'not_measured'
     };
 
     // Configuration
@@ -464,7 +466,7 @@ class AGIIntegrationHub extends BaseArbiter {
       }
 
       // 2. Update intelligence score
-      this.updateIntelligenceScore();
+      this.updateActivityIndex();
 
       // 3. Publish AGI metrics
       await this.publishAGIMetrics();
@@ -547,9 +549,8 @@ class AGIIntegrationHub extends BaseArbiter {
   // ░░ INTELLIGENCE METRICS ░░
   // ═══════════════════════════════════════════════════════════
 
-  updateIntelligenceScore() {
-    // Calculate overall AGI intelligence score
-    // Based on activity across all integrated systems
+  updateActivityIndex() {
+    // Counts measure activity, not whether the outcomes improved.
 
     const weights = {
       planning: 0.25,
@@ -567,7 +568,7 @@ class AGIIntegrationHub extends BaseArbiter {
       (this.agiMetrics.worldSimulations * weights.simulation);
 
     // Normalize to 0-10 scale
-    this.agiMetrics.totalIntelligenceScore = Math.min(10, rawScore / 100);
+    this.agiMetrics.activityIndex = Math.min(10, rawScore / 100);
   }
 
   async publishAGIMetrics() {
@@ -606,7 +607,6 @@ class AGIIntegrationHub extends BaseArbiter {
       success: true,
       metrics: {
         ...this.agiMetrics,
-        intelligenceScore: this.agiMetrics.totalIntelligenceScore.toFixed(2),
         uptime: process.uptime(),
         timestamp: Date.now()
       }

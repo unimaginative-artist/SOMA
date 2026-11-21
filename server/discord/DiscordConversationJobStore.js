@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { isDiscordTopicLookup } from './DiscordTopicLookup.js';
+import { offersSomaRsiInspection } from './DiscordOperationalEvidence.js';
 
 export class DiscordConversationJobStore {
     constructor({
@@ -52,7 +54,7 @@ export class DiscordConversationJobStore {
     claim(id, now = Date.now()) {
         const state = this._read();
         const job = state.jobs[id];
-        if (!job || job.status === 'posted' || job.status === 'completed') return null;
+        if (!job || ['posted', 'completed', 'failed', 'cancelled', 'expired'].includes(job.status)) return null;
         const heldByCurrentProcess = job.leaseOwner === this.ownerId;
         if (job.status === 'processing' && heldByCurrentProcess && Date.parse(job.leaseUntil || '') > now) return null;
         if ((job.attempts || 0) >= this.maxAttempts) return null;
@@ -100,6 +102,54 @@ export class DiscordConversationJobStore {
         return job;
     }
     complete(id, details = {}) { return this._update(id, { ...details, status: 'posted', postedAt: new Date().toISOString(), leaseUntil: null }); }
+
+    confirmRsiInspection({ channelId, authorId, replyId, messageId, text }) {
+        if (!channelId || !authorId || !replyId || !messageId) return null;
+        const approve = /^(?:(?:yes|yeah|ok(?:ay)?|sure)[,!\s]+)?(?:yes|go ahead|(?:just )?start anywhere|(?:go ahead and )?(?:just )?do it|that sounds (?:good|amazing))[.!\s]*$/i;
+        const readAll = /^(?:just )?read all of it[.!\s]*$/i;
+        if (!approve.test(text) && !readAll.test(text)) return null;
+        const state = this._read();
+        const job = Object.values(state.jobs).find(j => j.status === 'posted' && j.authorId === authorId
+            && j.channelId === channelId && j.deliveredMessageIds?.includes(replyId) && !j.lookupOffer
+            && offersSomaRsiInspection(j.outboxChunks?.join('') || ''));
+        if (!job) return null;
+        const age = Date.now() - Date.parse(job.postedAt);
+        if (!(age >= 0 && age < 600000)) return {state:'expired'};
+        if (job.inspectionAcceptedBy && job.inspectionAcceptedBy !== messageId) return {state:'already_accepted'};
+        job.inspectionAcceptedBy = messageId;
+        this._write(state);
+        return {state:'dispatch', id:job.id};
+    }
+
+    respondToLookup({ channelId, authorId, replyId, messageId, text }) {
+        if (!channelId || !authorId || !replyId || !messageId) return null;
+        const confirm = isDiscordTopicLookup(text) || /^(?:(?:ok(?:ay)?|yeah|yes|sure)[,! ]+)?(?:yes|sure|go ahead|do it|execute(?: it)?(?: then| now)?)[.! ]*$/i.test(text);
+        const cancel = /^(?:never\s?mind|cancel(?: it)?|no thanks)[.! ]*$/i.test(text);
+        const focus = /^(?:actually[, ]+)?focus on ([a-z][a-z-]*(?: [a-z][a-z-]*){0,4})[.!]?$/i.exec(text)?.[1];
+        if (!confirm && !cancel && !focus) return null;
+        const state = this._read();
+        const job = Object.values(state.jobs).find(j => j.channelId === channelId && j.authorId === authorId &&
+            j.status === 'posted' && j.lookupOffer?.kind === 'public_web_lookup' &&
+            (j.deliveredMessageIds?.includes(replyId) || j.lookupOffer.focusReplyId === replyId));
+        if (!job) return null;
+        const offer = job.lookupOffer, expires = Date.parse(job.postedAt) + 600000;
+        if (!(Date.now() < expires)) return {state:'expired'};
+        if (offer.state === 'accepted' && offer.acceptedBy === messageId && confirm) return {...offer, id:job.id, dispatch:true};
+        if (offer.state !== 'offered') return {state:offer.state};
+        if (cancel) offer.state = 'cancelled';
+        else if (focus) {
+            if (/\b(?:private|passwords?|secrets?|credentials?|tokens?|my|our|email|address)\b/i.test(focus)) return {state:'invalid_focus'};
+            offer.focus = focus;
+        } else Object.assign(offer,{state:'accepted', acceptedBy:messageId});
+        this._write(state);
+        return {...offer,id:job.id,dispatch:confirm};
+    }
+
+    linkFocusReply(id, focus, replyId) {
+        if (!replyId) return;
+        const state = this._read(), offer = state.jobs[id]?.lookupOffer;
+        if (offer?.state === 'offered' && offer.focus === focus) { offer.focusReplyId = replyId; this._write(state); }
+    }
     fail(id, error, { retryable = true } = {}) { return this._update(id, { status: retryable ? 'retryable' : 'failed', error: String(error || 'unknown'), failedAt: new Date().toISOString(), leaseUntil: null }); }
 
     _update(id, changes) {

@@ -11,7 +11,7 @@ export const ADMISSION_STATES = Object.freeze([
 ]);
 
 export const ADMITTED_STATES = new Set(['episodic_admitted', 'artifact_admitted']);
-export const DEFAULT_CLASSIFIER_VERSION = 'memory-admission-v2.0.0';
+export const DEFAULT_CLASSIFIER_VERSION = 'memory-admission-v2.1.0';
 
 const IMPORTANT_MEMORY_TYPES = new Set([
   'goal_lesson',
@@ -77,10 +77,22 @@ export function classifyMemoryAdmission(record = {}) {
   const type = String(metadata.type || '').toLowerCase();
   const importance = Number(record.importance ?? metadata.importance ?? 0);
 
+  if (!content.trim()) return { state: 'rejected_noise', reason: 'empty_content' };
+  if (type === 'relationship' && metadata.source === 'explicit_statement'
+    && /\bFILE:\s*\S+/i.test(content) && /\bINSTRUCTION:/i.test(content)) {
+    return { state: 'diagnostic_only', reason: 'operational_prompt_not_relationship' };
+  }
+  if (type === 'capability_expansion' && /\bsuccessfully integrated\b/i.test(content)) {
+    return { state: 'diagnostic_only', reason: 'capability_claim_requires_verification' };
+  }
+  if (type === 'reflective_research' && metadata.source === 'ml-intern'
+    && /(?:^|\n)Findings:\s*[^\n]+/.test(content)
+    && /(?:^|\n)Lesson: Fresh philosophical or reflective material can shape SOMA personality, values, and introspective voice\./.test(content)) {
+    return { state: 'diagnostic_only', reason: 'templated_search_digest_not_lesson' };
+  }
   if (IMPORTANT_MEMORY_TYPES.has(type) || importance >= 7) {
     return { state: 'episodic_admitted', reason: `protected_high_value:${type || 'importance'}` };
   }
-  if (!content.trim()) return { state: 'rejected_noise', reason: 'empty_content' };
   if (looksLikeIndexJournal(content, metadata)) return { state: 'rejected_noise', reason: 'structured_index_journal' };
   if (looksDiagnosticOnly(content, metadata)) return { state: 'diagnostic_only', reason: 'operational_diagnostic' };
   if (looksLikeCodeArtifact(content, metadata)) return { state: 'artifact_admitted', reason: 'source_or_patch_artifact' };

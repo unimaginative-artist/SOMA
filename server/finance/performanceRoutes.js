@@ -8,7 +8,8 @@ import tradeLogger from './TradeLogger.js';
 import performanceCalculator from './PerformanceCalculator.js';
 import scalpingEngine from './scalpingEngine.js';
 import simulationLearningEngine from './SimulationLearningEngine.js';
-import { eligiblePaperTrade, summarizePaperTrades } from './TradeEvidenceScope.js';
+import { auditPaperTrades, summarizePaperTrades } from './TradeEvidenceScope.js';
+import { buildPaperIntegrityReport } from './PaperIntegrityReport.js';
 import { signalLibrary } from './SignalLibrary.js';
 import pnlAttributor from './PnLAttributor.js';
 
@@ -45,7 +46,9 @@ router.get('/summary', (req, res) => {
         }
 
         // Get real stats from SQLite (closed trades)
-        const closedPaper = tradeLogger.getClosedTrades(daysFilter).filter(eligiblePaperTrade);
+        const allClosed = tradeLogger.getClosedTrades();
+        const paperScope = auditPaperTrades(allClosed);
+        const closedPaper = paperScope.included.filter(row => !daysFilter || Date.parse(row.exit_time) >= Date.now() - daysFilter * 86400_000);
         const stats = summarizePaperTrades(closedPaper);
         const strategyStats = [...new Set(closedPaper.map(row => row.strategy || 'manual'))].map(strategy => {
             const rows = closedPaper.filter(row => (row.strategy || 'manual') === strategy);
@@ -59,7 +62,7 @@ router.get('/summary', (req, res) => {
         let sharpeRatio = null, sortinoRatio = null, maxDrawdownPct = null;
         if ((stats.totalTrades || 0) >= 5) {
             try {
-                const closedTrades = tradeLogger.getClosedTrades(daysFilter || 30).filter(eligiblePaperTrade);
+                const closedTrades = closedPaper.filter(row => Date.parse(row.exit_time) >= Date.now() - (daysFilter || 30) * 86400_000);
                 const equityCurve = tradeLogger.getEquityCurve(daysFilter || 30);
                 const report = performanceCalculator.calculateReport(closedTrades, equityCurve);
                 sharpeRatio = report.metrics?.sharpeRatio ?? null;
@@ -129,8 +132,11 @@ router.get('/summary', (req, res) => {
                     strategy: t.strategy,
                     entry_time: t.entry_time
                 })),
-                profit_factor: stats.profitFactor === Infinity ? 999 :
-                    parseFloat((stats.profitFactor || 0).toFixed(2)),
+                profit_factor: stats.profitFactor === null ? null : Number(stats.profitFactor.toFixed(2)),
+                profit_factor_status: !closedPaper.length && paperScope.excluded.length ? 'incomplete_provenance' : stats.profitFactorStatus,
+                max_drawdown_status: 'unavailable_missing_equity_baseline',
+                sample_status: stats.totalTrades < 50 ? 'insufficient_sample' : 'sufficient_count',
+                provenance: paperScope.counts,
                 avg_win: parseFloat((stats.avgWin || 0).toFixed(2)),
                 avg_loss: parseFloat((stats.avgLoss || 0).toFixed(2)),
                 largest_win: parseFloat((stats.largestWin || 0).toFixed(2)),
@@ -167,11 +173,9 @@ router.get('/report', (req, res) => {
         const { days = 30 } = req.query;
         const daysFilter = parseInt(days);
 
-        const trades = tradeLogger.getClosedTrades(daysFilter).filter(eligiblePaperTrade);
-        const equityCurve = tradeLogger.getEquityCurve(daysFilter);
-
-        const report = performanceCalculator.calculateReport(trades, equityCurve);
-        res.set('X-SOMA-Report-Scope', 'eligible-paper-v1');
+        const report = buildPaperIntegrityReport({ rows: tradeLogger.getClosedTrades(), openPositions: tradeLogger.getOpenTrades().length,
+            windowDays: Number.isInteger(daysFilter) && daysFilter > 0 ? daysFilter : 30 });
+        res.set('X-SOMA-Report-Scope', 'eligible-paper-integrity-v2');
 
         res.json({
             success: true,

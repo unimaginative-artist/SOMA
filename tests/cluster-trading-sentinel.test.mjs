@@ -77,6 +77,10 @@ test('ClusterTradingSentinel - End-to-end network dispatch to SOMA Signal Ingres
         assert.ok(result.receipt.signalId.startsWith('sig_'));
         assert.equal(result.receipt.decision, 'OBSERVED_HOLD', 'Zero live execution under stopped trading intent');
         assert.equal(result.receipt.symbol, 'ETH-USDT-SWAP');
+        const local = JSON.parse(fs.readFileSync(sentinel.ledgerFile, 'utf8')).at(-1);
+        assert.equal(local.mode, 'paper');
+        assert.match(local.strategyIdentity.parameterHash, /^[a-f0-9]{64}$/);
+        assert.equal(local.strategyIdentity.runId, sentinel.runId);
 
     } finally {
         await new Promise(resolve => server.close(resolve));

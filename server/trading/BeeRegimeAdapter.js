@@ -166,19 +166,26 @@ export class BeeRegimeAdapter {
      * Get active regime for symbol or global anchor, utilizing live HTF trend if available
      */
     getCurrentRegime(instId = null, marketState = null) {
+        let detectorRegime = null;
+        try {
+            const mapped = this.mapSymbol(instId);
+            const r = this.detector.getRegime(mapped);
+            detectorRegime = r?.regime || null;
+        } catch (_) {
+            detectorRegime = null;
+        }
+
+        if (detectorRegime === 'CRASH' || detectorRegime === 'VOLATILE') {
+            return detectorRegime;
+        }
+
         if (marketState && marketState.htfTrend) {
             if (marketState.htfTrend === 'BULLISH') return 'TRENDING_UP';
             if (marketState.htfTrend === 'BEARISH') return 'TRENDING_DOWN';
             if (marketState.htfTrend === 'RANGING') return 'RANGING';
         }
 
-        try {
-            const mapped = this.mapSymbol(instId);
-            const r = this.detector.getRegime(mapped);
-            return r?.regime || 'RANGING';
-        } catch (_) {
-            return 'RANGING';
-        }
+        return detectorRegime || 'RANGING';
     }
 
     /**

@@ -7,6 +7,7 @@ test('biotech source ledger rejects model-authored tool-use claims', () => {
   const arbiter = new BiotechArbiter({ system: {} });
   const sources = arbiter._extractSourceEvidence({
     text: 'I searched PubMed and found strong evidence.',
+    citations: [{ title: 'Invented paper', url: 'https://example.org/paper' }],
     toolResults: [{ tool: 'search_web', result: 'completed' }]
   });
   assert.deepEqual(sources, []);
@@ -15,11 +16,14 @@ test('biotech source ledger rejects model-authored tool-use claims', () => {
   assert.equal(ledger.ingestionScope, 'no_external_sources');
 });
 
-test('biotech source ledger preserves actual cited URLs', () => {
+test('biotech source ledger preserves URLs from executed search receipts', () => {
   const arbiter = new BiotechArbiter({ system: {} });
   const sources = arbiter._extractSourceEvidence({
-    citations: [{ title: 'Peer-reviewed paper', url: 'https://example.org/paper', snippet: 'Measured result.' }]
+    toolsUsed: [{ tool: 'search_web', output: { results: [
+      { title: 'Search result candidate', url: 'https://example.org/paper', snippet: 'Index snippet.' }
+    ] } }]
   });
   assert.equal(sources.length, 1);
   assert.equal(sources[0].url, 'https://example.org/paper');
+  assert.equal(sources[0].receiptTool, 'search_web');
 });

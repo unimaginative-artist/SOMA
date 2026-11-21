@@ -13,13 +13,14 @@
 import alpacaService from './AlpacaService.js';
 import marketDataService from './marketDataService.js';
 import tradeLogger from './TradeLogger.js';
+import { hashEvidence as paperParameterHash } from './PaperTradeIntegrity.js';
 import trendGuard from './MultiTimeframeTrendGuard.js';
 import notificationService from '../services/NotificationService.js';
 import { signalLibrary } from './SignalLibrary.js';
 import { vwapExecutor } from './VWAPExecutor.js';
 import { altDataService } from './AltDataService.js';
 import missionControlRuntime from './MissionControlRuntime.js';
-import paperExecutionSimulator from './PaperExecutionSimulator.js';
+import paperExecutionSimulator, { calculateUsableNotional } from './PaperExecutionSimulator.js';
 import marketEvidenceStore from './MarketEvidenceStore.js';
 import abTestFramework from './ABTestFramework.js';
 import calendarGuard from './CalendarGuard.js';
@@ -39,6 +40,16 @@ import {
 import messageBroker from '../../core/MessageBroker.js';
 import { executableStreamQuote } from './TradingExecutionQuote.js';
 import { PaperRiskScope } from './PaperRiskScope.js';
+import { normalizeRegime, regimeMatchesAllowed } from './RegimeTaxonomy.js';
+import tradingFeatureEnricher from './TradingFeatureEnricher.js';
+import riskGateway from './RiskGateway.js';
+
+export function floorCryptoQuantityToCap(quantity, price, maxValue) {
+    if (![quantity, price, maxValue].every(Number.isFinite) || quantity <= 0 || price <= 0 || maxValue <= 0) return 0;
+    let units = Math.floor(Math.min(quantity, maxValue / price) * 1_000_000);
+    while (units > 0 && (units / 1_000_000) * price > maxValue) units--;
+    return units / 1_000_000;
+}
 // Flush hook wired by routes.js after both modules load (avoids circular import)
 // autonomousTrader → performanceRoutes → scalpingEngine was a potential cycle
 let flushPerformanceSummaryCache = () => {};
@@ -61,9 +72,18 @@ class AutonomousTrader {
             trailingStopPct: 0.008,      // 0.8% trailing stop (activates once in profit)
             takeProfitPct: 0.030,        // 3.0% realistic intraday take-profit target (2.5:1 R:R)
             stopLossPct: 0.012,          // 1.2% stop-loss (2.5:1 Reward-to-Risk ratio)
+            dcaEnabled: true,            // Smart DCA safety order ladders (3Commas/Pionex model)
+            dcaBaseRatio: 0.35,          // 35% base order allocation
+            dcaSafety1Ratio: 0.35,       // 35% safety order 1 allocation
+            dcaSafety2Ratio: 0.30,       // 30% safety order 2 allocation
+            dcaSafety1DropPct: 0.012,    // -1.2% dip from base triggers SO1
+            dcaSafety2DropPct: 0.024,    // -2.4% dip from base triggers SO2
+            dcaHardStopPct: 0.045,       // -4.5% hard stop floor below all safety orders
         };
 
         this._loopTimer = null;
+        this._cycleInFlight = false;
+        this._scheduleNext = null;
         this._watchdogTimer = null;
         this._lastTradeTime = new Map(); // symbol -> timestamp
 
@@ -393,6 +413,7 @@ class AutonomousTrader {
         this._currentInterval = this.config.analysisIntervalMs;
         const scheduleNext = () => {
             if (!this.isRunning) return;
+            clearTimeout(this._loopTimer);
             this._loopTimer = setTimeout(() => {
                 this._runCycle()
                     .catch(err => {
@@ -402,6 +423,7 @@ class AutonomousTrader {
                     .finally(() => scheduleNext());
             }, this._currentInterval);
         };
+        this._scheduleNext = scheduleNext;
 
         // Fire first cycle immediately (don't await — return to caller fast)
         this._runCycle().catch(err => {
@@ -435,6 +457,7 @@ class AutonomousTrader {
         clearInterval(this._watchdogTimer);
         this._loopTimer = null;
         this._watchdogTimer = null;
+        this._scheduleNext = null;
         this.isRunning = false;
         global.__SOMA_TRADING_ACTIVE = false;
 
@@ -473,10 +496,11 @@ class AutonomousTrader {
     }
 
     /**
-     * Core trading cycle — runs once per interval
+     * Core trading cycle — runs once per interval (mutex-guarded against overlapping ticks)
      */
     async _runCycle() {
-        if (!this.isRunning || !this.symbol) return;
+        if (!this.isRunning || !this.symbol || this._cycleInFlight) return;
+        this._cycleInFlight = true;
 
         // Yield immediately so pending HTTP requests can be processed before we start
         await new Promise(resolve => setImmediate(resolve));
@@ -510,7 +534,7 @@ class AutonomousTrader {
                 }
             }
 
-            // 2. Parallel Fetch: Market Data + Positions + Regime
+            // 2. Parallel Fetch: Market Data + Positions + Regime + Live Quote
             const timeframe = this.config.timeframe || '5Min';
             const catalogVenue = this.config.ecosystemLane && isAlpacaSpotCrypto(this.symbol);
             const [barsResult, positionsResult, regimeResult, quoteResult] = await Promise.allSettled([
@@ -520,10 +544,9 @@ class AutonomousTrader {
                     ? marketDataService.getBars(this.symbol, timeframe, 250)
                     : marketDataService.getDecisionBars(this.symbol, timeframe, 100),
                 this._syncPositions(),
-                // Catalog recipes have explicit regime contracts and use the
-                // same native venue as research. Unrelated cross-venue cache
-                // failures must not redirect or starve their execution inputs.
-                catalogVenue ? Promise.resolve(null) : this._getRegime(),
+                (catalogVenue && this.config.selectedBy === 'trading_ecosystem_paper')
+                    ? Promise.resolve(null)
+                    : Promise.resolve().then(() => this._getRegime()),
                 isAlpacaSpotCrypto(this.symbol) ? alpacaService.getCryptoQuote(this.symbol) : marketDataService.getLatestPrice(this.symbol)
             ]);
 
@@ -542,18 +565,30 @@ class AutonomousTrader {
                 if (managed) return;
             }
 
-            // Handle Market Data
+            // Handle Market Data + causal microstructure/carry/cross-asset enrichment
             if (barsResult.status === 'rejected') {
                  this._logDecision('DATA', 'SKIP', `Market data unavailable: ${barsResult.reason.message}`);
                  this._stats.errors++;
                  return;
             }
-            const bars = barsResult.value;
+            const rawBars = barsResult.value;
+            let bars = rawBars;
+            try {
+                bars = await tradingFeatureEnricher.enrichRuntimeBars({
+                    symbol: this.symbol,
+                    bars: rawBars,
+                    timeframe,
+                    liveQuote: this._lastExecutionQuote
+                });
+            } catch {
+                bars = rawBars;
+            }
             this._lastDecisionBars = bars;
 
-            // Handle Regime (optional, safe default)
-            const currentRegime = regimeResult.status === 'fulfilled' ? regimeResult.value : null;
-            if (currentRegime) this._lastKnownRegime = currentRegime;
+            // Handle Regime (canonicalized)
+            const rawRegime = regimeResult.status === 'fulfilled' ? regimeResult.value : null;
+            const currentRegime = rawRegime ? normalizeRegime(rawRegime) : null;
+            if (currentRegime && currentRegime !== 'UNKNOWN') this._lastKnownRegime = currentRegime;
 
             const baseMaxAge = Number(
                 this.config.maxDecisionDataAgeMs
@@ -681,15 +716,21 @@ class AutonomousTrader {
                 return;
             }
 
-            // 5. Run AI analysis — fast path first, heavy path as fallback
+            // 5. Run AI analysis — unified compiled DSL + SignalLibrary/PriceAction/Microstructure confluence
             const compiledCandidate = this.config.compiledCandidate || null;
             if (compiledCandidate) {
                 signal = evaluateCompiledStrategyDecision({ bars, candidate: compiledCandidate, position: existingPosition });
-                this._lastSignal = signal;
-                this._lastSignalBreakdown = signal.metadata || null;
+                const closedSlice = bars.length > 20 ? bars.slice(0, -1) : bars;
+                const closedRefPrice = closedSlice.at(-1)?.close ?? currentPrice;
+                const libVote = signalLibrary.analyze(closedSlice, closedRefPrice, {
+                    symbol: this.symbol,
+                    regime: currentRegime || this._lastKnownRegime
+                });
+
                 const executionBar = Number(signal.metadata?.executionBar);
                 const executionBarAge = Number.isFinite(executionBar) ? Date.now() - executionBar : 0;
-                if (signal.action !== 'HOLD' && executionBarAge > 15 * 60_000) {
+                const maxExecutionWindowMs = Math.max(15 * 60_000, maxDecisionAgeForTimeframe(timeframe));
+                if (signal.action !== 'HOLD' && executionBarAge > maxExecutionWindowMs) {
                     signal = {
                         ...signal,
                         action: 'HOLD',
@@ -700,16 +741,48 @@ class AutonomousTrader {
                 if (signal.action !== 'HOLD' && signal.metadata?.executionBar === this._lastCompiledDecisionBar) {
                     signal = { ...signal, action: 'HOLD', recommendation: 'HOLD', reason: 'Compiled signal already processed for this execution bar' };
                 } else if (signal.action !== 'HOLD') {
-                    this._lastCompiledDecisionBar = signal.metadata?.executionBar ?? null;
+                    // Entry-only confluence & liquidity-sweep veto (never block protective exits)
+                    if (!existingPosition && signal.action === 'BUY') {
+                        const paScore = Number(libVote.signals?.priceAction?.score ?? 0);
+                        const microScore = Number(libVote.signals?.microstructure?.score ?? 0);
+                        if (paScore <= -0.70) {
+                            signal = {
+                                ...signal,
+                                action: 'HOLD',
+                                recommendation: 'HOLD',
+                                reason: `Vetoed BUY: severe bearish price-action structure (${libVote.signals.priceAction.reason})`
+                            };
+                        } else if (microScore <= -0.75) {
+                            signal = {
+                                ...signal,
+                                action: 'HOLD',
+                                recommendation: 'HOLD',
+                                reason: `Vetoed BUY: toxic L2 ask-imbalance / microstructure (${libVote.signals.microstructure.reason})`
+                            };
+                        } else if (libVote.composite >= 0.18) {
+                            signal = {
+                                ...signal,
+                                confidence: Math.min(0.96, Number((signal.confidence + 0.06).toFixed(4))),
+                                reason: `${signal.reason} | +Confluence(${libVote.composite.toFixed(2)})`
+                            };
+                        }
+                    }
+                    if (signal.action !== 'HOLD') {
+                        this._lastCompiledDecisionBar = signal.metadata?.executionBar ?? null;
+                    }
                 }
+                signal = { ...signal, regime: currentRegime || this._lastKnownRegime || null };
+                this._lastSignal = signal;
+                this._lastSignalBreakdown = { ...(signal.metadata || {}), ensembleComposite: libVote.composite };
                 analysis = {
                     strategy: { recommendation: signal.action, confidence: signal.confidence, thesis: signal.reason },
-                    risk: { score: 50, assessment: 'compiled paper canary' },
+                    risk: { score: 55, assessment: 'compiled + ensemble confluence' },
                     sentiment: { score: 0.5 },
-                    quant: { strategy: 'CompiledStrategyDSL', signals: signal.metadata?.signals || signalLibrary.analyze(bars.slice(0, -1), bars.at(-2)?.close).signals }
+                    // Always store normalized [-1, 1] SignalLibrary scores so closed-trade learning never ingests raw RSI 0-100
+                    quant: { strategy: 'CompiledStrategyDSL', signals: libVote.signals }
                 };
             } else {
-                analysis = await this._getFastAnalysis(this.symbol, bars, currentPrice);
+                analysis = await this._getFastAnalysis(this.symbol, bars, currentPrice, currentRegime || this._lastKnownRegime);
             }
 
             if (!analysis) {
@@ -742,7 +815,8 @@ class AutonomousTrader {
                     segmentBlock = `Execution style ${executionStyle} lacks a durable runtime order lifecycle`;
                 } else if (isAlpacaSpotCrypto(this.symbol) && signal.action === 'SELL') {
                     segmentBlock = 'Alpaca spot crypto is long-only; short entry rejected';
-                } else if (!regimeAllowed(currentRegime || this._lastKnownRegime, allowedRegimes)) {
+                } else if (!regimeMatchesAllowed(currentRegime || this._lastKnownRegime, allowedRegimes)
+                    && !regimeAllowed(currentRegime || this._lastKnownRegime, allowedRegimes)) {
                     segmentBlock = `Regime ${currentRegime || this._lastKnownRegime || 'UNKNOWN'} is outside ${allowedRegimes.join(',')}`;
                 }
                 if (segmentBlock) {
@@ -758,6 +832,7 @@ class AutonomousTrader {
             }
             this._recordRuntimeLifecycle('signal', signal.action === 'HOLD' ? 'held' : 'candidate', {
                 action: signal.action,
+                reason: signal.reason || analysis.strategy?.thesis || null,
                 confidence: signal.confidence,
                 recommendation: signal.recommendation,
                 agents: signal.agents,
@@ -1018,6 +1093,7 @@ class AutonomousTrader {
             console.error('[AutonomousTrader] Cycle error:', error);
         } finally {
             this._stats.lastAnalysisTime = Date.now();
+            this._cycleInFlight = false;
         }
     }
 
@@ -1026,10 +1102,10 @@ class AutonomousTrader {
      * Deterministic, ~100ms. No external LLM calls needed.
      * Falls back to the heavy 8-step FinanceAgentArbiter if something breaks.
      */
-    async _getFastAnalysis(symbol, bars, currentPrice) {
+    async _getFastAnalysis(symbol, bars, currentPrice, regime = null) {
         try {
-            // 1. Run all 8 technical signals in parallel (pure computation, instant)
-            const techResult = signalLibrary.analyze(bars, currentPrice);
+            // 1. Run all 10 technical + microstructure + price-action signals with regime conditioning
+            const techResult = signalLibrary.analyze(bars, currentPrice, { symbol, regime });
 
             // 2. Fetch alt data + options IV in parallel (both cached after first call)
             const [altResult, ivResult] = await Promise.all([
@@ -1156,17 +1232,26 @@ class AutonomousTrader {
      */
     async _getRegime() {
         const detector = global.SOMA_TRADING?.regimeDetector;
+        if (detector && typeof detector.getCachedRegime === 'function') {
+            try {
+                const cached = detector.getCachedRegime(this.symbol);
+                const resolved = cached && typeof cached.then === 'function' ? await cached : cached;
+                if (resolved) return typeof resolved === 'string' ? resolved : (resolved?.regime || null);
+            } catch (e) { /* fall through */ }
+        }
         if (detector && typeof detector.getRegime === 'function') {
+            let timer = null;
             try {
                 const result = await Promise.race([
-                    detector.getRegime(this.symbol),
-                    new Promise(r => setTimeout(() => r(null), 2000))
+                    Promise.resolve(detector.getRegime(this.symbol)),
+                    new Promise(r => { timer = setTimeout(() => r(null), 2000); })
                 ]);
                 // getRegime returns { regime: 'RANGING', confidence: 0.8, ... } — extract string
                 return typeof result === 'string' ? result : (result?.regime || null);
             } catch (e) { return null; }
+            finally { if (timer) clearTimeout(timer); }
         }
-        const raw = detector?.currentRegime;
+        const raw = detector?.currentRegime || this._lastKnownRegime;
         return typeof raw === 'string' ? raw : (raw?.regime || null);
     }
 
@@ -1208,17 +1293,18 @@ class AutonomousTrader {
         let sentimentScore = sentiment?.score || 0.5;
         let recommendation = (strategy?.recommendation || 'HOLD').toUpperCase();
 
-        // --- Regime Adjustments ---
-        if (regime) {
-            if (regime === 'TRENDING_BULL') {
+        // --- Regime Adjustments (Canonical Taxonomy) ---
+        const normRegime = regime ? normalizeRegime(regime) : null;
+        if (normRegime) {
+            if (normRegime === 'TRENDING_UP') {
                 if (recommendation === 'BUY' || recommendation === 'STRONG BUY') strategyConfidence *= 1.1; // Boost buy confidence
                 if (recommendation === 'SELL') strategyConfidence *= 0.8; // Dampen contrarian sells
                 sentimentScore = Math.min(1, sentimentScore + 0.1);
-            } else if (regime === 'TRENDING_BEAR') {
+            } else if (normRegime === 'TRENDING_DOWN') {
                 if (recommendation === 'SELL' || recommendation === 'STRONG SELL') strategyConfidence *= 1.1;
                 if (recommendation === 'BUY') strategyConfidence *= 0.8;
                 sentimentScore = Math.max(0, sentimentScore - 0.1);
-            } else if (regime === 'VOLATILE') {
+            } else if (normRegime === 'VOLATILE' || normRegime === 'CRASH') {
                 strategyConfidence *= 0.9; // Lower confidence in volatility
                 riskScore = Math.min(1, riskScore + 0.2); // Perceived risk is higher
             }
@@ -1244,10 +1330,12 @@ class AutonomousTrader {
         let action = 'HOLD';
         let reason = '';
 
-        // Dynamic threshold based on regime
+        // Dynamic threshold based on regime + DriftDetector confidence bump
         let threshold = this.config.minConfidence;
-        if (regime === 'VOLATILE' && !this.paperMode) threshold += 0.10; // Require higher confidence in volatile markets (live only)
-        if (regime === 'RANGING' || regime?.includes?.('RANGING')) threshold -= 0.08; // Mean-reversion uses tighter directional bar (0.06 vs 0.10), so lower the confidence gate to match
+        if ((normRegime === 'VOLATILE' || normRegime === 'CRASH') && !this.paperMode) threshold += 0.10;
+        if (normRegime === 'RANGING') threshold -= 0.08;
+        const driftBoost = Number(global.SOMA_TRADING?.driftDetector?.getConfidenceBump?.(this.symbol) ?? 0);
+        if (Number.isFinite(driftBoost) && driftBoost > 0) threshold += driftBoost;
 
         if (recommendation === 'BUY' || recommendation === 'STRONG BUY' || recommendation === 'LONG') {
             if (compositeConfidence >= threshold) {
@@ -1269,19 +1357,21 @@ class AutonomousTrader {
             reason = `AI swarm says HOLD (conf: ${(compositeConfidence * 100).toFixed(0)}%). No clear directional signal.`;
         }
         
-        // ADX filter for trend/breakout strategies
+        // ADX filter for trend/breakout strategies (synchronous cache read, 0-100 Wilder ADX scale)
         const strategyId = this._getActiveStrategyId();
         const isTrendOrBreakout = ['full_aggression', 'standard_portfolio', 'swarm_architecture'].includes(strategyId);
         const detector = global.SOMA_TRADING?.regimeDetector || null;
-        const regimeInfo = detector?.getRegime?.(this.symbol) || {};
-        const adx = regimeInfo.adxProxy !== undefined ? regimeInfo.adxProxy : null;
+        const regimeInfo = detector?.getCachedRegimeInfo?.(this.symbol) || detector?.regimeCache?.get?.(this.symbol)?.data || {};
+        const rawAdx = regimeInfo.adxProxy ?? regimeInfo.metrics?.adx ?? null;
+        const adx100 = rawAdx !== null ? (rawAdx > 0 && rawAdx <= 1.0 ? rawAdx * 100 : rawAdx) : null;
 
-        if (isTrendOrBreakout && adx !== null && adx < 0.22 && action !== 'HOLD') {
+        if (isTrendOrBreakout && adx100 !== null && adx100 < 18 && action !== 'HOLD') {
+            const originalAction = action;
             action = 'HOLD';
-            reason = `Breakout BLOCKED by ADX Filter — Trend too weak (ADX: ${(adx * 100).toFixed(0)} < 22). Original signal: ${action}`;
+            reason = `Breakout BLOCKED by ADX Filter — Trend too weak (ADX: ${adx100.toFixed(1)} < 18). Original signal: ${originalAction}`;
         }
         
-        if (regime) reason += ` [Regime: ${regime}]`;
+        if (normRegime) reason += ` [Regime: ${normRegime}]`;
 
         const signalResult = {
             action,
@@ -1459,11 +1549,12 @@ class AutonomousTrader {
                 buyingPower = parseFloat(account.buying_power);
             }
 
-            // Regime scaling
+            // Regime scaling (Canonical Taxonomy)
+            const normRegime = regime ? normalizeRegime(regime) : null;
             let maxPct = this.config.maxPositionPct;
-            if (regime === 'VOLATILE') maxPct *= 0.5;
-            if (regime === 'TRENDING_BULL' || regime === 'TRENDING_BEAR') maxPct *= 1.2;
-            if (regime === 'RANGING' || regime?.includes?.('RANGING')) {
+            if (normRegime === 'VOLATILE' || normRegime === 'CRASH') maxPct *= 0.5;
+            if (normRegime === 'TRENDING_UP' || normRegime === 'TRENDING_DOWN') maxPct *= 1.2;
+            if (normRegime === 'RANGING') {
                 const activeId = this._getActiveStrategyId();
                 if (activeId === 'btc_native' || activeId === 'full_aggression') {
                     console.warn(`[AutonomousTrader] 🛑 Skipping momentum strategy (${activeId}) entry in RANGING regime.`);
@@ -1471,6 +1562,12 @@ class AutonomousTrader {
                 } else {
                     maxPct *= 0.8; // Reduce exposure for all other strategies in chop
                 }
+            }
+
+            // DriftDetector non-stationary risk throttle (0.5x during statistical distribution shift)
+            const driftMult = Number(global.SOMA_TRADING?.driftDetector?.getRiskMultiplier?.(this.symbol) ?? 1.0);
+            if (Number.isFinite(driftMult) && driftMult > 0 && driftMult < 1) {
+                maxPct *= driftMult;
             }
 
             // ── Gross Exposure Cap ────────────────────────────────────────────
@@ -1522,25 +1619,49 @@ class AutonomousTrader {
                 const headroom = (0.80 * equity) - existingExposure;
                 maxValue = Math.min(maxValue, headroom * 0.9);
             }
-            if (this.paperMode && this.config.maxPaperTradeValue) {
-                maxValue = Math.min(maxValue, this.config.maxPaperTradeValue);
+            const paperTradeCap = Number(this.config.maxPaperPositionUsd || this.config.maxPaperTradeValue || 0);
+            if (this.paperMode && paperTradeCap > 0) {
+                maxValue = Math.min(maxValue, paperTradeCap);
             }
 
             const isCrypto = this.symbol.includes('-') || this.symbol.includes('USDT');
 
-            // Crypto is fractional — never floor to 0 just because price > balance
-            const maxQty = isCrypto ? maxValue / currentPrice : Math.floor(maxValue / currentPrice);
-            const bpQty  = isCrypto ? (buyingPower * 0.9) / currentPrice : Math.floor((buyingPower * 0.9) / currentPrice);
-            const qty = Math.min(maxQty, bpQty);
+            // ── Dual-Constraint Sizing: Stop-Distance Planned Dollar Loss ─────
+            const activeExitCfg = this._activeTradeConfig || this.config;
+            const effStopPct = Math.max(0.002, Number(activeExitCfg.stopLossPct || this.config.stopLossPct || 0.02));
+            const stopDistance = currentPrice * effStopPct;
+            const riskPercent = Number(this.config.riskPercent || 0.01); // 1% default
+            const maxDollarRiskCap = Number(this.config.maxDollarRiskPerTrade || 5.0);
+            const plannedDollarRisk = Math.min(equity * riskPercent, maxDollarRiskCap);
+            const qtyByRisk = stopDistance > 0 ? (plannedDollarRisk / stopDistance) : Infinity;
 
-            const finalQty = isCrypto ? qty : Math.max(1, qty);
+            // ── Reserve Round-Trip Friction from Max Position Value ─────────
+            const usableNotionalRes = calculateUsableNotional({
+                maxPositionValue: maxValue,
+                takerFeeBps: isCrypto ? 25 : 0,
+                spreadBps: 10,
+                slippageBps: 10
+            });
+            const usableMaxValue = usableNotionalRes.usableNotional;
+
+            // Crypto is fractional — never floor to 0 just because price > balance
+            const maxQty = isCrypto ? usableMaxValue / currentPrice : Math.floor(usableMaxValue / currentPrice);
+            const bpQty  = isCrypto ? (buyingPower * 0.9) / currentPrice : Math.floor((buyingPower * 0.9) / currentPrice);
+            const rawQty = Math.min(maxQty, bpQty, qtyByRisk);
+
+            const finalQty = isCrypto ? rawQty : Math.max(1, Math.floor(rawQty));
 
             return {
-                qty: isCrypto ? parseFloat(finalQty.toFixed(6)) : finalQty,
-                maxValue,
+                qty: isCrypto ? floorCryptoQuantityToCap(finalQty, currentPrice, usableMaxValue) : finalQty,
+                maxValue: usableMaxValue,
+                rawMaxValue: maxValue,
+                frictionReserve: usableNotionalRes.reservedFrictionUsd,
                 equity,
                 buyingPower,
                 riskPct: maxPct,
+                maxDollarRisk: plannedDollarRisk,
+                plannedDollarRisk,
+                stopDistance,
                 kellyActive: totalClosed >= 10,
                 alphaDecayActive: this._recentTrades.length >= 10
             };
@@ -1664,21 +1785,33 @@ class AutonomousTrader {
         // Rigorous Risk & Regime Pre-Flight Gate
         if (!hasPosition) {
             const side = signal.action.toLowerCase();
+            const activeExitCfg = this._activeTradeConfig || this.config;
+            const effStopPct = Number(activeExitCfg.stopLossPct || this.config.stopLossPct || 0.015);
+            const effTpPct = Number(activeExitCfg.takeProfitPct || this.config.takeProfitPct || 0.03);
             const stopLossPrice = side === 'buy'
-                ? currentPrice * (1 - this.config.stopLossPct)
-                : currentPrice * (1 + this.config.stopLossPct);
+                ? currentPrice * (1 - effStopPct)
+                : currentPrice * (1 + effStopPct);
             const takeProfitPrice = side === 'buy'
-                ? currentPrice * (1 + this.config.takeProfitPct)
-                : currentPrice * (1 - this.config.takeProfitPct);
+                ? currentPrice * (1 + effTpPct)
+                : currentPrice * (1 - effTpPct);
+
+            const compiledDsl = this.config.compiledCandidate?.compiledStrategy?.dsl || null;
+            const cachedRegimeObj = global.SOMA_TRADING?.regimeDetector?.getCachedRegimeInfo?.(this.symbol)
+                || global.SOMA_TRADING?.regimeDetector?.regimeCache?.get?.(this.symbol)?.data
+                || this._lastKnownRegime
+                || null;
 
             const riskCheck = tradingPerformanceGuard.evaluateTradeRisk({
                 symbol: this.symbol,
-                strategyId: this.preset || this.config.strategy || 'unknown',
+                strategyId: this._getActiveStrategyId(),
+                dsl: compiledDsl,
+                isDCA: this.config.dcaEnabled !== false && isAlpacaSpotCrypto(this.symbol),
+                allowedRegimes: compiledDsl?.entry?.allowedRegimes || null,
                 entryPrice: currentPrice,
                 stopLoss: stopLossPrice,
                 takeProfit: takeProfitPrice,
                 side: side === 'buy' ? 'long' : 'short',
-                regime: global.SOMA_TRADING?.regimeDetector?.getRegime?.(this.symbol)
+                regime: cachedRegimeObj
             });
 
             if (!riskCheck.allowed) {
@@ -1688,7 +1821,7 @@ class AutonomousTrader {
             }
         }
 
-        // Route to paper execution if Alpaca not connected
+        // Route to paper execution if Alpaca not connected or paperMode active
         if (this.paperMode) {
             return this._executePaperOrder(signal, sizing, currentPrice);
         }
@@ -1697,13 +1830,16 @@ class AutonomousTrader {
 
         try {
             // Calculate SL/TP prices (used for logging; _managePosition handles exits)
+            const activeExitCfg = this._activeTradeConfig || this.config;
+            const effStopPct = Number(activeExitCfg.stopLossPct || this.config.stopLossPct || 0.015);
+            const effTpPct = Number(activeExitCfg.takeProfitPct || this.config.takeProfitPct || 0.03);
             const stopLossPrice = side === 'buy'
-                ? currentPrice * (1 - this.config.stopLossPct)
-                : currentPrice * (1 + this.config.stopLossPct);
+                ? currentPrice * (1 - effStopPct)
+                : currentPrice * (1 + effStopPct);
 
             const takeProfitPrice = side === 'buy'
-                ? currentPrice * (1 + this.config.takeProfitPct)
-                : currentPrice * (1 - this.config.takeProfitPct);
+                ? currentPrice * (1 + effTpPct)
+                : currentPrice * (1 - effTpPct);
 
             console.log(`[AutonomousTrader] 📊 Executing ${side.toUpperCase()} ${sizing.qty} ${this.symbol} @ ~$${currentPrice.toFixed(2)}`);
             console.log(`[AutonomousTrader] SL: $${stopLossPrice.toFixed(2)}, TP: $${takeProfitPrice.toFixed(2)}`);
@@ -1714,6 +1850,17 @@ class AutonomousTrader {
                 stopLoss: stopLossPrice,
                 takeProfit: takeProfitPrice,
                 confidence: signal.confidence
+            });
+
+            // Pre-Trade Risk Gateway Interception (Fail-Closed)
+            await riskGateway.validateOrder({
+                symbol: this.symbol,
+                side,
+                qty: sizing.qty,
+                price: currentPrice,
+                broker: 'alpaca',
+                intent: 'entry',
+                isExit: false
             });
 
             // TWAP/VWAP institutional execution — slices large orders to minimize market impact
@@ -1771,8 +1918,8 @@ class AutonomousTrader {
             const guardrails = global.SOMA_TRADING?.guardrails;
             if (guardrails) {
                 guardrails.recordTrade(
-                    { symbol: this.symbol, side, qty: sizing.qty, value: sizing.qty * currentPrice },
-                    { success: true, orderId: order.id }
+                    { symbol: this.symbol, side, qty: sizing.qty, value: sizing.qty * (fillPrice || currentPrice) },
+                    { status: order.status || 'filled', filled_avg_price: fillPrice || currentPrice, orderId: order.id }
                 );
             }
 
@@ -1841,10 +1988,37 @@ class AutonomousTrader {
             this._logDecision('PAPER', 'REJECTED', 'Duplicate position or unsupported spot-crypto short entry');
             return null;
         }
+        const isDCA = this.config.dcaEnabled !== false && isAlpacaSpotCrypto(this.symbol);
+        const maxPaperCap = Number(this.config.maxPaperPositionUsd || this.config.maxPaperTradeValue || this.config.maxTradeValue || 250);
+        const baseRatio = this.config.dcaBaseRatio || 0.35;
+        const targetTotalQty = sizing.qty;
+        const requestedOrderQty = isClosingPosition
+            ? existingPaperPosition.qty
+            : (isDCA ? (floorCryptoQuantityToCap(targetTotalQty * baseRatio, currentPrice, maxPaperCap * baseRatio) || targetTotalQty) : targetTotalQty);
+
+        // Pre-Trade Risk Gateway Interception (Fail-Closed)
+        let paperAdmission;
+        try {
+            await riskGateway.validateOrder({
+                symbol: this.symbol,
+                side,
+                qty: requestedOrderQty,
+                price: currentPrice,
+                broker: 'paper',
+                intent: isClosingPosition ? 'exit' : 'entry',
+                isExit: isClosingPosition
+            });
+            paperAdmission = { source: 'RiskGateway', admitted: true, checkedAt: new Date().toISOString(), signal: signal.action };
+        } catch (riskErr) {
+            this._logDecision('RISK_GATEWAY', 'BLOCKED', riskErr.message, { isClosingPosition, requestedOrderQty });
+            this._recordRuntimeLifecycle('risk_gateway', 'blocked', { reason: riskErr.message });
+            return null;
+        }
+
         const fill = paperExecutionSimulator.simulateFill({
             symbol: this.symbol,
             side,
-            qty: isClosingPosition ? existingPaperPosition.qty : sizing.qty,
+            qty: requestedOrderQty,
             referencePrice: currentPrice,
             bars: this._executionCostBars(),
             allowPartialFill: !isClosingPosition
@@ -1902,6 +2076,13 @@ class AutonomousTrader {
                 }).catch(() => {});
             } else {
                 this._paperPortfolio.balance -= cost;
+                const entryExitCfg = this._entryExitConfig();
+                const effStopPct = Number(entryExitCfg.stopLossPct || this.config.stopLossPct || 0.02);
+                const effTpPct = Number(entryExitCfg.takeProfitPct || this.config.takeProfitPct || 0.04);
+                const stopLossPrice = fillPrice * (1 - effStopPct);
+                const takeProfitPrice = fillPrice * (1 + effTpPct);
+                const trailingStopPct = Number(entryExitCfg.trailingStopPct || 0) || null;
+                const maxHoldMs = Number(entryExitCfg.maxPositionAgeMs || 0) || null;
                 let tradeId = null;
                 try {
                     const abArm = abTestFramework.assignArm();
@@ -1917,15 +2098,48 @@ class AutonomousTrader {
                         expectedPrice: currentPrice,
                         slippagePct: fill.slippagePct,
                         entryFee: fill.fee,
+                        stopLoss: stopLossPrice,
+                        takeProfit: takeProfitPrice,
+                        trailingStopPct,
+                        maxHoldMs,
+                        mode: 'paper',
+                        broker: 'autonomous_paper',
+                        paperFill: fill,
+                        paperAdmission,
                         strategy: attribution.strategyId,
-                        attribution,
-                        regime: this._lastSignal?.regime || null,
+                        attribution: this._paperTradeIdentity(attribution, signal),
+                        regime: this._lastSignal?.regime || this._lastKnownRegime || null,
                         signalScores: this._signalScoresWithAttribution(this.symbol)
+                    });
+                    global.SOMA_PAPER_GUARDIAN?.registerTrade?.({
+                        id: tradeId,
+                        orderId: mockOrder.id,
+                        entryPrice: fillPrice
                     });
                 } catch (logErr) {
                     console.warn('[AutonomousTrader] Paper SQLite entry failed:', logErr.message);
                 }
-                this._paperPortfolio.positions[this.symbol] = { side: 'long', qty: filledQty, entryPrice: fillPrice, tradeId, fees: fill.fee, openedAt: Date.now(), regime: this._lastKnownRegime, attribution: this._tradeAttribution(), exitConfig: this._entryExitConfig() };
+                this._paperPortfolio.positions[this.symbol] = {
+                    symbol: this.symbol,
+                    side: 'long',
+                    qty: filledQty,
+                    entryPrice: fillPrice,
+                    tradeId,
+                    fees: fill.fee,
+                    openedAt: Date.now(),
+                    regime: this._lastKnownRegime,
+                    attribution: this._tradeAttribution(),
+                    exitConfig: this._entryExitConfig(),
+                    dca: isDCA ? {
+                        enabled: true,
+                        targetTotalQty,
+                        maxSafetyOrders: 2,
+                        safetyOrdersFilled: 0,
+                        baseOrderPrice: fillPrice,
+                        baseOrderQty: filledQty,
+                        orders: [{ tier: 'BASE', price: fillPrice, qty: filledQty, fee: fill.fee, time: Date.now() }]
+                    } : null
+                };
                 this._recordRuntimeLifecycle('paper_order_fill', 'open', {
                     tradeId,
                     orderId: mockOrder.id,
@@ -1987,6 +2201,13 @@ class AutonomousTrader {
             } else {
                 // Open short
                 this._paperPortfolio.balance += fillPrice * filledQty - fill.fee;
+                const entryExitCfg = this._entryExitConfig();
+                const effStopPct = Number(entryExitCfg.stopLossPct || this.config.stopLossPct || 0.02);
+                const effTpPct = Number(entryExitCfg.takeProfitPct || this.config.takeProfitPct || 0.04);
+                const stopLossPrice = fillPrice * (1 + effStopPct);
+                const takeProfitPrice = fillPrice * (1 - effTpPct);
+                const trailingStopPct = Number(entryExitCfg.trailingStopPct || 0) || null;
+                const maxHoldMs = Number(entryExitCfg.maxPositionAgeMs || 0) || null;
                 let tradeId = null;
                 try {
                     const abArm = abTestFramework.assignArm();
@@ -2002,15 +2223,28 @@ class AutonomousTrader {
                         expectedPrice: currentPrice,
                         slippagePct: fill.slippagePct,
                         entryFee: fill.fee,
+                        stopLoss: stopLossPrice,
+                        takeProfit: takeProfitPrice,
+                        trailingStopPct,
+                        maxHoldMs,
+                        mode: 'paper',
+                        broker: 'autonomous_paper',
+                        paperFill: fill,
+                        paperAdmission,
                         strategy: attribution.strategyId,
-                        attribution,
-                        regime: this._lastSignal?.regime || null,
+                        attribution: this._paperTradeIdentity(attribution, signal),
+                        regime: this._lastSignal?.regime || this._lastKnownRegime || null,
                         signalScores: this._signalScoresWithAttribution(this.symbol)
+                    });
+                    global.SOMA_PAPER_GUARDIAN?.registerTrade?.({
+                        id: tradeId,
+                        orderId: mockOrder.id,
+                        entryPrice: fillPrice
                     });
                 } catch (logErr) {
                     console.warn('[AutonomousTrader] Paper SQLite entry failed:', logErr.message);
                 }
-                this._paperPortfolio.positions[this.symbol] = { side: 'short', qty: filledQty, entryPrice: fillPrice, tradeId, fees: fill.fee, openedAt: Date.now(), regime: this._lastKnownRegime, attribution: this._tradeAttribution(), exitConfig: this._entryExitConfig() };
+                this._paperPortfolio.positions[this.symbol] = { symbol: this.symbol, side: 'short', qty: filledQty, entryPrice: fillPrice, tradeId, fees: fill.fee, openedAt: Date.now(), regime: this._lastKnownRegime, attribution: this._tradeAttribution(), exitConfig: this._entryExitConfig() };
                 this._recordRuntimeLifecycle('paper_order_fill', 'open', {
                     tradeId,
                     orderId: mockOrder.id,
@@ -2027,6 +2261,14 @@ class AutonomousTrader {
         }
 
         this._paperPortfolio.trades.push({ symbol: this.symbol, side, qty: filledQty, requestedQty: sizing.qty, price: fillPrice, fee: fill.fee, latencyMs: fill.latencyMs, timestamp: Date.now() });
+        if (!isClosingPosition && global.SOMA_TRADING?.guardrails?.recordTrade) {
+            try {
+                global.SOMA_TRADING.guardrails.recordTrade(
+                    { symbol: this.symbol, side, qty: filledQty, value: filledQty * fillPrice },
+                    { status: fill.status || 'filled', filled_avg_price: fillPrice, orderId: mockOrder.id }
+                );
+            } catch (_) { /* non-fatal */ }
+        }
 
         this._stats.tradesExecuted++;
         this._stats.totalDecisions++;
@@ -2053,6 +2295,8 @@ class AutonomousTrader {
             openedAt: pos.openedAt || null,
             regime: pos.regime || null,
             attribution: pos.attribution || null,
+            exitConfig: pos.exitConfig || null,
+            dca: pos.dca || null,
         }));
         this._positionCacheTime = 0;
 
@@ -2079,6 +2323,8 @@ class AutonomousTrader {
                 openedAt: pos.openedAt || null,
                 regime: pos.regime || null,
                 attribution: pos.attribution || null,
+                exitConfig: pos.exitConfig || null,
+                dca: pos.dca || null,
             }));
             return;
         }
@@ -2133,20 +2379,130 @@ class AutonomousTrader {
             pnlPct = position.unrealizedPnlPct / 100;
         }
 
-        const sym = position.symbol;
+        const sym = position.symbol || this.symbol;
         const cfg = position.exitConfig || this._paperPortfolio?.positions?.[sym]?.exitConfig || this._activeTradeConfig;
         const trailingStopPct = cfg.trailingStopPct || 0.03;
+        const dca = position.dca || this._paperPortfolio?.positions?.[sym]?.dca;
+        const dcaActive = Boolean(this.paperMode && dca && dca.enabled && position.side === 'long');
+        const maxSO = dca?.maxSafetyOrders || 2;
+        const hardStopLimit = -(this.config.dcaHardStopPct || 0.045);
 
-        // Catalog experiments obey their frozen exit recipe, not the legacy
-        // two-hour profit-bank / extended-winner heuristics.
+        // Smart DCA Safety Order Laddering (3Commas / Pionex institutional model)
+        // Executed ahead of ecosystemLane & legacy stop checks so 35% base entries can average down cleanly.
+        if (dcaActive && pnlPct < cfg.takeProfitPct) {
+            const basePrice = dca.baseOrderPrice || position.entryPrice;
+            const dropFromBase = (currentPrice - basePrice) / basePrice;
+            const so1Triggered = dca.safetyOrdersFilled === 0 && dropFromBase <= -(this.config.dcaSafety1DropPct || 0.012);
+            const so2Triggered = dca.safetyOrdersFilled === 1 && dropFromBase <= -(this.config.dcaSafety2DropPct || 0.024);
+
+            if ((so1Triggered || so2Triggered) && dca.safetyOrdersFilled < maxSO) {
+                const liveRegime = String(
+                    global.SOMA_TRADING?.regimeDetector?.getCachedRegimeInfo?.(sym)?.regime
+                    || global.SOMA_TRADING?.regimeDetector?.getCachedRegime?.(sym)
+                    || ''
+                ).toUpperCase();
+                const missionBlocked = Boolean(
+                    global.SOMA_TRADING_MISSION?.state?.controlled
+                    && !global.SOMA_TRADING_MISSION.canEnter(sym, this.config)
+                );
+                const guardrailsHalted = Boolean(
+                    global.SOMA_TRADING?.guardrails?.state?.tradingHalted
+                    || global.SOMA_TRADING?.guardrails?.isTradingHalted?.()
+                );
+                const dcaBlockedReason = this.config.entriesPaused ? 'entries_paused'
+                    : riskGateway?.isHardHalted ? 'risk_gateway_hard_halt'
+                    : guardrailsHalted ? 'guardrails_halted'
+                    : missionBlocked ? 'mission_entry_blocked'
+                    : liveRegime === 'CRASH' ? 'crash_regime_blocked'
+                    : null;
+                if (dcaBlockedReason) {
+                    this._logDecision('DCA_BLOCKED', dcaBlockedReason, `Blocked Smart DCA safety order on ${sym}: ${dcaBlockedReason}`);
+                } else {
+                    const ratio = dca.safetyOrdersFilled === 0
+                        ? (this.config.dcaSafety1Ratio || 0.35)
+                        : (this.config.dcaSafety2Ratio || 0.30);
+                    const maxPaperCap = Number(this.config.maxPaperPositionUsd || this.config.maxPaperTradeValue || this.config.maxTradeValue || 250);
+                    const targetQty = floorCryptoQuantityToCap(dca.targetTotalQty * ratio, currentPrice, maxPaperCap * ratio);
+
+                    if (targetQty > 0) {
+                        const fill = paperExecutionSimulator.simulateFill({
+                            symbol: sym,
+                            side: 'buy',
+                            qty: targetQty,
+                            referencePrice: currentPrice,
+                            bars: this._executionCostBars(),
+                            allowPartialFill: false
+                        });
+
+                        if (fill.accepted) {
+                            const cost = fill.filledPrice * fill.filledQty + fill.fee;
+                            if (cost <= this._paperPortfolio.balance) {
+                                const oldVWAP = position.entryPrice;
+                                const paperPos = this._paperPortfolio.positions[sym];
+                                let outcome;
+                                try {
+                                    const tradeId = position.tradeId || paperPos?.tradeId;
+                                    if (tradeId == null) throw new Error('Missing durable paper trade ID');
+                                    outcome = tradeLogger.updateTradeDcaFill(tradeId, {
+                                        safetyOrdersFilled: dca.safetyOrdersFilled + 1,
+                                        step: `SO${dca.safetyOrdersFilled + 1}`,
+                                        addedQty: fill.filledQty,
+                                        fillPrice: fill.filledPrice,
+                                        paperFill: fill,
+                                        lifecycleId: this._runtimeSessionId
+                                    });
+                                    if (!outcome || outcome.action === 'conflict_quarantined') {
+                                        console.warn('[AutonomousTrader] Paper SQLite DCA fill not applied:', outcome?.action ?? 'missing evidence');
+                                    }
+                                } catch (dcaLogErr) {
+                                    console.warn('[AutonomousTrader] Paper SQLite DCA update failed:', dcaLogErr.message);
+                                }
+
+                                if (outcome?.action === 'applied') {
+                                    const { positionQty: newQty, positionEntryPrice: newVWAP, cumulativeEntryFeesAfter: fees } = outcome;
+                                    this._paperPortfolio.balance -= cost;
+                                    position.qty = newQty;
+                                    position.entryPrice = newVWAP;
+                                    position.fees = fees;
+                                    dca.safetyOrdersFilled += 1;
+                                    dca.orders.push({
+                                        tier: `SO${dca.safetyOrdersFilled}`, price: fill.filledPrice, qty: fill.filledQty,
+                                        fee: outcome.feeApplied, time: Date.now()
+                                    });
+                                    const openEntry = this._openPositions.find(p => p.symbol === sym);
+                                    for (const projection of [paperPos, openEntry].filter(Boolean)) {
+                                        Object.assign(projection, { qty: newQty, entryPrice: newVWAP, fees, dca });
+                                    }
+
+                                    this._positionHighWater.delete(sym);
+                                    this._logDecision('DCA', `SAFETY_ORDER_${dca.safetyOrdersFilled}`,
+                                        `Smart DCA averaged down ${sym}: SO${dca.safetyOrdersFilled} filled @ $${fill.filledPrice.toFixed(2)} | new VWAP: $${newVWAP.toFixed(2)} (qty: ${newQty.toFixed(4)})`,
+                                        { oldVWAP, newVWAP, fillPrice: fill.filledPrice, fee: outcome.feeApplied, newQty }
+                                    );
+                                    return false; // Safely held and re-averaged
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Catalog experiments obey their frozen exit recipe, armed with positive-excursion trailing stops
+        // and Smart DCA safety-order noise protection.
         if (this.config.ecosystemLane) {
             const peak = Math.max(0, this._positionHighWater.get(sym) || 0, pnlPct);
             this._positionHighWater.set(sym, peak);
             const drawFromPeak = (peak - pnlPct) / (1 + peak);
+            const trailingArmed = peak >= Math.max(trailingStopPct * 0.5, 0.005);
+            const dcaHoldingNoise = dcaActive && dca.safetyOrdersFilled < maxSO && pnlPct > hardStopLimit;
+            const stopHit = dcaActive
+                ? (pnlPct <= hardStopLimit || (!dcaHoldingNoise && pnlPct <= -cfg.stopLossPct))
+                : (pnlPct <= -cfg.stopLossPct);
             const age = position.openedAt ? Date.now() - position.openedAt : 0;
             const reason = pnlPct >= cfg.takeProfitPct ? 'TAKE_PROFIT'
-                : pnlPct <= -cfg.stopLossPct ? 'STOP_LOSS'
-                    : drawFromPeak >= trailingStopPct ? 'TRAILING_STOP'
+                : stopHit ? 'STOP_LOSS'
+                    : (trailingArmed && drawFromPeak >= trailingStopPct) ? 'TRAILING_STOP'
                         : age >= (cfg.maxPositionAgeMs || this.config.maxPositionAgeMs) ? 'TIME_EXIT' : null;
             return reason ? Boolean(await this._closePosition(position, reason, currentPrice)) : false;
         }
@@ -2222,6 +2578,21 @@ class AutonomousTrader {
             return Boolean(await this._closePosition(position, 'TAKE_PROFIT', currentPrice));
         }
 
+        if (dcaActive) {
+            // Hard stop loss for DCA position: only fires if all safety orders filled OR drop exceeds emergency floor (-4.5%)
+            if (pnlPct <= hardStopLimit || (dca.safetyOrdersFilled >= maxSO && pnlPct <= -cfg.stopLossPct)) {
+                this._logDecision('MANAGE', 'STOP_LOSS',
+                    `DCA Hard stop loss hit: ${(pnlPct * 100).toFixed(2)}% (limit ${(hardStopLimit * 100).toFixed(1)}%)`,
+                    { position, currentPrice, dcaOrders: dca.safetyOrdersFilled });
+                return Boolean(await this._closePosition(position, 'STOP_LOSS', currentPrice));
+            }
+
+            // If safety orders still pending and not at emergency stop, hold through noise
+            if (dca.safetyOrdersFilled < maxSO && pnlPct <= -cfg.stopLossPct) {
+                return false;
+            }
+        }
+
         // Hard stop loss
         if (pnlPct <= -cfg.stopLossPct) {
             this._logDecision('MANAGE', 'STOP_LOSS',
@@ -2237,7 +2608,7 @@ class AutonomousTrader {
      */
     async _closePosition(position, reason, fillPriceOverride = null) {
         this._closeInFlight ||= new Map();
-        const key = position.symbol;
+        const key = position.symbol || this.symbol;
         if (this._closeInFlight.has(key)) return this._closeInFlight.get(key);
         const pending = Promise.resolve().then(() => this._closePositionUnlocked(position, reason, fillPriceOverride));
         this._closeInFlight.set(key, pending);
@@ -2250,16 +2621,32 @@ class AutonomousTrader {
     }
 
     async _closePositionUnlocked(position, reason, fillPriceOverride = null) {
+        const sym = position.symbol || this.symbol;
         // Handle paper mode close
         if (this.paperMode) {
-            const pos = this._paperPortfolio.positions[position.symbol];
+            const pos = this._paperPortfolio.positions[sym];
             if (pos) {
                 // position.currentPrice starts at entryPrice in paper mode and only
-                // updates on stream ticks — prefer the manage cycle's market price.
                 const referencePrice = fillPriceOverride ?? position.currentPrice;
                 const closeSide = pos.side === 'long' ? 'sell' : 'buy';
+                try {
+                    await riskGateway.validateOrder({
+                        symbol: sym,
+                        side: closeSide,
+                        qty: pos.qty,
+                        price: referencePrice,
+                        broker: 'paper',
+                        intent: 'exit',
+                        isExit: true,
+                        reduceOnly: true,
+                        heldQty: pos.qty
+                    });
+                } catch (exitRiskErr) {
+                    this._logDecision('PAPER', 'REJECTED', `Paper close blocked by RiskGateway: ${exitRiskErr.message}`);
+                    return null;
+                }
                 const fill = paperExecutionSimulator.simulateFill({
-                    symbol: position.symbol,
+                    symbol: sym,
                     side: closeSide,
                     qty: pos.qty,
                     referencePrice,
@@ -2275,7 +2662,7 @@ class AutonomousTrader {
                     });
                     return null;
                 }
-                this._positionHighWater.delete(position.symbol);
+                this._positionHighWater.delete(sym);
                 const fillPrice = fill.filledPrice;
                 const grossPnl = pos.side === 'long'
                     ? (fillPrice - pos.entryPrice) * pos.qty
@@ -2288,17 +2675,17 @@ class AutonomousTrader {
                 // Adaptive signal weight update — teach the library what worked/didn't
                 // Signal learning has one owner: the durable closed-trade
                 // replay. This avoids double counting and survives restarts.
-                this._signalScoresAtEntry.delete(position.symbol);
+                this._signalScoresAtEntry.delete(sym);
 
                 // UCB1 strategy outcome — teach mission control which profile performs best
                 const entryStrategyId = resolvePositionStrategyId(pos, position, this._getActiveStrategyId());
                 missionControlRuntime.recordStrategyOutcome(entryStrategyId, pnlPct, position.regime || this._lastKnownRegime, 'live');
 
                 // A/B test outcome
-                const abEntry = this._abTestArmAtEntry.get(position.symbol);
+                const abEntry = this._abTestArmAtEntry.get(sym);
                 if (abEntry) {
-                    abTestFramework.recordOutcome(abEntry.arm, pos.tradeId || position.symbol, pnlPct * 100);
-                    this._abTestArmAtEntry.delete(position.symbol);
+                    abTestFramework.recordOutcome(abEntry.arm, pos.tradeId || sym, pnlPct * 100);
+                    this._abTestArmAtEntry.delete(sym);
                 }
 
                 if (pos.side === 'long') {
@@ -2308,14 +2695,15 @@ class AutonomousTrader {
                 }
                 this._stats.sessionPnL += pnl;
                 this._recordTradeResult(pnl);
-                delete this._paperPortfolio.positions[position.symbol];
-                this._openPositions = this._openPositions.filter(p => p.symbol !== position.symbol);
+                delete this._paperPortfolio.positions[sym];
+                this._openPositions = this._openPositions.filter(p => p.symbol !== sym);
                 try {
-                    tradeLogger.logTradeExit(pos.tradeId || position.symbol, {
+                    tradeLogger.logTradeExit(pos.tradeId || sym, {
                         exitPrice: fillPrice,
                         pnl,
                         pnlPct,
                         exitFee,
+                        paperFill: fill,
                         reason
                     });
                 } catch (logErr) {
@@ -2323,7 +2711,7 @@ class AutonomousTrader {
                 }
                 this._recordRuntimeLifecycle('position_close', 'closed', {
                     tradeId: pos.tradeId || null,
-                    symbol: position.symbol,
+                    symbol: sym,
                     side: pos.side,
                     qty: pos.qty,
                     exitPrice: fillPrice,
@@ -2336,18 +2724,18 @@ class AutonomousTrader {
                     reason
                 });
                 this._logDecision('TRADE', pos.side === 'long' ? 'SELL' : 'BUY',
-                    `[PAPER] Closed ${pos.side} ${pos.qty} ${position.symbol} — ${reason} (P&L: $${pnl.toFixed(2)})`, {
-                        symbol: position.symbol, pnl, grossPnl, entryFee, exitFee,
+                    `[PAPER] Closed ${pos.side} ${pos.qty} ${sym} — ${reason} (P&L: $${pnl.toFixed(2)})`, {
+                        symbol: sym, pnl, grossPnl, entryFee, exitFee,
                         slippagePct: fill.slippagePct, reason,
                         paperBalance: this._paperPortfolio.balance.toFixed(2),
                         confidence: 1.0, status: 'filled'
                     });
-                console.log(`[AutonomousTrader] 📄 PAPER Closed ${position.symbol}: ${reason} (P&L: $${pnl.toFixed(2)}, Balance: $${this._paperPortfolio.balance.toFixed(2)})`);
+                console.log(`[AutonomousTrader] 📄 PAPER Closed ${sym}: ${reason} (P&L: $${pnl.toFixed(2)}, Balance: $${this._paperPortfolio.balance.toFixed(2)})`);
                 flushPerformanceSummaryCache(); // dashboard reflects new P&L immediately
                 // Broadcast trade close for WS dashboard notifications
                 try {
                     messageBroker.publish('trade.closed', {
-                        symbol: position.symbol,
+                        symbol: sym,
                         side: pos.side,
                         pnl: parseFloat(pnl.toFixed(2)),
                         pnlPct: parseFloat((pnlPct * 100).toFixed(2)),
@@ -2364,36 +2752,49 @@ class AutonomousTrader {
 
         try {
             const closeSide = position.side === 'long' ? 'sell' : 'buy';
+            const isCrypto = isAlpacaSpotCrypto(sym);
+
+            await riskGateway.validateOrder({
+                symbol: sym,
+                side: closeSide,
+                qty: position.qty,
+                price: position.currentPrice || 0,
+                broker: 'alpaca',
+                intent: 'exit',
+                isExit: true,
+                reduceOnly: true,
+                heldQty: position.qty
+            });
 
             const order = await alpacaService.client.createOrder({
-                symbol: position.symbol,
+                symbol: isCrypto ? sym.replace('-', '/') : sym,
                 qty: position.qty,
                 side: closeSide,
                 type: 'market',
-                time_in_force: 'day'
+                time_in_force: isCrypto ? 'gtc' : 'day'
             });
 
             // Adaptive signal weight update
-            this._signalScoresAtEntry.delete(position.symbol);
+            this._signalScoresAtEntry.delete(sym);
 
             // UCB1 strategy outcome
             const entryStrategyId = resolvePositionStrategyId(null, position, this._getActiveStrategyId());
             missionControlRuntime.recordStrategyOutcome(entryStrategyId, (position.unrealizedPnlPct || 0) / 100, position.regime || this._lastKnownRegime, 'live');
 
             // A/B test outcome
-            const abEntry = this._abTestArmAtEntry.get(position.symbol);
+            const abEntry = this._abTestArmAtEntry.get(sym);
             if (abEntry) {
-                abTestFramework.recordOutcome(abEntry.arm, position.symbol, position.unrealizedPnlPct || 0);
-                this._abTestArmAtEntry.delete(position.symbol);
+                abTestFramework.recordOutcome(abEntry.arm, sym, position.unrealizedPnlPct || 0);
+                this._abTestArmAtEntry.delete(sym);
             }
 
             this._stats.sessionPnL += position.unrealizedPnl;
             this._recordTradeResult(position.unrealizedPnl || 0);
 
             this._logDecision('TRADE', closeSide.toUpperCase(),
-                `Closed ${position.side} ${position.qty} ${position.symbol} — ${reason} (P&L: $${position.unrealizedPnl.toFixed(2)})`, {
+                `Closed ${position.side} ${position.qty} ${sym} — ${reason} (P&L: $${position.unrealizedPnl.toFixed(2)})`, {
                     orderId: order.id,
-                    symbol: position.symbol,
+                    symbol: sym,
                     side: closeSide,
                     qty: position.qty,
                     price: position.currentPrice,
@@ -2405,13 +2806,13 @@ class AutonomousTrader {
 
             // Log exit to SQLite
             try {
-                tradeLogger.logTradeExit(position.symbol, {
+                tradeLogger.logTradeExit(sym, {
                     exitPrice: position.currentPrice,
                     pnl: position.unrealizedPnl,
                     reason
                 });
                 this._recordRuntimeLifecycle('position_close', 'closed', {
-                    symbol: position.symbol,
+                    symbol: sym,
                     side: position.side,
                     qty: position.qty,
                     exitPrice: position.currentPrice,
@@ -2422,12 +2823,12 @@ class AutonomousTrader {
                 });
             } catch (e) { /* non-critical */ }
 
-            console.log(`[AutonomousTrader] 📤 Closed ${position.symbol}: ${reason} (P&L: $${position.unrealizedPnl.toFixed(2)})`);
+            console.log(`[AutonomousTrader] 📤 Closed ${sym}: ${reason} (P&L: $${position.unrealizedPnl.toFixed(2)})`);
             flushPerformanceSummaryCache(); // dashboard reflects new P&L immediately;
 
             // Send notification
             notificationService.sendTradeNotification({
-                symbol: position.symbol,
+                symbol: sym,
                 side: position.side,
                 qty: position.qty,
                 entryPrice: position.entryPrice,
@@ -2436,7 +2837,7 @@ class AutonomousTrader {
                 pnlPct: position.unrealizedPnlPct,
                 reason: reason
             });
-            this._positionHighWater.delete(position.symbol);
+            this._positionHighWater.delete(sym);
             return order;
         } catch (error) {
             console.error(`[AutonomousTrader] Failed to close position:`, error.message);
@@ -2513,17 +2914,18 @@ class AutonomousTrader {
             console.error(`[AutonomousTrader] 🚨 WATCHDOG: Trading loop stalled! Last cycle was ${staleSec}s ago (threshold: ${Math.round(threshold / 1000)}s)`);
             this._logDecision('SYSTEM', 'WATCHDOG', `Trading loop stalled — ${staleSec}s since last cycle`, { elapsed, threshold });
 
-            // Attempt recovery: restart the interval
+            // Attempt recovery: clear timeout, reset in-flight lock, and re-arm serialized timeout chain
             try {
-                clearInterval(this._loopTimer);
-                this._loopTimer = setInterval(() => {
-                    this._runCycle().catch(err => {
-                        console.error('[AutonomousTrader] Cycle error:', err.message);
-                        this._stats.errors++;
-                    });
-                }, this.config.analysisIntervalMs);
-                console.log('[AutonomousTrader] ♻️ Watchdog restarted the trading loop interval');
-                this._logDecision('SYSTEM', 'RECOVERY', 'Watchdog restarted trading loop interval');
+                clearTimeout(this._loopTimer);
+                this._cycleInFlight = false;
+                this._runCycle().catch(err => {
+                    console.error('[AutonomousTrader] Cycle error:', err.message);
+                    this._stats.errors++;
+                }).finally(() => {
+                    if (this.isRunning) this._scheduleNext?.();
+                });
+                console.log('[AutonomousTrader] ♻️ Watchdog restarted serialized trading loop');
+                this._logDecision('SYSTEM', 'RECOVERY', 'Watchdog restarted serialized trading loop');
             } catch (e) {
                 console.error('[AutonomousTrader] Watchdog recovery failed:', e.message);
             }
@@ -2582,6 +2984,15 @@ class AutonomousTrader {
             runtimeProfile: this._runtimeProfile,
             config: this.config
         });
+    }
+
+    _paperTradeIdentity(attribution, signal) {
+        const recipe = this.config.compiledCandidate?.compiledStrategy;
+        const source = signal?.source || (recipe ? 'compiled_strategy' : 'autonomous_trader_rules');
+        return { ...attribution, symbol: this.symbol, timeframe: this.config.timeframe,
+            signalSource: source, ruleVersion: recipe?.id || attribution.strategyVersion,
+            parameterHash: paperParameterHash(recipe?.dsl || this.config),
+            runId: this._runtimeSessionId };
     }
 
     _tradeAttribution() {

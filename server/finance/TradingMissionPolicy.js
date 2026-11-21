@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { ecosystemPaperConfig, ecosystemCandidate, ECOSYSTEM_SYMBOLS } from './TradingEcosystemCatalog.js';
+import { ecosystemPaperConfig, ecosystemCandidate, ECOSYSTEM_SYMBOLS, MISSION_SUPPORTED_SYMBOLS } from './TradingEcosystemCatalog.js';
 import { TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
 
 export const MISSION_POLICY_VERSION = 'paper-mission-v1';
@@ -12,7 +12,11 @@ const MODES = new Set(['trend', 'mean_reversion', 'range_reversion', 'rsi_revers
 export function missionCandidate(input) {
     const candidate = structuredClone(input);
     const dsl = candidate?.compiledStrategy?.dsl;
-    if (!ECOSYSTEM_SYMBOLS.includes(candidate?.symbol) || candidate.researchOnly
+    const isCatalogCandidate = String(candidate?.id || '').startsWith('ecosystem-');
+    const symbolAllowed = isCatalogCandidate
+        ? ECOSYSTEM_SYMBOLS.includes(candidate?.symbol)
+        : MISSION_SUPPORTED_SYMBOLS.includes(candidate?.symbol);
+    if (!symbolAllowed || candidate.researchOnly
         || candidate.ecosystemLane === 'grid' || !dsl || !MODES.has(dsl.entry?.mode)
         || dsl.entry?.direction !== 'long_only' || dsl.execution?.style !== 'taker_market'
         || !['1Min', '5Min', '15Min', '1H', '4H', '1D'].includes(dsl.execution?.timeframe)
@@ -53,12 +57,13 @@ export function assessMissionCandidate({ candidate, forward, historical, data })
     if (!historical || !Number.isFinite(historical.netPnl)) reasons.push('No current after-cost historical audit');
     if (historical?.frictionPassed !== true) reasons.push('Profit target does not clear the modeled cost buffer');
     if (historical?.observedCloses >= 5 && historical.netPnl <= 0) reasons.push('Historical evaluation loses after costs');
-    if (forward.trades >= 5 && forward.netPnl <= 0) reasons.push('Current-version paper outcomes lose after costs');
-    if (forward.netPnl <= -10) reasons.push('Paper experiment loss budget reached ($10)');
+    const riskHistory = forward.riskHistory || forward;
+    if (riskHistory.trades >= 5 && riskHistory.netPnl <= 0) reasons.push('Current-version recorded outcomes lose after costs');
+    if (riskHistory.netPnl <= -10) reasons.push('Paper experiment loss budget reached ($10)');
     const supported = forward.trades >= 30 && forward.netPnl > 0 && forward.profitFactor >= 1.2;
     // A bounded experiment is not a profitable strategy. Ten completed trials
     // without enough promise require research/revision, not perpetual resets.
-    if (!supported && forward.trades >= 10 && !(forward.netPnl > 0 && forward.profitFactor >= 1.2)) {
+    if (!supported && riskHistory.trades >= 10 && !(forward.netPnl > 0 && forward.profitFactor >= 1.2)) {
         reasons.push('Exploratory sample exhausted without sufficient after-cost evidence');
     }
     const historicalSupport = historical?.observedCloses >= 5 && historical.netPnl > 0;

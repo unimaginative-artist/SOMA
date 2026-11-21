@@ -8,8 +8,9 @@
  * 2. TIER_LOCAL (Small local/fallback models: Qwen, Llama, LoRAs): Strictly sandboxed to SOMA root,
  *    shell disabled, read-only/data-only writes.
  * 
- * HARD BOUNDARY: Windows system files, personal directories, and root drives outside "The Stack"
- * are unconditionally blocked for all models.
+ * General model filesystem tools stay inside The Stack. Authenticated owner
+ * conversations can additionally receive a separate typed, read-only computer
+ * discovery capability. That capability never authorizes mutation or shell work.
  */
 
 import path from 'path';
@@ -42,7 +43,9 @@ const RESTRICTED_TOOLS = new Set([
     'computer_control',
     'perform_self_surgery',
     'autonomous_computer_use',
-    'gmn_ban_node'
+    'gmn_ban_node',
+    'load_arbiter',
+    'unload_arbiter'
 ]);
 
 // SOMA repository root and The Stack parent root

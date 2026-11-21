@@ -1,0 +1,68 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import express from 'express';
+import puppeteer from 'puppeteer';
+import CampaignEngine from '../core/rpg/CampaignEngine.js';
+import CampaignRecaps from '../core/rpg/CampaignRecaps.js';
+import createCampaignRoutes from '../server/routes/campaignRoutes.js';
+
+test('Campaign Master plays, rolls back, exports and resumes a scene through the browser', { timeout: 45_000 }, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'soma-game-browser-'));
+    const engine = new CampaignEngine({ dataDir: path.join(root, 'campaigns'), rng: sides => sides === 6 ? 6 : 1 });
+    const recaps = new CampaignRecaps({ engine, dataDir: path.join(root, 'recaps') });
+    const app = express(); app.use(express.json());
+    app.use('/api/campaigns', createCampaignRoutes({}, { engine, recaps, model: { health: async () => ({ available: false }) } }));
+    app.use(express.static(path.resolve('frontend/public')));
+    const server = await new Promise(resolve => { const instance = app.listen(0, '127.0.0.1', () => resolve(instance)); });
+    const browser = await puppeteer.launch({ headless: true });
+    t.after(async () => {
+        await browser.close(); await new Promise(resolve => server.close(resolve));
+        assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir())+path.sep)); fs.rmSync(root, { recursive: true, force: true });
+    });
+    const page = await browser.newPage(); await page.setViewport({ width: 1440, height: 1000 });
+    const errors = []; page.on('pageerror', error => errors.push(error.message));
+    const url = `http://127.0.0.1:${server.address().port}/campaign-master.html?campaign=browser-test`;
+    await page.goto(url, { waitUntil: 'networkidle0' });
+    await page.click('summary');
+    await page.type('#player-name', 'Ben'); await page.type('#character-name', 'Mr Green');
+    async function clickAndWait(selector, end) {
+        const waiting = page.waitForResponse(response => response.url().endsWith(end) && response.request().method() === 'POST');
+        await page.click(selector); const response = await waiting; assert.equal(response.status(), 200, await response.text());
+        await page.waitForFunction(() => !document.getElementById('send').disabled);
+    }
+    await clickAndWait('#add-character', '/command');
+    assert.equal(Object.keys(engine.view('browser-test').world.characters).length, 1);
+    await clickAndWait('#exits button', '/command');
+    assert.equal(engine.view('browser-test').world.sceneId, 'office');
+    const before = engine.view('browser-test').revision;
+    await page.type('#utterance', 'What if we kill the general and steal his gun?');
+    await clickAndWait('#send', '/turn');
+    assert.equal(engine.view('browser-test').revision, before);
+    await page.type('#utterance', 'I kill the general and take his gun.');
+    await clickAndWait('#send', '/turn');
+    assert.equal(engine.snapshot('browser-test').world.npcs.general.hp, 0);
+    assert.equal(Object.values(engine.view('browser-test').world.characters)[0].inventory.revolver, 1);
+    await page.type('#utterance', 'SOMA, roll that back please.');
+    await clickAndWait('#send', '/turn');
+    assert.equal(engine.snapshot('browser-test').world.npcs.general.hp, 6);
+    assert.equal(Object.values(engine.view('browser-test').world.characters)[0].inventory.revolver, undefined);
+    await clickAndWait('#search-desk', '/command');
+    assert.ok(engine.view('browser-test').world.facts.some(fact => fact.id === 'desk-letter'));
+    const html = await page.content();
+    assert.ok(!html.includes('contraband medicine')); assert.ok(!html.includes('second ledger'));
+    await clickAndWait('#export', '/end');
+    const character = Object.values(engine.view('browser-test').world.characters)[0];
+    assert.ok(fs.existsSync(path.join(root, `recaps/browser-test/session-1/characters/${character.id}.md`)));
+    await page.click('#read-recap');
+    await page.waitForFunction(() => document.getElementById('recap').textContent.includes('party recap'));
+    assert.ok(!(await page.$eval('#recap', node => node.textContent)).includes('General Voss is dead'));
+    await page.reload({ waitUntil: 'networkidle0' });
+    assert.ok((await page.$eval('#party', node => node.textContent)).includes('Mr Green'));
+    assert.ok((await page.$eval('#facts', node => node.textContent)).includes('Warehouse Seven'));
+    fs.mkdirSync('Artifacts/campaign', { recursive: true });
+    await page.screenshot({ path: path.resolve('Artifacts/campaign/playable-scene.png'), fullPage: true });
+    assert.deepEqual(errors, []);
+});

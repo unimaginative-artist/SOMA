@@ -46,12 +46,18 @@ export class MemoryRetrievalQualityGate {
   compare(candidate, baseline) {
     const candidateMetrics = candidate?.metrics || {};
     const baselineMetrics = baseline?.metrics || {};
-    const wins = candidate?.passed === true
+    const casesMatch = Array.isArray(candidate?.cases) && Array.isArray(baseline?.cases)
+      && candidate.cases.length > 0 && candidate.cases.length === baseline.cases.length
+      && candidate.cases.every((row, i) => row.name === baseline.cases[i].name && row.query === baseline.cases[i].query);
+    const regressions = casesMatch ? baseline.cases.flatMap((row, i) => row.passed && !candidate.cases[i].passed ? [i + 1] : []) : [];
+    const wins = casesMatch && regressions.length === 0 && candidate?.passed === true
       && Number(candidateMetrics.recallAtK || 0) >= Number(baselineMetrics.recallAtK || 0)
       && Number(candidateMetrics.mrr || 0) > Number(baselineMetrics.mrr || 0);
     return {
       passed: wins,
-      reason: wins ? 'candidate_beats_baseline' : 'candidate_did_not_beat_baseline',
+      reason: !casesMatch ? 'fixture_suite_mismatch' : regressions.length ? 'candidate_regressed_known_case'
+        : wins ? 'candidate_beats_baseline' : 'candidate_did_not_beat_baseline',
+      regressions,
       deltas: {
         recallAtK: Number(candidateMetrics.recallAtK || 0) - Number(baselineMetrics.recallAtK || 0),
         mrr: Number(candidateMetrics.mrr || 0) - Number(baselineMetrics.mrr || 0)

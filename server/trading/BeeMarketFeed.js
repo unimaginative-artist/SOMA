@@ -193,8 +193,10 @@ export class BeeMarketFeed {
 
             const snapshot = {
                 instId,
+                candleTimeframe: '1H',
                 symbol: instId.split('-')[0],
                 timestamp: Date.now(),
+                quoteTimestamp: ticker.ts,
                 price: ticker.last,
                 bid: ticker.bid,
                 ask: ticker.ask,

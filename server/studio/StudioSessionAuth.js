@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import studioUsers from './StudioUsersStore.js';
+import { securityProfile, trustedLocalOperatorRequest } from '../../core/SecurityProfile.js';
 
 const SOMA_DIR = path.join(process.cwd(), 'SOMA');
 const SESSIONS_FILE = path.join(SOMA_DIR, 'studio-sessions.json');
@@ -82,19 +83,13 @@ export function verifyStudioSessionToken(token = '', { touch = true } = {}) {
     }
 }
 
-export function isTrustedStudioLocalRequest(req, { allowLan = true } = {}) {
+export function isTrustedStudioLocalRequest(req, _legacyOptions = {}) {
+    if(securityProfile().production||!trustedLocalOperatorRequest(req)) return false;
     if (process.env.STUDIO_STRICT_AUTH === '1' || process.env.STUDIO_TRUST_LOCAL_DEV === '0') return false;
     const enabled = process.env.STUDIO_TRUST_LOCAL_DEV === '1' || readText(LOCAL_OWNER_TRUST_FILE).trim() === 'trusted-local-owner';
     if (!enabled) return false;
-    const remote = [req?.ip, req?.socket?.remoteAddress, req?.connection?.remoteAddress, req?.headers?.host, req?.headers?.['x-forwarded-for']]
-        .filter(Boolean)
-        .join(' ');
-    const isLoopback = /(^|[\s:\[])(127\.0\.0\.1|::1|localhost)([\s:\]]|$)/i.test(remote);
-    if (isLoopback) return true;
-    if (allowLan) {
-        return /(^|[\s:\[])(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|169\.254\.)/i.test(remote);
-    }
-    return false;
+    // LAN addresses and forwarded requests never establish owner authority.
+    return true;
 }
 
 export function studioSessionActor(req, { enforceDevice = true } = {}) {

@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { isDeepStrictEqual } from 'node:util';
 import { MemoryAdmissionLedger, memoryContentHash } from './MemoryAdmissionLedger.js';
+import { judgeMemory, markMemoryConflicts, renderMemoryContext } from './MemoryJudgmentPolicy.js';
 
 const DEFAULT_MODEL = 'Xenova/bge-small-en-v1.5';
 const QUERY_PREFIX = 'Represent this sentence for searching relevant passages: ';
@@ -16,7 +18,10 @@ const STOPWORDS = new Set([
 function parseMetadata(value) {
   if (!value) return {};
   if (typeof value === 'object') return value;
-  try { return JSON.parse(value); } catch { return {}; }
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
 }
 
 function normalizeVector(vector) {
@@ -87,7 +92,10 @@ export class SemanticMemoryIndex {
     dimensions = null,
     embed = null,
     logger = console,
-    queryPrefix = QUERY_PREFIX
+    queryPrefix = QUERY_PREFIX,
+    readOnly = false,
+    sourceDbPath = null,
+    admissionOnly = false
   } = {}) {
     this.dbPath = dbPath;
     this.encoderModel = encoderModel;
@@ -97,6 +105,9 @@ export class SemanticMemoryIndex {
     this.embedFn = embed;
     this.logger = logger;
     this.queryPrefix = queryPrefix;
+    this.readOnly = readOnly;
+    this.sourceDbPath = sourceDbPath;
+    this.admissionOnly = admissionOnly;
     this.db = null;
     this.ledger = null;
     this.pipeline = null;
@@ -105,6 +116,22 @@ export class SemanticMemoryIndex {
 
   initialize() {
     if (this.db) return this;
+    if (this.readOnly || this.admissionOnly) {
+      this.db = new Database(this.dbPath, { readonly: this.readOnly, fileMustExist: true, timeout: 100 });
+      try {
+        this.db.prepare('SELECT memory_id, metadata_json FROM semantic_documents LIMIT 0').all();
+        this.db.prepare('SELECT chunk_id, memory_id, content FROM semantic_fts LIMIT 0').all();
+        const storedEncoder = this.getMeta('encoder_id')?.value;
+        const dimensions = Number(this.getMeta('dimensions')?.value || 0);
+        if (storedEncoder) this.encoderId = storedEncoder;
+        if (dimensions > 0) this.dimensions = dimensions;
+        if (this.admissionOnly) this.ledger = new MemoryAdmissionLedger({ db: this.db });
+        return this;
+      } catch (error) {
+        this.close();
+        throw error;
+      }
+    }
     this.db = new Database(this.dbPath);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
@@ -172,6 +199,10 @@ export class SemanticMemoryIndex {
         tokenize = 'porter unicode61'
       );
     `);
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_semantic_supersedes ON semantic_documents(json_extract(metadata_json, '$.supersedes')) WHERE json_valid(metadata_json);
+      CREATE INDEX IF NOT EXISTS idx_semantic_provenance_supersedes ON semantic_documents(json_extract(metadata_json, '$.provenance.supersedes')) WHERE json_valid(metadata_json);
+    `);
     const storedEncoder = this.db.prepare("SELECT value FROM semantic_index_meta WHERE key = 'encoder_id'").get()?.value;
     const storedDimensions = Number(this.db.prepare("SELECT value FROM semantic_index_meta WHERE key = 'dimensions'").get()?.value || 0);
     if (storedEncoder === this.encoderId && storedDimensions > 0 && this.dimensions == null) this.dimensions = storedDimensions;
@@ -186,6 +217,8 @@ export class SemanticMemoryIndex {
   }
 
   async initializeEncoder() {
+    if (this.admissionOnly) throw new Error('Admission-only mode cannot load an encoder');
+    if (this.readOnly) throw new Error('Read-only shadow retrieval cannot load an encoder');
     if (this.embedFn || this.pipeline) return;
     if (this.encoderPromise) return this.encoderPromise;
     this.encoderPromise = (async () => {
@@ -214,7 +247,7 @@ export class SemanticMemoryIndex {
     return normalized;
   }
 
-  _sourceRows(sourceDb, limit, { pendingOnly = false } = {}) {
+  _sourceRows(sourceDb, limit, { pendingOnly = false, classifyOnly = false, selection = null } = {}) {
     const columns = new Set(sourceDb.prepare('PRAGMA table_info(memories)').all().map(row => row.name));
     const field = name => columns.has(name) ? name : `NULL AS ${name}`;
     const baseSql = `
@@ -230,16 +263,29 @@ export class SemanticMemoryIndex {
 
     const rows = [];
     const currentDocument = this.db.prepare(`
-      SELECT content_hash, encoder_id, admission_decision_id
+      SELECT content, content_hash, encoder_id, dimensions, metadata_json, admission_decision_id
       FROM semantic_documents WHERE memory_id = ?
     `);
     for (const row of sourceDb.prepare(baseSql).iterate()) {
+      if (selection) selection.examined++;
       const contentHash = memoryContentHash(row.content);
       const resolved = this.ledger.resolve(row.id, { contentHash });
+      if (resolved.status === 'conflict' || (resolved.status === 'stale' && resolved.decision?.gold_locked === 1)) {
+        if (selection) {
+          const reason = resolved.status === 'conflict' ? 'gold_conflict' : 'stale_gold';
+          selection.reviewBlocked++;
+          selection.blockedReasons[reason] = (selection.blockedReasons[reason] || 0) + 1;
+        }
+        continue;
+      }
+      if (classifyOnly && resolved.status === 'effective') continue;
       const current = currentDocument.get(row.id);
       const currentMatches = resolved.status === 'effective' && current
         && current.content_hash === contentHash
+        && memoryContentHash(current.content) === contentHash
         && current.encoder_id === this.encoderId
+        && current.dimensions === this.dimensions
+        && isDeepStrictEqual(parseMetadata(current.metadata_json), parseMetadata(row.metadata))
         && Number(current.admission_decision_id) === Number(resolved.decision?.decision_id);
       if (currentMatches) continue;
       if (resolved.status === 'effective' && !resolved.admitted && !current) continue;
@@ -250,9 +296,9 @@ export class SemanticMemoryIndex {
   }
 
   async indexRecord(record = {}, { classifyOnly = false, chunkOptions, goldLocked = false, actor = 'classifier' } = {}) {
+    if (this.admissionOnly && !classifyOnly) throw new Error('Admission-only mode requires classifyOnly');
     this.initialize();
     if (!record.id) throw new Error('record.id is required');
-    if (!classifyOnly) await this.initializeEncoder();
     const row = {
       ...record,
       metadata: parseMetadata(record.metadata),
@@ -261,7 +307,7 @@ export class SemanticMemoryIndex {
     const contentHash = memoryContentHash(row.content);
     const current = this.db.prepare('SELECT * FROM semantic_documents WHERE memory_id = ?').get(row.id);
     let resolved = this.ledger.resolve(row.id, { contentHash });
-    const decisionCreated = resolved.status !== 'effective';
+    const previousDecisionId = resolved.decision?.decision_id ?? null;
     if (resolved.status !== 'effective') {
       const canonical = this.db.prepare(`
         SELECT memory_id FROM semantic_documents
@@ -273,11 +319,19 @@ export class SemanticMemoryIndex {
         ? { state: 'duplicate_or_stale', reason: `exact_duplicate_of:${canonical.memory_id}`, actor }
         : { goldLocked, actor });
     }
-    if (!resolved.admitted) {
-      if (current) this._deleteDocument(row.id);
-      return { status: resolved.decision?.state || resolved.status, memoryId: row.id, indexed: false, decisionCreated, decision: resolved.decision };
+    const decisionCreated = resolved.status === 'effective' && resolved.decision?.decision_id !== previousDecisionId;
+    const reviewRequired = resolved.status === 'conflict' || (resolved.status === 'stale' && resolved.decision?.gold_locked === 1);
+    if (reviewRequired || !resolved.admitted) {
+      return { status: reviewRequired ? resolved.status : (resolved.decision?.state || resolved.status),
+        memoryId: row.id, indexed: false, removed: false, reviewRequired,
+        maintenanceRequired: Boolean(current), decisionCreated, decision: resolved.decision };
     }
-    if (current?.content_hash === contentHash && current.encoder_id === this.encoderId && current.dimensions === this.dimensions) {
+    if (classifyOnly) return { status: 'admitted', memoryId: row.id, indexed: false, decisionCreated,
+      maintenanceRequired: Boolean(current && (current.content_hash !== contentHash || current.admission_decision_id !== resolved.decision.decision_id
+        || !isDeepStrictEqual(parseMetadata(current.metadata_json), row.metadata))),
+      decision: resolved.decision };
+    if (current?.content_hash === contentHash && memoryContentHash(current.content) === contentHash
+      && current.encoder_id === this.encoderId && current.dimensions === this.dimensions) {
       this.db.prepare(`
         UPDATE semantic_documents SET admission_state = ?, admission_decision_id = ?, metadata_json = ?,
           category = ?, sector = ?, importance = ?, source_created_at = ? WHERE memory_id = ?
@@ -285,8 +339,7 @@ export class SemanticMemoryIndex {
         row.sector || null, row.importance, row.created_at || row.createdAt || null, row.id);
       return { status: 'unchanged', memoryId: row.id, indexed: false, decisionCreated, decision: resolved.decision };
     }
-    if (classifyOnly) return { status: 'admitted', memoryId: row.id, indexed: false, decision: resolved.decision };
-
+    await this.initializeEncoder();
     const chunks = chunkMemoryText(row.content, chunkOptions);
     const embedded = [];
     for (let index = 0; index < chunks.length; index++) {
@@ -330,6 +383,7 @@ export class SemanticMemoryIndex {
   }
 
   _deleteDocument(memoryId) {
+    if (this.admissionOnly) throw new Error('Admission-only mode cannot delete indexed memories');
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM semantic_fts WHERE memory_id = ?').run(memoryId);
       this.db.prepare('DELETE FROM semantic_chunks WHERE memory_id = ?').run(memoryId);
@@ -338,14 +392,17 @@ export class SemanticMemoryIndex {
   }
 
   async syncFromSource({ sourceDbPath, limit = 1000, classifyOnly = false, pendingOnly = false, chunkOptions, onProgress } = {}) {
-    this.initialize();
+    if (this.admissionOnly && !classifyOnly) throw new Error('Admission-only mode requires classifyOnly');
     if (!sourceDbPath) throw new Error('sourceDbPath is required');
-    if (!classifyOnly) await this.initializeEncoder();
+    const numericLimit = limit === 'all' ? Infinity : Number(limit);
+    if (limit !== 'all' && ((typeof limit !== 'number' && (typeof limit !== 'string' || !/^\d+$/.test(limit)))
+      || !Number.isSafeInteger(numericLimit) || numericLimit < 1)) throw new Error('limit must be a positive integer or all');
+    this.initialize();
     const sourceDb = new Database(sourceDbPath, { readonly: true, fileMustExist: true });
-    const numericLimit = limit === 'all' ? Infinity : Math.max(1, Number(limit || 1000));
-    const stats = { scanned: 0, classified: 0, indexed: 0, skipped: 0, unchanged: 0, duplicates: 0, errors: [] };
+    const stats = { scanned: 0, classified: 0, indexed: 0, skipped: 0, unchanged: 0, duplicates: 0,
+      reviewBlocked: 0, maintenanceRequired: 0, selection: { examined: 0, reviewBlocked: 0, blockedReasons: {} }, errors: [] };
     try {
-      const rows = this._sourceRows(sourceDb, numericLimit, { pendingOnly });
+      const rows = this._sourceRows(sourceDb, numericLimit, { pendingOnly, classifyOnly, selection: stats.selection });
       const seenAdmittedHash = new Map();
       for (const row of rows) {
         stats.scanned++;
@@ -365,6 +422,8 @@ export class SemanticMemoryIndex {
           }
           const result = await this.indexRecord(row, { classifyOnly, chunkOptions });
           if (result.decisionCreated) stats.classified++;
+          if (result.reviewRequired) stats.reviewBlocked++;
+          if (result.maintenanceRequired) stats.maintenanceRequired++;
           if (result.indexed) stats.indexed++;
           else if (result.status === 'unchanged') stats.unchanged++;
           else if (!['admitted'].includes(result.status)) {
@@ -379,10 +438,14 @@ export class SemanticMemoryIndex {
         }
         if (onProgress && stats.scanned % 25 === 0) await onProgress({ ...stats });
       }
-      this.setMeta('encoder_id', this.encoderId);
-      this.setMeta('dimensions', String(this.dimensions || 0));
-      this.setMeta('last_sync_at', String(Date.now()));
-      this.setMeta('source_db', path.resolve(sourceDbPath));
+      if (!classifyOnly && stats.indexed > 0) {
+        this.setMeta('encoder_id', this.encoderId);
+        this.setMeta('dimensions', String(this.dimensions || 0));
+      }
+      if (!this.admissionOnly) {
+        this.setMeta('last_sync_at', String(Date.now()));
+        this.setMeta('source_db', path.resolve(sourceDbPath));
+      }
       return stats;
     } finally {
       sourceDb.close();
@@ -396,12 +459,14 @@ export class SemanticMemoryIndex {
     try {
       return this.db.prepare(`
         SELECT f.chunk_id, f.memory_id, f.content, bm25(semantic_fts) AS rank,
-               d.category, d.sector, d.importance, d.source_created_at, d.metadata_json
+               d.category, d.sector, d.importance, d.source_created_at, d.metadata_json,
+               d.content AS document_content, d.content_hash, d.admission_decision_id
         FROM semantic_fts f JOIN semantic_documents d ON d.memory_id = f.memory_id
         WHERE semantic_fts MATCH ?
         ORDER BY rank ASC LIMIT ?
       `).all(match, Math.max(1, limit)).map(row => ({ ...row, lexicalScore: 1 / (1 + Math.abs(Number(row.rank || 0))) }));
     } catch (error) {
+      if (this.readOnly) throw error;
       this.logger.warn?.(`[SemanticMemory] FTS query failed: ${error.message}`);
       return [];
     }
@@ -412,7 +477,8 @@ export class SemanticMemoryIndex {
     const queryVector = await this.embed(query, { query: true });
     const rows = this.db.prepare(`
       SELECT c.chunk_id, c.memory_id, c.content, c.vector, c.dimensions,
-             d.category, d.sector, d.importance, d.source_created_at, d.metadata_json
+             d.category, d.sector, d.importance, d.source_created_at, d.metadata_json,
+             d.content AS document_content, d.content_hash, d.admission_decision_id
       FROM semantic_chunks c JOIN semantic_documents d ON d.memory_id = c.memory_id
       WHERE c.encoder_id = ? AND c.dimensions = ?
     `).iterate(this.encoderId, queryVector.length);
@@ -426,7 +492,9 @@ export class SemanticMemoryIndex {
   }
 
   async search(query, { limit = 8, category = null, dense = true } = {}) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20) throw new Error('Recall limit must be an integer from 1 to 20');
     this.initialize();
+    if (this.readOnly && dense) throw new Error('Read-only shadow retrieval requires dense: false');
     const started = Date.now();
     const candidateLimit = Math.max(limit * 5, 30);
     const lexical = this.lexicalSearch(query, candidateLimit);
@@ -437,9 +505,13 @@ export class SemanticMemoryIndex {
       catch (error) { this.logger.warn?.(`[SemanticMemory] Dense recall unavailable: ${error.message}`); }
     }
     const merged = new Map();
+    const judgments = this._candidateJudgments([...lexical, ...semantic]);
     const add = (row, rank, channel) => {
       if (category && row.category !== category && row.sector !== category) return;
+      const memoryJudgment = judgments.get(row.memory_id);
+      if (!memoryJudgment?.usable) return;
       const current = merged.get(row.memory_id) || { ...row, channels: [], score: 0 };
+      current.memoryJudgment = memoryJudgment;
       current.score += 1 / (60 + rank);
       current.channels.push(channel);
       if (row.semanticScore != null) current.semanticScore = row.semanticScore;
@@ -451,22 +523,20 @@ export class SemanticMemoryIndex {
       current.termCoverage = Math.max(current.termCoverage || 0, coverage);
       // Importance breaks close ties; it must never overpower direct evidence.
       current.score += Math.min(0.0005, Math.max(0, Number(row.importance || 0)) * 0.00005);
-      const metadata = parseMetadata(row.metadata_json);
-      if (metadata.type === 'canonical_fact') current.score += 0.025 * Number(metadata.confidence ?? 1);
       merged.set(row.memory_id, current);
     };
     lexical.forEach((row, index) => add(row, index + 1, 'lexical'));
     semantic.forEach((row, index) => add(row, index + 1, 'dense'));
-    const results = [...merged.values()]
+    const ranked = [...merged.values()]
       .map(row => ({ ...row, score: row.score + Math.pow(row.termCoverage || 0, 2) * 0.02 }))
       .sort((a, b) => b.score - a.score || Number(b.importance || 0) - Number(a.importance || 0))
-      .slice(0, Math.max(1, limit))
       .map(row => ({
         id: row.memory_id,
         memoryId: row.memory_id,
         chunkId: row.chunk_id,
         content: row.content,
         metadata: parseMetadata(row.metadata_json),
+        memoryJudgment: row.memoryJudgment,
         category: row.category,
         sector: row.sector,
         importance: row.importance,
@@ -476,7 +546,9 @@ export class SemanticMemoryIndex {
         channels: row.channels,
         termCoverage: Number((row.termCoverage || 0).toFixed(4))
       }));
-    this.db.prepare(`
+    const results = markMemoryConflicts(ranked).slice(0, limit)
+      .map(row => ({ ...row, content: renderMemoryContext(row) }));
+    if (!this.readOnly && !this.admissionOnly) this.db.prepare(`
       INSERT INTO memory_retrieval_events(query_hash, query_text, backend, result_ids_json, latency_ms, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(
@@ -486,7 +558,70 @@ export class SemanticMemoryIndex {
     return results;
   }
 
+  _candidateJudgments(rows) {
+    const ledger = this.ledger || new MemoryAdmissionLedger({ db: this.db });
+    const judgments = new Map();
+    let source;
+    try {
+      const candidateIds = [...new Set(rows.map(row => row.memory_id))];
+      const supersessionLinks = [];
+      const supersessionIndexed = this.db.prepare(`SELECT COUNT(*) n FROM sqlite_master WHERE type = 'index'
+        AND name IN ('idx_semantic_supersedes', 'idx_semantic_provenance_supersedes')`).get().n === 2;
+      if (candidateIds.length && supersessionIndexed) {
+        const placeholders = candidateIds.map(() => '?').join(',');
+        const linked = this.db.prepare(`SELECT memory_id, content AS document_content, content_hash,
+          admission_decision_id, metadata_json FROM semantic_documents WHERE json_valid(metadata_json) AND
+          (json_extract(metadata_json, '$.supersedes') IN (${placeholders}) OR
+           json_extract(metadata_json, '$.provenance.supersedes') IN (${placeholders}))`).all(...candidateIds, ...candidateIds);
+        rows = [...rows, ...linked];
+        for (const row of linked) {
+          const metadata = parseMetadata(row.metadata_json);
+          supersessionLinks.push([row.memory_id, metadata.supersedes || metadata.provenance?.supersedes]);
+        }
+      }
+      const sourcePath = this.sourceDbPath || this.getMeta('source_db')?.value;
+      if (sourcePath) source = new Database(sourcePath, { readonly: true, fileMustExist: true, timeout: 100 });
+      const lookup = source?.prepare('SELECT content, metadata FROM memories WHERE id = ?');
+      for (const row of rows) {
+        if (judgments.has(row.memory_id)) continue;
+        const hash = memoryContentHash(row.document_content);
+        const admission = ledger.resolve(row.memory_id, { contentHash: hash });
+        const reject = reason => judgments.set(row.memory_id, { usable: false, reason });
+        if (hash !== row.content_hash || !admission.admitted || admission.status !== 'effective'
+          || admission.decision.decision_id !== row.admission_decision_id) { reject('admission_or_content_mismatch'); continue; }
+        const metadata = parseMetadata(row.metadata_json);
+        let sourceState = 'unknown';
+        if (metadata.type === 'canonical_fact') {
+          if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'canonical_memory_facts'").get()) {
+            reject('untracked_canonical_claim'); continue;
+          }
+          const canonical = this.db.prepare('SELECT status, statement FROM canonical_memory_facts WHERE fact_id = ?').get(row.memory_id);
+          if (!canonical || canonical.status !== 'active' || canonical.statement !== row.document_content) { reject('inactive_canonical_claim'); continue; }
+          sourceState = 'canonical_claim';
+        } else if (lookup) {
+          const current = lookup.get(row.memory_id);
+          if (!current || memoryContentHash(current.content) !== hash || !isDeepStrictEqual(parseMetadata(current.metadata), metadata)) {
+            reject('source_changed_or_missing'); continue;
+          }
+          sourceState = 'current';
+        }
+        const judgment = judgeMemory(metadata, { sourceState });
+        judgments.set(row.memory_id, { ...judgment, contentHash: hash, admissionDecisionId: admission.decision.decision_id,
+          supersessionChecked: supersessionIndexed,
+          constraintEligible: judgment.constraintEligible === true && supersessionIndexed });
+      }
+      for (const [replacementId, oldId] of supersessionLinks) {
+        if (judgments.get(replacementId)?.usable && judgments.get(oldId)?.usable) {
+          judgments.set(oldId, { ...judgments.get(oldId), conflict: true, constraintEligible: false,
+            reason: 'supersession_requires_review', conflictWith: [replacementId] });
+        }
+      }
+    } finally { source?.close(); }
+    return judgments;
+  }
+
   setMeta(key, value) {
+    if (this.admissionOnly) throw new Error('Admission-only mode cannot change index metadata');
     this.initialize();
     this.db.prepare(`
       INSERT INTO semantic_index_meta(key, value, updated_at) VALUES (?, ?, ?)
@@ -500,6 +635,7 @@ export class SemanticMemoryIndex {
   }
 
   recordRelease({ status = 'shadow', metrics = {}, reason = 'quality gate pending' } = {}) {
+    if (this.admissionOnly) throw new Error('Admission-only mode cannot create a release');
     this.initialize();
     const info = this.db.prepare(`
       INSERT INTO semantic_index_releases(encoder_id, status, metrics_json, reason, created_at)

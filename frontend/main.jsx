@@ -2,6 +2,10 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App.jsx'
 import './index.css'
+import { recoverAssetPreloadError } from './assetRecovery.js'
+
+// A tab left open across a rebuild can request an old lazy chunk or CSS file.
+window.addEventListener('vite:preloadError', recoverAssetPreloadError)
 
 // Ensure relative /api calls work under Electron (file:// origin)
 if (typeof window !== 'undefined' && window.location && window.location.protocol === 'file:') {

@@ -196,8 +196,8 @@ async function runASIIntegrationTest() {
         payload: {}
       });
       
-      console.log(`  [${i}s] Velocity: ${perf.performance.learningVelocity.toFixed(2)}x | ` +
-                  `Optimizations: ${perf.performance.codeOptimizations} | ` +
+      console.log(`  [${i}s] Velocity: ${perf.performance.learningVelocity?.toFixed(2) ?? 'unavailable'} | ` +
+                  `Optimizations: ${perf.performance.codeOptimizations ?? 'not measured'} | ` +
                   `Health: ${perf.performance.systemHealth}%`);
     }
     
@@ -215,24 +215,13 @@ async function runASIIntegrationTest() {
       payload: {}
     });
     
-    console.log('✅ All Systems Operational:');
-    console.log('   • Distributed Learning Infrastructure ✓');
-    console.log('     - LearningVelocityTracker');
-    console.log('     - EdgeWorkerOrchestrator');
-    console.log('   • Phase 1 Agent Coordination ✓');
-    console.log('     - BlackAgent (System Monitoring)');
-    console.log('     - JetstreamAgent (Operations)');
-    console.log('     - KuzeAgent (Pattern Analysis)');
-    console.log('     - BatouAgent (Security)');
-    console.log('   • Self-Modification Infrastructure ✓');
-    console.log('     - SelfModificationArbiter');
-    console.log('   • ASI Orchestration & Synergies ✓\n');
+    // Report returned metrics without asserting that every configured system ran.
     
     console.log('📊 Integration Metrics:');
     console.log(`   • Systems integrated: ${finalReport.asi.systemsOnline}`);
     console.log(`   • Integration status: ${finalReport.asi.integrationComplete ? 'COMPLETE' : 'INCOMPLETE'}`);
     console.log(`   • Synergies established: ${finalReport.synergies.length}`);
-    console.log(`   • Optimization cycles: ${finalReport.asi.optimizationCycles}`);
+    console.log(`   • Monitoring cycles: ${finalReport.asi.monitoringCycles}`);
     console.log(`   • System uptime: ${finalReport.asi.uptime}\n`);
     
     console.log('🔗 Active Synergies:');
@@ -243,27 +232,12 @@ async function runASIIntegrationTest() {
     console.log('');
     
     console.log('⚡ Performance:');
-    console.log(`   • Learning velocity: ${finalReport.performance.learningVelocity.toFixed(2)}x baseline`);
-    console.log(`   • Code optimizations: ${finalReport.performance.codeOptimizations}`);
+    console.log(`   • Learning velocity: ${finalReport.performance.learningVelocity?.toFixed(2) ?? 'unavailable'}`);
+    console.log(`   • Code optimizations: ${finalReport.performance.codeOptimizations ?? 'not measured'}`);
     console.log(`   • System health: ${finalReport.performance.systemHealth}%`);
     console.log(`   • Agent coordination: ${finalReport.performance.agentCoordination}\n`);
     
-    console.log('🚀 ASI CAPABILITIES PROVEN:');
-    console.log('   • Distributed learning with 211% velocity ✓');
-    console.log('   • Multi-agent coordination ✓');
-    console.log('   • Autonomous code optimization ✓');
-    console.log('   • Cross-system synergies ✓');
-    console.log('   • Self-monitoring & adaptation ✓');
-    console.log('   • Unified ASI orchestration ✓\n');
-    
-    console.log('💪 SOMA is now:');
-    console.log('   • Learning exponentially faster');
-    console.log('   • Coordinating multiple specialized agents');
-    console.log('   • Optimizing her own code autonomously');
-    console.log('   • Establishing synergies between systems');
-    console.log('   • Monitoring and adapting in real-time\n');
-    
-    console.log('🌟 This is unified ASI infrastructure - operational and integrated.\n');
+    console.log('This integration exercise does not measure learning gains, code improvements or worker deployments.');
     console.log('================================================================================\n');
     
     // ═══════════════════════════════════════════════════════════

@@ -109,3 +109,45 @@ test('Discord button handler acknowledges and removes controls after persisted d
     assert.match(updated.content, /Decision: APPROVED/);
     assert.match(response, /Trading remains stopped/);
 });
+
+test('independent notifier instances claim before publication and cannot duplicate a DM', async t => {
+    const f = await fixture();
+    t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+    const second = new DiscordLiveCandidateApproval({ root: f.root, reportPath: f.reportPath,
+        client: f.workflow.client, masterId: 'owner-123', maxBridge: {}, maxReview: f.workflow.maxReview });
+    await Promise.all([f.workflow.notifyFromReport(f.report), second.notifyFromReport(f.report)]);
+    assert.equal(f.messages.length, 1);
+    assert.equal(f.messages[0].enforceNonce, true);
+});
+
+test('uncertain DM delivery is preserved and never blindly replayed on restart', async t => {
+    const f = await fixture();
+    t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+    let attempts = 0;
+    f.workflow.client.users.fetch = async () => ({ send: async () => { attempts++; throw new Error('Lost Discord acknowledgement'); } });
+    await assert.rejects(f.workflow.notifyFromReport(f.report), /Lost Discord acknowledgement/);
+    const fingerprint = candidateFingerprint(candidate);
+    const receipt = JSON.parse(await fs.readFile(path.join(f.root, 'data/trading/live-candidate-approvals', `${fingerprint}.json`)));
+    assert.equal(receipt.status, 'delivery_uncertain');
+    assert.equal(receipt.liveOrdersAuthorized, false);
+    const restored = new DiscordLiveCandidateApproval({ root: f.root, reportPath: f.reportPath,
+        client: f.workflow.client, masterId: 'owner-123', maxBridge: {}, maxReview: f.workflow.maxReview });
+    assert.deepEqual(await restored.notifyFromReport(f.report), []);
+    assert.equal(attempts, 1);
+});
+
+test('invalid expiry and revoked live-candidate eligibility cannot be approved', async t => {
+    const f = await fixture();
+    t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+    await f.workflow.notifyFromReport(f.report);
+    const fingerprint = candidateFingerprint(candidate);
+    const input = { customId: `soma-live-review:approve:${fingerprint}`, userId: 'owner-123',
+        messageId: 'message-1', channelId: 'dm-1' };
+    const file = path.join(f.root, 'data/trading/live-candidate-approvals', `${fingerprint}.json`);
+    const original = JSON.parse(await fs.readFile(file));
+    await fs.writeFile(file, JSON.stringify({ ...original, expiresAt: 'not-a-date' }));
+    assert.match((await f.workflow.decide(input)).reason, /expired/);
+    await fs.writeFile(file, JSON.stringify(original));
+    await fs.writeFile(f.reportPath, JSON.stringify({ ...f.report, liveCandidates: [{ ...candidate, live: { candidate: false, requiresHumanApproval: true } }] }));
+    assert.equal((await f.workflow.decide(input)).accepted, false);
+});

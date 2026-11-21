@@ -1,14 +1,23 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { X, Send, Zap, Paperclip, Image as ImageIcon } from 'lucide-react';
+import { X, Send, Zap } from 'lucide-react';
 import MarkdownIt from 'markdown-it';
 import { parseEmotes } from '../lib/emotes';
 import PixelAvatar from './PixelAvatar';
 import somaBackend from '../somaBackend.js';
+import {
+  cleanProactiveText,
+  conversationalHistory,
+  displayableConversationHistory,
+  displayableRecallLines,
+  isDisplayableGhostMessage,
+  isDisplayableProactiveMessage,
+} from '../proactiveChatPolicy.js';
 import { textToSpeech, isElevenLabsEnabled, initElevenLabs } from '../utils/elevenLabsTTS.js';
 
 // ElevenLabs voice settings tuned for SOMA's autonomous voice:
 // slightly expressive (stability 0.42), high similarity to trained voice
 const SOMA_VOICE_EMOTION = { energy: 0.55, stability: 0.42, similarity_boost: 0.82 };
+const CHAT_CLIENT_TIMEOUT_MS = 35_000;
 
 // Speak text: ElevenLabs → Siren → browser voice
 // audioUnlockedRef must be true (user gesture has occurred) or we skip entirely
@@ -36,7 +45,7 @@ async function speakProactive(text, audioCtxRef, audioUnlockedRef, voiceIdRef) {
 
   // Tier 2: Siren (Fish-Speech, local GPU)
   try {
-    const host = window.location.hostname || 'localhost';
+    const host = (typeof window !== 'undefined' && window.location?.hostname) ? window.location.hostname : 'localhost';
     const r = await fetch(`http://${host}:8081/v1/tts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -64,9 +73,23 @@ async function speakProactive(text, audioCtxRef, audioUnlockedRef, voiceIdRef) {
 }
 
 const md = new MarkdownIt({
+  linkify: true,
+  breaks: true,
   highlight: (str) =>
     `<pre class="bg-black/50 p-2 rounded-lg overflow-x-auto my-2 border border-white/5"><code class="text-xs text-fuchsia-300">${str}</code></pre>`
 });
+
+const defaultLinkRender = md.renderer.rules.link_open ||
+  ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
+
+md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+  tokens[idx].attrSet('target', '_blank');
+  tokens[idx].attrSet('rel', 'noopener noreferrer');
+  tokens[idx].attrSet('class', 'underline decoration-white/30 hover:text-white transition-colors');
+  return defaultLinkRender(tokens, idx, options, env, self);
+};
+
+const normalizedMessageKey = (value = '') => String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
 
 const RARITY_GLOW = {
   common:    'border-zinc-600/40',
@@ -81,7 +104,6 @@ const PANEL_H       = 500;
 const ORB_SIZE      = 56;
 const ORB_WORK_SIZE = 38;   // shrunken size while SOMA is puppeteering
 const PAD           = 16;
-const CHAT_CLIENT_TIMEOUT_MS = 35_000;
 
 // Compute where the panel should open relative to where the orb is sitting.
 // Returns { x, y } for the panel top-left and a CSS transform-origin pointing
@@ -121,9 +143,8 @@ const FloatingChat = ({
   const [messages,       setMessages]       = useState([]);
   const [suggestion,     setSuggestion]     = useState(null);
   const [isThinking,     setIsThinking]     = useState(false);
+  const [retryText,      setRetryText]      = useState('');
   const [unreadCount,    setUnreadCount]    = useState(0);
-  const [attachment,     setAttachment]     = useState(null);
-  const [attachmentError,setAttachmentError]= useState('');
 
   // ── Puppeteer / ghost mode ─────────────────────────────────────────────────
   const [isPuppeteering,    setIsPuppeteering]    = useState(false);
@@ -131,7 +152,13 @@ const FloatingChat = ({
   const [showPuppetHint,    setShowPuppetHint]    = useState(false);  // "chat from here" one-shot
   const puppeteerTimer      = useRef(null);  // auto-clear puppeteering after inactivity
   const ghostBubbleTimer    = useRef(null);
+  const puppetHintTimer     = useRef(null);
   const hintShown           = useRef(false);
+  const isVisibleRef        = useRef(false);
+  const messagesRef         = useRef([]);
+  const recentProactiveKeysRef = useRef([]);
+  useEffect(() => { isVisibleRef.current = isVisible; }, [isVisible]);
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
 
   // ── Orb (anchor) position ──────────────────────────────────────────────────
   const [orbPos, setOrbPos] = useState(() => ({
@@ -146,7 +173,6 @@ const FloatingChat = ({
   // ── DOM refs ───────────────────────────────────────────────────────────────
   const orbRef          = useRef(null);
   const messagesEnd     = useRef(null);
-  const fileInputRef    = useRef(null);
   const audioCtxRef     = useRef(null);  // for proactive TTS
   const audioUnlocked   = useRef(false); // true after first user gesture (orb click)
   const elevenLabsVoiceIdRef = useRef(import.meta.env.VITE_ELEVENLABS_VOICE_ID || null);
@@ -173,10 +199,26 @@ const FloatingChat = ({
   // ── SOMA proactive / activity messages ────────────────────────────────────
   useEffect(() => {
     const onProactive = (payload) => {
-      const text = payload.message || payload.text || String(payload);
+      if (!isDisplayableProactiveMessage(payload)) return;
+      const text = cleanProactiveText(payload.message || payload.text);
       if (!text) return;
-      setMessages(prev => [...prev, { id: Date.now(), text, sender: 'system', autonomous: true }]);
-      setIsVisible(prev => { if (!prev) setUnreadCount(c => c + 1); return prev; });
+      const msgKey = normalizedMessageKey(text);
+      const isRecentDuplicate =
+        messagesRef.current.slice(-12).some(m => normalizedMessageKey(m.text) === msgKey) ||
+        recentProactiveKeysRef.current.includes(msgKey);
+      if (isRecentDuplicate) return;
+      recentProactiveKeysRef.current = [...recentProactiveKeysRef.current.slice(-11), msgKey];
+      setMessages(prev => {
+        if (prev.slice(-12).some(m => normalizedMessageKey(m.text) === msgKey)) return prev;
+        return [...prev, {
+          id: Date.now(),
+          text,
+          sender: 'system',
+          autonomous: true,
+          kind: payload.kind || null,
+        }];
+      });
+      if (!isVisibleRef.current) setUnreadCount(c => c + 1);
       // Speak the proactive message (only if user has interacted — avoids robot voice on startup)
       speakProactive(text, audioCtxRef, audioUnlocked, elevenLabsVoiceIdRef);
     };
@@ -186,7 +228,10 @@ const FloatingChat = ({
 
   // ── Ghost / puppeteering messages ─────────────────────────────────────────
   useEffect(() => {
-    const onGhost = ({ text, emotion }) => {
+    const onGhost = (payload = {}) => {
+      const rawText = payload?.text || payload?.message || '';
+      if (!isDisplayableGhostMessage({ message: rawText })) return;
+      const text = cleanProactiveText(rawText);
       if (!text) return;
 
       // Enter puppeteering mode
@@ -201,7 +246,8 @@ const FloatingChat = ({
       if (!hintShown.current) {
         hintShown.current = true;
         setShowPuppetHint(true);
-        setTimeout(() => setShowPuppetHint(false), 4000);
+        if (puppetHintTimer.current) clearTimeout(puppetHintTimer.current);
+        puppetHintTimer.current = setTimeout(() => setShowPuppetHint(false), 4000);
       }
 
       // Add as a ghost narration in the chat messages
@@ -214,7 +260,7 @@ const FloatingChat = ({
       }]);
 
       // If panel is closed, bump the unread badge
-      setIsVisible(prev => { if (!prev) setUnreadCount(c => c + 1); return prev; });
+      if (!isVisibleRef.current) setUnreadCount(c => c + 1);
 
       // Auto-exit puppeteering after 30s of silence
       if (puppeteerTimer.current) clearTimeout(puppeteerTimer.current);
@@ -225,6 +271,7 @@ const FloatingChat = ({
     return () => {
       somaBackend.off('ghost_message', onGhost);
       if (ghostBubbleTimer.current) clearTimeout(ghostBubbleTimer.current);
+      if (puppetHintTimer.current) clearTimeout(puppetHintTimer.current);
       if (puppeteerTimer.current) clearTimeout(puppeteerTimer.current);
     };
   }, []);
@@ -237,13 +284,11 @@ const FloatingChat = ({
   // ── Memory surfacing on open ──────────────────────────────────────────────
   useEffect(() => {
     const onRecall = ({ results }) => {
-      if (!results?.length) return;
-      const lines = results
-        .map(m => `- ${m.content.substring(0, 100)}${m.content.length > 100 ? '…' : ''}`)
-        .join('\n');
+      const lines = displayableRecallLines(results);
+      if (!lines.length) return;
       setMessages(prev => [{
         id: Date.now(),
-        text: `_Recent memories:_\n${lines}`,
+        text: `_Recent memories:_\n${lines.join('\n')}`,
         sender: 'system', autonomous: true, isMemoryNotice: true
       }, ...prev]);
     };
@@ -259,11 +304,10 @@ const FloatingChat = ({
   useEffect(() => {
     if (!isVisible || historyLoaded.current || !isServerRunning) return;
     historyLoaded.current = true;
-    fetch(`/api/soma/history?limit=20`)
-      .then(r => r.json())
+    somaBackend.fetch('/api/soma/history?limit=20')
       .then(data => {
-        if (!data.messages?.length) return;
-        const loaded = data.messages.map((m, i) => ({
+        if (!data?.messages?.length) return;
+        const loaded = displayableConversationHistory(data.messages).map((m, i) => ({
           id: m.timestamp ? m.timestamp + i : Date.now() - (data.messages.length - i) * 1000,
           text: m.text || m.content || '',
           sender: (m.role === 'assistant' || m.role === 'soma') ? 'system' : 'user',
@@ -271,7 +315,9 @@ const FloatingChat = ({
         setMessages(prev => {
           // Only inject if messages haven't accumulated yet (avoid prepending over active chat)
           if (prev.length > 2) return prev;
-          return [...loaded, ...prev];
+          const existingKeys = new Set(prev.map(m => normalizedMessageKey(m.text)));
+          const uniqueLoaded = loaded.filter(m => !existingKeys.has(normalizedMessageKey(m.text)));
+          return [...uniqueLoaded, ...prev];
         });
       })
       .catch(() => {});
@@ -292,11 +338,13 @@ const FloatingChat = ({
     setPanelGeom(geom);
     setPanelMounted(true);
     setUnreadCount(0);
+    isVisibleRef.current = true;
     // Two rAFs: first mounts the DOM node (scale 0), second triggers the transition
     requestAnimationFrame(() => requestAnimationFrame(() => setIsVisible(true)));
   }, []);
 
   const closeChat = useCallback(() => {
+    isVisibleRef.current = false;
     setIsVisible(false);
     exitTmr.current = setTimeout(() => setPanelMounted(false), 270);
   }, []);
@@ -355,69 +403,46 @@ const FloatingChat = ({
   }, [panelMounted, isVisible, openChat, closeChat]);
 
   // ── Submit ────────────────────────────────────────────────────────────────
-  const handleImageSelect = (event) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    setAttachmentError('');
-    if (!file) return;
-    if (!file.type.startsWith('image/')) return setAttachmentError('Choose an image file.');
-    if (file.size > 12 * 1024 * 1024) return setAttachmentError('Images must be 12 MB or smaller.');
-    const reader = new FileReader();
-    reader.onload = () => setAttachment({ imageData: reader.result, mimeType: file.type, name: file.name, previewUrl: reader.result });
-    reader.onerror = () => setAttachmentError('The image could not be read.');
-    reader.readAsDataURL(file);
-  };
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    if ((!input.trim() && !attachment) || !isServerRunning || isBusy || isThinking) return;
-    const message = input.trim() || 'Describe and analyze this image.';
-    const sentAttachment = attachment;
-    setMessages(prev => [...prev, { id: Date.now(), text: message, sender: 'user', imageUrl: sentAttachment?.previewUrl, imageName: sentAttachment?.name }]);
+  const sendChatMessage = async (message, isRetry = false) => {
+    if (!message || !isServerRunning || isBusy || isThinking) return;
+    if (!isRetry) setMessages(prev => [...prev, { id: Date.now(), text: message, sender: 'user' }]);
     setInput('');
-    setAttachment(null);
+    setRetryText('');
     setSuggestion(null);
     setIsThinking(true);
-    const history = messages
-      .filter(m => !m.isMemoryNotice) // exclude memory notice cards — not real conversation
-      .slice(-10)                      // wider window so autonomous messages are always included
-      .map(m => ({
-        role: m.sender === 'user' ? 'user' : 'assistant',
-        content: m.text,
-      }));
+    const history = conversationalHistory(messages);
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(new Error('Floating Chat client timeout')), CHAT_CLIENT_TIMEOUT_MS);
+    const deadline = setTimeout(() => controller.abort(), CHAT_CLIENT_TIMEOUT_MS);
     try {
-      const response = await onSendMessage(message, {
-        history,
-        activeModule,
-        attachment: sentAttachment ? { imageData: sentAttachment.imageData, mimeType: sentAttachment.mimeType, name: sentAttachment.name } : null,
-        signal: controller.signal,
-      });
+      const response = await onSendMessage(message, { history, activeModule, signal: controller.signal });
       if (response) {
         const text = typeof response === 'string' ? response : response.text;
         const charSuggestion = typeof response === 'object' ? response.characterSuggestion : null;
-        if (text) setMessages(prev => [...prev, {
-          id: Date.now() + 1,
-          text,
-          sender: 'system',
-          retryText: response?.retryable ? message : null,
-        }]);
+        if (typeof response === 'object' && response.retryable) setRetryText(message);
+        if (text) setMessages(prev => [...prev, { id: Date.now() + 1, text, sender: 'system' }]);
         if (charSuggestion) setSuggestion(charSuggestion);
+      } else {
+        setRetryText(message);
+        setMessages(prev => [...prev, { id: Date.now() + 1, text: '_No reply arrived. You can retry this message._', sender: 'system' }]);
       }
     } catch (error) {
+      setRetryText(message);
       setMessages(prev => [...prev, {
         id: Date.now() + 1,
         text: error?.name === 'AbortError'
-          ? '_This turn took too long, so I stopped it instead of leaving the chat stuck._'
-          : '_Neural Link unstable. Perimeter defense active._',
+          ? '_The reply timed out. You can retry this message._'
+          : '_The reply failed. You can retry this message._',
         sender: 'system',
-        retryText: message,
       }]);
     } finally {
-      clearTimeout(timeoutId);
+      clearTimeout(deadline);
       setIsThinking(false);
     }
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    void sendChatMessage(input.trim());
   };
 
   const handleAssignAgent = async (char) => {
@@ -610,25 +635,15 @@ const FloatingChat = ({
                   {!msg.isGhost && msg.autonomous && (
                     <div className="flex items-center gap-1 mb-1.5">
                       <div className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse" />
-                      <span className="text-[9px] font-mono uppercase tracking-widest text-violet-400 opacity-80">autonomous</span>
+                      <span className="text-[9px] font-mono uppercase tracking-widest text-violet-400 opacity-80">
+                        {msg.kind === 'curiosity_share' ? 'curiosity' : msg.kind === 'screen_observation' ? 'screen' : 'autonomous'}
+                      </span>
                     </div>
-                  )}
-                  {msg.imageUrl && (
-                    <img src={msg.imageUrl} alt={msg.imageName || 'Uploaded image'} className="mb-2 max-h-40 w-full rounded-lg object-contain bg-black/30" />
                   )}
                   <div
                     className="markdown-content"
                     dangerouslySetInnerHTML={{ __html: parseEmotes(md.render(msg.text)) }}
                   />
-                  {msg.retryText && (
-                    <button
-                      type="button"
-                      onClick={() => { setInput(msg.retryText); setAttachmentError(''); }}
-                      className="mt-2 rounded-lg border border-fuchsia-500/30 bg-fuchsia-500/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-fuchsia-300 hover:bg-fuchsia-500/20"
-                    >
-                      Retry
-                    </button>
-                  )}
                 </div>
               </div>
             ))}
@@ -738,28 +753,14 @@ const FloatingChat = ({
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="p-3 border-t border-white/5 bg-black/40 flex-shrink-0">
-              {attachment && (
-                <div className="mb-2 flex items-center gap-2 rounded-lg border border-fuchsia-500/25 bg-fuchsia-500/5 p-2">
-                  <img src={attachment.previewUrl} alt="Attachment preview" className="h-12 w-12 rounded object-cover" />
-                  <div className="min-w-0 flex-1 text-[10px] text-zinc-300">
-                    <div className="truncate">{attachment.name}</div>
-                    <div className="text-zinc-500">SOMA will inspect the actual pixels</div>
-                  </div>
-                  <button type="button" onClick={() => setAttachment(null)} className="p-1 text-zinc-500 hover:text-zinc-200"><X className="h-3.5 w-3.5" /></button>
-                </div>
-              )}
-              {attachmentError && <div className="mb-2 text-[10px] text-rose-400">{attachmentError}</div>}
-              <div className="relative">
-                <input ref={fileInputRef} type="file" accept="image/*" className="hidden" onChange={handleImageSelect} />
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={!isServerRunning || isBusy || isThinking}
-                  title="Attach an image"
-                  className="absolute left-2 top-1/2 -translate-y-1/2 p-2 text-zinc-500 hover:text-fuchsia-400 disabled:opacity-30"
-                >
-                  {attachment ? <ImageIcon className="h-4 w-4 text-fuchsia-400" /> : <Paperclip className="h-4 w-4" />}
+              {retryText && (
+                <button type="button" disabled={!isServerRunning || isBusy || isThinking}
+                  onClick={() => void sendChatMessage(retryText, true)}
+                  className="mb-2 text-xs text-cyan-300 hover:text-cyan-100 disabled:opacity-50">
+                  Retry last message
                 </button>
+              )}
+              <div className="relative">
                 <input
                   type="text"
                   value={input}
@@ -770,11 +771,11 @@ const FloatingChat = ({
                     :                  'Ask anything...'
                   }
                   disabled={!isServerRunning || isBusy || isThinking}
-                  className="w-full bg-black/60 border border-white/10 rounded-xl pl-11 pr-10 py-3 text-sm text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-fuchsia-500/40 focus:ring-1 focus:ring-fuchsia-500/20 transition-all disabled:opacity-50"
+                  className="w-full bg-black/60 border border-white/10 rounded-xl pl-4 pr-10 py-3 text-sm text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-fuchsia-500/40 focus:ring-1 focus:ring-fuchsia-500/20 transition-all disabled:opacity-50"
                 />
                 <button
                   type="submit"
-                  disabled={(!input.trim() && !attachment) || !isServerRunning || isBusy || isThinking}
+                  disabled={!input.trim() || !isServerRunning || isBusy || isThinking}
                   className="absolute right-2 top-1/2 -translate-y-1/2 p-2 bg-fuchsia-500/10 hover:bg-fuchsia-500/20 rounded-lg text-fuchsia-400 disabled:opacity-30 disabled:hover:bg-transparent transition-all"
                 >
                   <Send className="w-4 h-4" />

@@ -295,7 +295,7 @@ test('verified proving-ground reads advance deterministically to the required ar
   assert.match(parsed.foundPath, /agency-needle\.txt$/);
 });
 
-test('four verified research sources advance to a sourced paper artifact', () => {
+test('unbound observations cannot make generic recovery fabricate a proving-ground paper', () => {
   const runId = `apg-research-${Date.now()}`;
   const recovery = selectArtifactProductionRecovery({ metadata: {
     provingGroundRunId: runId,
@@ -308,11 +308,7 @@ test('four verified research sources advance to a sourced paper artifact', () =>
     observation('web_fetch', { url: 'http://example.test/W1' }, { content: JSON.stringify({ source: { marker: 'WEB-EVIDENCE-aabbcc', content: 'web one', provenance: { url: 'http://example.test/W1' } } }) }),
     observation('web_fetch', { url: 'http://example.test/W2' }, { content: JSON.stringify({ source: { marker: 'WEB-COUNTERPOINT-ddeeff', content: 'web two', provenance: { url: 'http://example.test/W2' } } }) })
   ]);
-  assert.equal(recovery.tool, 'write_file');
-  assert.match(recovery.args.content, new RegExp(`Run-ID: ${runId}`));
-  assert.match(recovery.args.content, /Counterarguments and Limitations/);
-  assert.match(recovery.args.content, /LOCAL-RISK-d4e5f6/);
-  assert.ok(recovery.args.content.split(/\s+/).length >= 600);
+  assert.equal(recovery, null);
 });
 
 test('completed research artifacts are read back after their writes before completion', async () => {

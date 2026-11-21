@@ -67,7 +67,7 @@ export class CapabilityDiscoveryDaemon extends BaseDaemon {
         // 2. SQLite (cold-tier memory) — just check the db file is accessible
         probes.set('sqlite_memory', async () => {
             const t0 = Date.now();
-            const dbPath = path.join(rootPath, 'soma-memory.db');
+            const dbPath = process.env.SOMA_MEMORY_DB_PATH || path.join(rootPath, 'SOMA', 'soma-memory.db');
             try {
                 fs.accessSync(dbPath, fs.constants.R_OK | fs.constants.W_OK);
                 const stat = fs.statSync(dbPath);

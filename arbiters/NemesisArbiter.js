@@ -949,6 +949,7 @@ Begin your investigation. Read the file first.`;
         try {
             const res = await fetch('http://localhost:11434/api/generate', {
                 method:  'POST',
+                signal: AbortSignal.timeout(BRAIN_TIMEOUT),
                 headers: { 'Content-Type': 'application/json' },
                 body:    JSON.stringify({
                     model,

@@ -10,9 +10,9 @@ export async function buildSomaSelfContext(query = '', options = {}) {
         .replace('[SOMA CONTEXT KERNEL]', '[SOMA SELF-CONTEXT]')
         .replace('[/SOMA CONTEXT KERNEL]', '[/SOMA SELF-CONTEXT]');
     if (options.publicOnly) return renamed;
+    // SomaContextKernel already embeds soul.md when self-context is included; avoid injecting a duplicate identity block.
     const selfModel = await readWorkingSelfModel();
-    if (!selfModel) return renamed;
-    return `${renamed}\n\n${selfModel}`;
+    return selfModel ? (renamed ? `${renamed}\n\n${selfModel}` : selfModel) : renamed;
 }
 
 async function readWorkingSelfModel() {

@@ -1,5 +1,6 @@
 import alpacaService from './AlpacaService.js';
 import paperExecutionSimulator from './PaperExecutionSimulator.js';
+import riskGateway from './RiskGateway.js';
 
 class BrokerAdapter {
     constructor(name) {
@@ -39,6 +40,17 @@ class PaperBrokerAdapter extends BrokerAdapter {
     }
 
     async submitOrder(order) {
+        await riskGateway.validateOrder({
+            symbol: order.symbol,
+            side: order.side,
+            qty: order.qty,
+            price: order.price || order.referencePrice || 0,
+            broker: 'paper',
+            intent: order.intent || (order.isExit ? 'exit' : 'entry'),
+            isExit: order.isExit || order.reduceOnly,
+            reduceOnly: order.reduceOnly,
+            heldQty: order.heldQty
+        });
         return paperExecutionSimulator.simulateFill(order);
     }
 }
@@ -59,6 +71,18 @@ class AlpacaBrokerAdapter extends BrokerAdapter {
 
     async submitOrder(order) {
         if (!this.connected) throw new Error('Alpaca is not connected');
+        await riskGateway.validateOrder({
+            symbol: order.symbol,
+            side: order.side,
+            qty: order.qty,
+            price: order.price || order.expectedPrice || 0,
+            type: order.type || 'market',
+            broker: 'alpaca',
+            intent: order.intent || (order.isExit ? 'exit' : 'entry'),
+            isExit: order.isExit || order.reduceOnly,
+            reduceOnly: order.reduceOnly,
+            heldQty: order.heldQty
+        });
         return alpacaService.client.createOrder({
             symbol: order.symbol,
             qty: order.qty,

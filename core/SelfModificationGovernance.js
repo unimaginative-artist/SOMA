@@ -116,9 +116,9 @@ export class SelfModificationGovernance {
         await this._persist();
     }
 
-    async promoteSnapshot({ proposalId, goalId, asiCycleId, files, baseline, reviewers, sandbox, capabilityContract, publication, version, prepared = false }) {
+    async promoteSnapshot({ proposalId, goalId, asiCycleId, files, baseline, reviewers, sandbox, capabilityContract, publication, version, prepared = false, origin = 'unclassified' }) {
         if (!/^[a-zA-Z0-9_-]+$/.test(proposalId) || sandbox?.passed !== true) throw new Error('Verified snapshot identity required');
-        const record = { id: proposalId, kind: 'code', goalId, asiCycleId, files,
+        const record = { id: proposalId, kind: 'code', goalId, asiCycleId, files, origin,
             parentCommit: version.parent, commit: version.commit, workspaceHead: version.workspaceHead,
             status: 'probation', promotedAt: new Date().toISOString(),
             probationEndsAt: new Date(Date.now() + this.probationMs).toISOString(),
@@ -274,6 +274,9 @@ export class SelfModificationGovernance {
         if (record.status !== 'probation') return record;
         if (!forceRollback && record.deployment && record.deployment.status !== 'succeeded') {
             return { ...record, evaluationDeferred: true, evaluationReason: 'tested_version_not_deployed' };
+        }
+        if (!forceRollback && (!Number.isFinite(Date.parse(record.probationEndsAt)) || Date.parse(record.probationEndsAt) > Date.now())) {
+            return { ...record, evaluationDeferred: true, evaluationReason: 'probation_observation_window_pending' };
         }
         if (!forceRollback && !this._probationDependenciesReady()) {
             return { ...record, evaluationDeferred: true, evaluationReason: 'runtime_not_fully_ready' };

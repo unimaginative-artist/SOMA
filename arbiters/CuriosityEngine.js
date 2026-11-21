@@ -32,6 +32,8 @@ import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
+import { scanArbiterCards } from '../core/ArbiterToolbelt.js';
+import { isArbiterReviewQuestion } from '../core/ArbiterSourceReview.js';
 const _require = createRequire(import.meta.url);
 const _workLedger = _require('../core/AutonomousWorkLedger.cjs');
 
@@ -114,7 +116,8 @@ export class CuriosityEngine extends EventEmitter {
       autonomousLearnings: 0,
       autonomousTrainings: 0,  // 🎓 New: Training sessions triggered by curiosity
       creativeCombinations: 0,
-      physicalSteps: 0
+      physicalSteps: 0,
+      arbiterReviewQuestions: 0
     };
 
     this.lastPhysicalAction = null;
@@ -421,6 +424,7 @@ export class CuriosityEngine extends EventEmitter {
    * Generate curious questions
    */
   async generateCuriousQuestions(count = 10) {
+    count = Math.max(0, Math.floor(Number(count) || 0));
     // console.log(`[${this.name}] ❓ Generating ${count} curious questions...`);
 
     const questions = [];
@@ -547,6 +551,16 @@ export class CuriosityEngine extends EventEmitter {
       }
     }
 
+    // Reserve one slot for a catalog hint without increasing the question limit.
+    if (count > 0 && !this.curiosityQueue.some(isArbiterReviewQuestion)) {
+      const [target] = await this._getArbiterCuriosityTargets(1);
+      if (target) {
+        questions.splice(count - 1, Infinity, target);
+        this.stats.arbiterReviewQuestions = (this.stats.arbiterReviewQuestions || 0) + 1;
+      }
+    }
+    questions.length = Math.min(questions.length, count);
+
     // Add to curiosity queue
     for (const q of questions) {
       this.addToCuriosityQueue(q);
@@ -585,6 +599,60 @@ export class CuriosityEngine extends EventEmitter {
    * Fallback: BraveSearch API (500/month quota — only if tool fails).
    * Returns {summary, sources, links} or null.
    */
+  /**
+   * Scan docs/arbiters/ for flagged arbiters with simulated/mock stubs or overlapping capabilities.
+   * Generates intrinsic curiosity targets for de-mocking and modernizing SOMA's arbiter arsenal.
+   */
+  async _getArbiterCuriosityTargets(limit = 2, reviewed = new Set()) {
+    const count = Math.max(0, Math.min(3, Number.isInteger(limit) ? limit : 2));
+    if (!count) return [];
+    try {
+      const root = path.join(__dirname, '..');
+      if (!this._arbiterCardCache || Date.now() - this._arbiterCardCache.at > 300000) {
+        const { cards } = await scanArbiterCards(root);
+        this._arbiterCardCache = { cards: cards.filter(card => card.source), at: Date.now() };
+      }
+      const pending = new Set(this.curiosityQueue?.map(item => item.question));
+      const unseen = question => !pending.has(question) && !reviewed.has(question);
+      const targets = [];
+      const { cards } = this._arbiterCardCache;
+      for (const card of cards.filter(card => card.flagged)) {
+        const question = `Does the catalog marker for ${card.name} point to a reproducible failure?`;
+        if (!unseen(question)) continue;
+        targets.push({ type: 'arbiter_democking', question, arbiter: card.name, targetFile: card.source,
+          evidence: 'catalog_marker', verified: false, priority: 0.88, novel: true });
+        if (targets.length >= Math.min(count, 2)) break;
+      }
+      if (targets.length < count) {
+        const eligible = cards.filter(card => !card.flagged && card.capabilities.length);
+        for (let i = 0; i < eligible.length; i++) {
+          const left = eligible[i];
+          for (const right of eligible.slice(i + 1)) {
+            const shared = left.capabilities.find(capability => right.capabilities.includes(capability));
+            if (!shared) continue;
+            const question = `Do ${left.name} and ${right.name} actually overlap on declared capability ${shared}?`;
+            if (!unseen(question)) continue;
+            return [...targets, { type: 'arbiter_synthesis', question, arbiters: [left.name, right.name],
+              sharedCapability: shared, evidence: 'declared_capability_overlap', verified: false, priority: 0.72, novel: true }];
+          }
+        }
+      }
+      return targets;
+    } catch {
+      return [];
+    }
+  }
+
+  async takeArbiterReview(reviewed = new Set()) {
+    const previousSize = this.curiosityQueue.length;
+    this.curiosityQueue = this.curiosityQueue.filter(item => !isArbiterReviewQuestion(item) || !reviewed.has(item.question));
+    if (this.curiosityQueue.length !== previousSize) this._dirty = true;
+    const index = this.curiosityQueue.findIndex(isArbiterReviewQuestion);
+    if (index === -1) return (await this._getArbiterCuriosityTargets(1, reviewed))[0] || null;
+    this._dirty = true;
+    return this.curiosityQueue.splice(index, 1)[0];
+  }
+
   async _fetchWebEvidence(query) {
     // Tier 1: free tool registry search (DuckDuckGo + Wikipedia, no quota)
     if (this._toolRegistry?.execute) {
@@ -715,6 +783,7 @@ Return ONLY the search query, nothing else. DO NOT use em-dashes (—).`;
    * Explore most curious item from queue
    */
   async explore() {
+    if (process.env.SOMA_CURIOSITY_MIND !== 'false' && (this.system?.curiosityMind || globalThis.__somaCuriosityMind)) return null;
     if (this.curiosityQueue.length === 0) {
       // If queue empty, replenish immediately if simulation active
       if (this.simulationArbiter) {
@@ -729,7 +798,9 @@ Return ONLY the search query, nothing else. DO NOT use em-dashes (—).`;
     // Safety check again
     if (this.curiosityQueue.length === 0) return null;
 
-    const item = this.curiosityQueue.shift();
+    const index = this.curiosityQueue.findIndex(item => !isArbiterReviewQuestion(item));
+    if (index === -1) return null; // Arbiter reviews belong to CuriosityMind's budget.
+    const [item] = this.curiosityQueue.splice(index, 1);
     this.stats.explorationsStarted++;
 
     // console.log(`[${this.name}] 🔬 Exploring: "${item.question}"`);
@@ -1332,8 +1403,10 @@ Respond as SOMA thinking to herself: first person, genuine, not a textbook. Keep
    * Get curiosity statistics
    */
   getStats() {
+    const stats = { ...this.stats };
+    delete stats.arbiterDemockGoals;
     return {
-      ...this.stats,
+      ...stats,
       queueSize: this.curiosityQueue.length,
       motivation: { ...this.motivation },
       preferences: { ...this.preferences },

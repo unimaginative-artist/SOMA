@@ -73,23 +73,65 @@ router.get('/ticker/:symbol', async (req, res) => {
 
 /**
  * GET /api/binance/orderbook/:symbol
+ * Single consolidated orderbook endpoint: checks LowLatencyEngine L2 cache first,
+ * then authenticated binanceService if connected, then public Binance REST depth.
  */
 router.get('/orderbook/:symbol', async (req, res) => {
-    try {
-        const { symbol } = req.params;
-        const { limit = 20 } = req.query;
-        const orderBook = await binanceService.getOrderBook(symbol.toUpperCase(), parseInt(limit));
-        const metrics = binanceService.calculateOrderBookMetrics(orderBook);
+    const { symbol } = req.params;
+    const limit = Math.min(Math.max(1, parseInt(req.query.limit, 10) || 20), 100);
 
-        res.json({
-            success: true,
-            data: {
-                ...orderBook,
-                metrics
+    // 1. Try LowLatencyEngine in-memory orderbook when active
+    try {
+        const llEngine = global.SOMA?.lowLatencyEngine;
+        if (llEngine?.orderBook?.has?.(symbol)) {
+            const ob = llEngine.orderBook.get(symbol);
+            if (ob?.bids || ob?.asks) {
+                return res.json({
+                    success: true,
+                    data: { bids: ob.bids || [], asks: ob.asks || [], metrics: ob.metrics || {} }
+                });
             }
-        });
+        }
+    } catch { /* fall through */ }
+
+    const symbolMap = {
+        'BTC-USD': 'BTCUSDT', 'ETH-USD': 'ETHUSDT', 'SOL-USD': 'SOLUSDT',
+        'BNB-USD': 'BNBUSDT', 'ADA-USD': 'ADAUSDT', 'DOGE-USD': 'DOGEUSDT',
+        'XRP-USD': 'XRPUSDT', 'AVAX-USD': 'AVAXUSDT', 'DOT-USD': 'DOTUSDT',
+        'LINK-USD': 'LINKUSDT', 'LTC-USD': 'LTCUSDT'
+    };
+    const normalizedSymbol = symbolMap[symbol] || symbol.replace(/[-/]/g, '').toUpperCase();
+
+    // 2. Try connected Binance client if authenticated
+    if (binanceService.isConnected) {
+        try {
+            const orderBook = await binanceService.getOrderBook(normalizedSymbol, limit);
+            const metrics = binanceService.calculateOrderBookMetrics(orderBook);
+            return res.json({
+                success: true,
+                data: { ...orderBook, metrics }
+            });
+        } catch { /* fall through to public depth */ }
+    }
+
+    // 3. Public Binance REST depth snapshot
+    try {
+        const url = `https://api.binance.com/api/v3/depth?symbol=${normalizedSymbol}&limit=${limit}`;
+        const resp = await fetch(url, { signal: AbortSignal.timeout(3000) });
+        if (!resp.ok) throw new Error(`Binance depth API returned ${resp.status}`);
+
+        const raw = await resp.json();
+        const bids = (raw.bids || []).map(([price, qty]) => ({ price: parseFloat(price), qty: parseFloat(qty) }));
+        const asks = (raw.asks || []).map(([price, qty]) => ({ price: parseFloat(price), qty: parseFloat(qty) }));
+
+        const bidTotal = bids.reduce((s, b) => s + b.qty * b.price, 0);
+        const askTotal = asks.reduce((s, a) => s + a.qty * a.price, 0);
+        const imbalance = bidTotal + askTotal > 0 ? (bidTotal - askTotal) / (bidTotal + askTotal) : 0;
+
+        return res.json({ success: true, data: { bids, asks, metrics: { imbalance } } });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        // Graceful fallback so MarketRadar switches smoothly without 500 spam
+        return res.json({ success: false, data: null, error: error.message });
     }
 });
 
@@ -323,56 +365,6 @@ router.get('/prices', async (req, res) => {
         return res.json({ success: true, prices });
     } catch (e) {
         return res.json({ success: false, prices: {}, error: e.message });
-    }
-});
-
-// ==================== ORDER BOOK ====================
-
-/**
- * GET /api/binance/orderbook/:symbol
- * Returns bid/ask depth for MarketRadar. Tries LowLatencyEngine cache first,
- * then falls back to live Binance REST snapshot.
- */
-router.get('/orderbook/:symbol', async (req, res) => {
-    const { symbol } = req.params;
-    const limit = Math.min(parseInt(req.query.limit) || 20, 100);
-
-    // Try LowLatencyEngine in-memory orderbook (populated when ENGAGED)
-    try {
-        const llEngine = global.SOMA?.lowLatencyEngine;
-        if (llEngine?.orderBook?.has?.(symbol)) {
-            const ob = llEngine.orderBook.get(symbol);
-            if (ob?.bids || ob?.asks) {
-                return res.json({ success: true, data: { bids: ob.bids || [], asks: ob.asks || [], metrics: ob.metrics || {} } });
-            }
-        }
-    } catch { /* fall through */ }
-
-    // Normalize symbol for Binance (BTC-USD → BTCUSDT)
-    const symbolMap = {
-        'BTC-USD': 'BTCUSDT', 'ETH-USD': 'ETHUSDT', 'SOL-USD': 'SOLUSDT',
-        'BNB-USD': 'BNBUSDT', 'ADA-USD': 'ADAUSDT', 'DOGE-USD': 'DOGEUSDT',
-        'XRP-USD': 'XRPUSDT', 'AVAX-USD': 'AVAXUSDT', 'DOT-USD': 'DOTUSDT'
-    };
-    const binanceSymbol = symbolMap[symbol] || symbol.replace(/[-/]/g, '').toUpperCase();
-
-    try {
-        const url = `https://api.binance.com/api/v3/depth?symbol=${binanceSymbol}&limit=${limit}`;
-        const resp = await fetch(url, { signal: AbortSignal.timeout(3000) });
-        if (!resp.ok) throw new Error(`Binance depth API returned ${resp.status}`);
-
-        const raw = await resp.json();
-        const bids = (raw.bids || []).map(([price, qty]) => ({ price: parseFloat(price), qty: parseFloat(qty) }));
-        const asks = (raw.asks || []).map(([price, qty]) => ({ price: parseFloat(price), qty: parseFloat(qty) }));
-
-        const bidTotal = bids.reduce((s, b) => s + b.qty * b.price, 0);
-        const askTotal = asks.reduce((s, a) => s + a.qty * a.price, 0);
-        const imbalance = bidTotal + askTotal > 0 ? (bidTotal - askTotal) / (bidTotal + askTotal) : 0;
-
-        return res.json({ success: true, data: { bids, asks, metrics: { imbalance } } });
-    } catch (e) {
-        // Graceful failure — MarketRadar will use its own simulation fallback
-        return res.json({ success: false, data: null, error: e.message });
     }
 });
 

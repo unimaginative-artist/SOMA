@@ -84,11 +84,12 @@ console.log('══════════════════════�
     assert(result.confidence >= 0 && result.confidence <= 1, `confidence in [0,1] (got ${result.confidence?.toFixed(3)})`);
     assert(typeof result.signals === 'object', 'signals is an object');
     assert(Object.keys(result.signals).length >= 4, `at least 4 signal keys (got ${Object.keys(result.signals).length})`);
+    assert(result.signals.priceAction != null, 'priceAction signal present in ensemble');
     assert(typeof result.inAgreement === 'number', 'inAgreement is a number');
-    assert(result.inAgreement >= 0 && result.inAgreement <= 8, `inAgreement in [0,8] (got ${result.inAgreement})`);
+    assert(result.inAgreement >= 0 && result.inAgreement <= Object.keys(result.signals).length, `inAgreement in [0, ${Object.keys(result.signals).length}] (got ${result.inAgreement})`);
     assert(typeof result.recommendation === 'string', 'recommendation is a string');
     assert(['BUY', 'SELL', 'HOLD'].includes(result.recommendation), `recommendation is BUY/SELL/HOLD (got ${result.recommendation})`);
-    console.log(`     composite=${result.composite?.toFixed(3)}, inAgreement=${result.inAgreement}/8, rec=${result.recommendation}`);
+    console.log(`     composite=${result.composite?.toFixed(3)}, inAgreement=${result.inAgreement}/${Object.keys(result.signals).length}, rec=${result.recommendation}`);
 }
 
 {

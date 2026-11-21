@@ -1,259 +1,105 @@
-/**
- * ExchangeCredentialsService - Centralized API Key Storage for All Exchanges
- *
- * Handles encrypted storage and retrieval of API credentials for:
- * - Alpaca (stocks)
- * - Binance (crypto)
- * - Coinbase (crypto)
- * - Kraken (crypto)
- */
+/** Authenticated exchange credential records; no automatic migration or plaintext cache. */
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import {CredentialCipher,CredentialJsonStore,credentialError,isCredentialEnvelope} from '../../core/CredentialStorage.js';
 
-import fs from 'fs';
-import path from 'path';
-import crypto from 'crypto';
-import { fileURLToPath } from 'url';
+const defaultRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..','..');
+const EXCHANGES=new Set(['alpaca','alpaca_paper','alpaca_live','binance','coinbase','kraken','hyperliquid']);
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Path to store exchange credentials
-const CONFIG_DIR = path.join(__dirname, '..', '..', 'config');
-const CREDENTIALS_FILE = path.join(CONFIG_DIR, 'exchange-credentials.json');
-
-// Simple encryption key derived from machine-specific data
-const ENCRYPTION_KEY = crypto.createHash('sha256').update(process.env.COMPUTERNAME || 'soma-default').digest();
-
-class ExchangeCredentialsService {
-    constructor() {
-        this.ensureConfigDir();
-        this._credCache    = null;  // in-memory cache of credentials file
-        this._credCacheTs  = 0;     // timestamp of last file read
-        this._credCacheTTL = 5000;  // 5s TTL — credentials rarely change
+export class ExchangeCredentialsService {
+    constructor({root=defaultRoot,credentialsFile=path.join(root,'config','exchange-credentials.json'),cipher=null,allowLegacyReads=true,logger=console}={}) {
+        this.filePath=path.resolve(credentialsFile);this.store=new CredentialJsonStore({root,filename:this.filePath});
+        this.cipher=cipher||new CredentialCipher({root});this.allowLegacyReads=allowLegacyReads;this.logger=logger;this.lastErrorCode=null;
     }
-
-    /**
-     * Ensure config directory exists
-     */
-    ensureConfigDir() {
-        if (!fs.existsSync(CONFIG_DIR)) {
-            fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    _check(exchange){if(!EXCHANGES.has(exchange)) throw credentialError('CREDENTIAL_STORAGE_INVALID');}
+    _failed(error){this.lastErrorCode=error.code||'CREDENTIAL_STORAGE_INVALID';this.logger.error?.('[Credentials] Operation failed: '+this.lastErrorCode);return false;}
+    _value(creds,exchange) {
+        if(!creds||typeof creds.apiKey!=='string'||!creds.apiKey||typeof creds.secretKey!=='string'||!creds.secretKey) throw credentialError('CREDENTIAL_STORAGE_INVALID');
+        for(const flag of ['paperTrading','paper','testnet','sandbox']) if(creds[flag]!==undefined&&typeof creds[flag]!=='boolean') throw credentialError('CREDENTIAL_STORAGE_INVALID');
+        const value={apiKey:creds.apiKey,secretKey:creds.secretKey};
+        if(exchange==='alpaca_paper') value.paperTrading=true;
+        else if(exchange==='alpaca_live') value.paperTrading=false;
+        else if(exchange==='alpaca') value.paperTrading=creds.paperTrading??creds.paper??true;
+        else if(exchange==='binance'||exchange==='hyperliquid') value.testnet=creds.testnet??true;
+        else if(exchange==='coinbase') value.sandbox=creds.sandbox??true;
+        return value;
+    }
+    _legacyDecrypt(text,{migration=false}={}) {
+        if(!migration&&(!this.allowLegacyReads||this.cipher.isProduction())) throw credentialError('LEGACY_CREDENTIAL_MIGRATION_REQUIRED');
+        if(typeof text!=='string'||!/^[\da-f]{32}:(?:[\da-f]{32})+$/i.test(text)) throw credentialError('CREDENTIAL_AUTH_FAILED');
+        try {const [iv,data]=text.split(':'),key=crypto.createHash('sha256').update(process.env.COMPUTERNAME||'soma-default').digest();
+            const d=crypto.createDecipheriv('aes-256-cbc',key,Buffer.from(iv,'hex'));
+            return Buffer.concat([d.update(Buffer.from(data,'hex')),d.final()]).toString('utf8');
+        }catch{throw credentialError('CREDENTIAL_AUTH_FAILED');}
+    }
+    _decode(exchange,record,options={}) {
+        this._check(exchange);
+        if(record?.version===2) {
+            if(!isCredentialEnvelope(record.envelope)) throw credentialError('CREDENTIAL_AUTH_FAILED');
+            let value;try {value=JSON.parse(this.cipher.decrypt(record.envelope,'exchange:'+exchange));}
+            catch(error){throw error.code?error:credentialError('CREDENTIAL_AUTH_FAILED');}
+            return this._value(value,exchange);
         }
+        if(!record||Object.hasOwn(record,'version')) throw credentialError('CREDENTIAL_AUTH_FAILED');
+        return this._value({...record,apiKey:this._legacyDecrypt(record.apiKey,options),secretKey:this._legacyDecrypt(record.secretKey,options)},exchange);
     }
-
-    /**
-     * Encrypt sensitive data
-     */
-    encrypt(text) {
+    _encode(exchange,value) {
+        const record={version:2,envelope:this.cipher.encrypt(JSON.stringify(this._value(value,exchange)),'exchange:'+exchange),savedAt:new Date().toISOString()};
+        this._decode(exchange,record);return record;
+    }
+    encrypt(text) {return 'gcm2:'+Buffer.from(JSON.stringify(this.cipher.encrypt(text,'exchange-field:generic'))).toString('base64url');}
+    decrypt(text) {
+        try {if(typeof text==='string'&&text.startsWith('gcm2:')) return this.cipher.decrypt(JSON.parse(Buffer.from(text.slice(5),'base64url').toString('utf8')),'exchange-field:generic');
+            return this._legacyDecrypt(text);
+        }catch(error){this._failed(error);return null;}
+    }
+    loadAllCredentials(){return this.store.read();}
+    _invalidateCache(){} // Compatibility: there is no plaintext or stale-record cache.
+    saveAllCredentials(records,{expectedHash}={}) {
         try {
-            const iv = crypto.randomBytes(16);
-            const cipher = crypto.createCipheriv('aes-256-cbc', ENCRYPTION_KEY, iv);
-            let encrypted = cipher.update(text, 'utf8', 'hex');
-            encrypted += cipher.final('hex');
-            return iv.toString('hex') + ':' + encrypted;
-        } catch (e) {
-            console.error('[Credentials] Encryption failed:', e.message);
-            return null;
-        }
+            this.store.transaction(current=>{
+                if(Object.keys(current).length&&!expectedHash) throw credentialError('CREDENTIAL_STORE_CHANGED');
+                if(expectedHash&&this._recordsHash(current)!==expectedHash) throw credentialError('CREDENTIAL_STORE_CHANGED');
+                for(const [name,record] of Object.entries(records)) {if(record?.version!==2) throw credentialError('LEGACY_CREDENTIAL_MIGRATION_REQUIRED');this._decode(name,record);}
+                return {records,receipt:{status:'stored'}};
+            });this.lastErrorCode=null;return true;
+        }catch(error){return this._failed(error);}
     }
-
-    /**
-     * Decrypt sensitive data
-     */
-    decrypt(encryptedText) {
+    _recordsHash(records){return crypto.createHash('sha256').update(JSON.stringify(records)).digest('hex');}
+    saveCredentials(exchange,creds) {
         try {
-            if (!encryptedText || !encryptedText.includes(':')) return null;
-            const parts = encryptedText.split(':');
-            const iv = Buffer.from(parts[0], 'hex');
-            const encrypted = parts[1];
-            const decipher = crypto.createDecipheriv('aes-256-cbc', ENCRYPTION_KEY, iv);
-            let decrypted = decipher.update(encrypted, 'hex', 'utf8');
-            decrypted += decipher.final('utf8');
-            return decrypted;
-        } catch (e) {
-            console.error('[Credentials] Decryption failed:', e.message);
-            return null;
-        }
+            this._check(exchange);const value=this._value(creds,exchange);
+            this.store.transaction(records=>{
+                for(const [name,record] of Object.entries(records)) {this._decode(name,record);if(record?.version!==2) throw credentialError('LEGACY_CREDENTIAL_MIGRATION_REQUIRED');}
+                records[exchange]=this._encode(exchange,value);return {records,receipt:{status:'stored',formatVersion:2}};
+            });this.lastErrorCode=null;return true;
+        }catch(error){return this._failed(error);}
     }
-
-    /**
-     * Load all credentials from file.
-     * Cached with a 5s TTL — readFileSync on every status call was the primary
-     * cause of 5-6s event-loop stalls (called 4+ times per request).
-     */
-    loadAllCredentials() {
-        const now = Date.now();
-        if (this._credCache && (now - this._credCacheTs) < this._credCacheTTL) {
-            return this._credCache;
-        }
-        try {
-            if (!fs.existsSync(CREDENTIALS_FILE)) {
-                this._credCache   = {};
-                this._credCacheTs = now;
-                return {};
-            }
-            const data = JSON.parse(fs.readFileSync(CREDENTIALS_FILE, 'utf8'));
-            this._credCache   = data;
-            this._credCacheTs = now;
-            return data;
-        } catch (e) {
-            console.error('[Credentials] Failed to load:', e.message);
-            return this._credCache || {};
-        }
-    }
-
-    /** Invalidate cache immediately (call after any write) */
-    _invalidateCache() {
-        this._credCache   = null;
-        this._credCacheTs = 0;
-    }
-
-    /**
-     * Save all credentials to file
-     */
-    saveAllCredentials(credentials) {
-        try {
-            this.ensureConfigDir();
-            fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(credentials, null, 2));
-            // Update cache to the just-written data so next read is instant
-            this._credCache   = credentials;
-            this._credCacheTs = Date.now();
-            return true;
-        } catch (e) {
-            console.error('[Credentials] Failed to save:', e.message);
-            this._invalidateCache();
-            return false;
-        }
-    }
-
-    /**
-     * Save credentials for a specific exchange
-     * @param {string} exchange - Exchange name (alpaca_paper, alpaca_live, binance, coinbase, kraken)
-     * @param {object} creds - Credentials object with apiKey, secretKey, and optional flags
-     */
-    saveCredentials(exchange, creds) {
-        try {
-            const allCreds = this.loadAllCredentials();
-
-            // Encrypt sensitive fields
-            const encryptedCreds = {
-                apiKey: this.encrypt(creds.apiKey),
-                secretKey: this.encrypt(creds.secretKey),
-                savedAt: new Date().toISOString()
-            };
-
-            // Add exchange-specific flags
-            if (exchange === 'alpaca_paper') {
-                encryptedCreds.paperTrading = true;
-            } else if (exchange === 'alpaca_live') {
-                encryptedCreds.paperTrading = false;
-            } else if (exchange === 'alpaca') {
-                // Legacy support - convert to new format
-                encryptedCreds.paperTrading = creds.paperTrading ?? creds.paper ?? true;
-            } else if (exchange === 'binance') {
-                encryptedCreds.testnet = creds.testnet ?? true;
-            } else if (exchange === 'coinbase') {
-                encryptedCreds.sandbox = creds.sandbox ?? true;
-            }
-
-            allCreds[exchange] = encryptedCreds;
-            this.saveAllCredentials(allCreds);
-
-            console.log(`[Credentials] ${exchange} credentials saved (encrypted)`);
-            return true;
-        } catch (e) {
-            console.error(`[Credentials] Failed to save ${exchange}:`, e.message);
-            return false;
-        }
-    }
-
-    /**
-     * Load credentials for a specific exchange
-     * @param {string} exchange - Exchange name
-     * @returns {object|null} Decrypted credentials or null
-     */
     loadCredentials(exchange) {
-        try {
-            const allCreds = this.loadAllCredentials();
-            if (!allCreds[exchange]) {
-                return null;
-            }
-
-            const creds = allCreds[exchange];
-            const apiKey = this.decrypt(creds.apiKey);
-            const secretKey = this.decrypt(creds.secretKey);
-
-            if (!apiKey || !secretKey) {
-                console.error(`[Credentials] Failed to decrypt ${exchange} credentials`);
-                return null;
-            }
-
-            const result = { apiKey, secretKey };
-
-            // Add exchange-specific flags
-            if (exchange === 'alpaca_paper') {
-                result.paperTrading = true;
-            } else if (exchange === 'alpaca_live') {
-                result.paperTrading = false;
-            } else if (exchange === 'alpaca') {
-                // Legacy support
-                result.paperTrading = creds.paperTrading ?? true;
-            } else if (exchange === 'binance') {
-                result.testnet = creds.testnet ?? true;
-            } else if (exchange === 'coinbase') {
-                result.sandbox = creds.sandbox ?? true;
-            }
-
-            return result;
-        } catch (e) {
-            console.error(`[Credentials] Failed to load ${exchange}:`, e.message);
-            return null;
-        }
+        try {this._check(exchange);const records=this.store.read();if(!Object.hasOwn(records,exchange)) return null;
+            const value=this._decode(exchange,records[exchange]);this.lastErrorCode=null;return value;
+        }catch(error){this._failed(error);return null;}
     }
-
-    /**
-     * Clear credentials for a specific exchange
-     * @param {string} exchange - Exchange name
-     */
     clearCredentials(exchange) {
-        try {
-            const allCreds = this.loadAllCredentials();
-            delete allCreds[exchange];
-            this.saveAllCredentials(allCreds); // also updates cache
-            console.log(`[Credentials] ${exchange} credentials cleared`);
-            return true;
-        } catch (e) {
-            console.error(`[Credentials] Failed to clear ${exchange}:`, e.message);
-            this._invalidateCache();
-            return false;
-        }
+        try {this._check(exchange);this.store.transaction(records=>{delete records[exchange];return {records,receipt:{status:'deleted'}};});this.lastErrorCode=null;return true;}
+        catch(error){return this._failed(error);}
     }
-
-    /**
-     * Check if credentials exist for a specific exchange
-     * @param {string} exchange - Exchange name
-     */
-    hasCredentials(exchange) {
-        try {
-            const allCreds = this.loadAllCredentials();
-            return !!(allCreds[exchange] && allCreds[exchange].apiKey);
-        } catch (e) {
-            return false;
-        }
-    }
-
-    /**
-     * Get status of all exchanges (which have saved credentials)
-     */
-    getAllStatus() {
-        const exchanges = ['alpaca_paper', 'alpaca_live', 'binance', 'coinbase', 'kraken'];
-        const status = {};
-        for (const exchange of exchanges) {
-            status[exchange] = this.hasCredentials(exchange);
-        }
-        return status;
+    hasCredentials(exchange){return Boolean(this.loadCredentials(exchange));}
+    getAllStatus(){return Object.fromEntries(['alpaca_paper','alpaca_live','binance','coinbase','kraken'].map(name=>[name,this.hasCredentials(name)]));}
+    describe() {const records=Object.values(this.store.read());return {recordCount:records.length,modern:records.filter(r=>r?.version===2).length,
+        legacy:records.filter(r=>r?.version!==2).length,production:this.cipher.isProduction()};}
+    migrateLegacy() {
+        return this.store.transaction(records=>{
+            let count=0;const next={};
+            for(const [name,record] of Object.entries(records)) {
+                const value=this._decode(name,record,{migration:true});
+                if(record.version===2) next[name]=record;else {next[name]=this._encode(name,value);count++;}
+            }
+            if(!count) return {write:false,receipt:{status:'already_current',migrated:0}};
+            return {records:next,backup:true,receipt:{status:'migrated',migrated:count,formatVersion:2,legacyAuthenticityVerified:false}};
+        });
     }
 }
 
-// Singleton instance
-const exchangeCredentialsService = new ExchangeCredentialsService();
-export default exchangeCredentialsService;
+export default new ExchangeCredentialsService();

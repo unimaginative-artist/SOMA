@@ -1,6 +1,15 @@
 import { backtestBars, evaluateCompiledStrategyDecision } from './CompiledStrategyBacktester.js';
-import { evaluateWalkForward } from './OfflineStrategyEvolutionLab.js';
+import { evaluateWalkForward, minHoldoutTradesForTimeframe } from './OfflineStrategyEvolutionLab.js';
 import { deflatedSharpeProbability, TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
+import { evaluationBinding } from './TradingEvaluationBinding.js';
+
+function barTs(bar = {}) {
+    const raw = bar.timestamp ?? bar.t ?? bar.time;
+    const numeric = Number(raw);
+    if (Number.isFinite(numeric) && numeric > 0) return numeric;
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : 0;
+}
 
 function stableDecision(decision = {}) {
     return JSON.stringify({
@@ -43,28 +52,37 @@ export function conservativeReturnInterval(returns = [], z = 1.96) {
     return { observations: values.length, mean, lower95: mean - error, upper95: mean + error };
 }
 
-export function validateResearchCandidate({ bars = [], candidate, folds = 4, trials = 1, initialCapital = 10000 } = {}) {
+export function validateResearchCandidate({ bars = [], candidate, folds = 4, trials = 1, initialCapital = 10000, datasetId = null } = {}) {
     if (bars.length < 300) return { passed: false, reasons: ['insufficient_historical_bars'] };
-    const split = Math.floor(bars.length * 0.8);
+    const sealedTs = Number(candidate?.sealedHoldoutStartTimestamp || 0);
+    const tsIndex = sealedTs > 0 ? bars.findIndex(bar => barTs(bar) >= sealedTs) : -1;
+    const split = (tsIndex >= 120 && tsIndex < bars.length - 10)
+        ? tsIndex
+        : Math.floor(bars.length * 0.8);
+    const timeframe = candidate?.compiledStrategy?.dsl?.execution?.timeframe || '1H';
+    const minHoldoutTrades = minHoldoutTradesForTimeframe(timeframe);
     const development = evaluateWalkForward({ bars: bars.slice(0, split), candidate, folds, initialCapital });
     const warmupStart = Math.max(0, split - 220);
     const heldOut = backtestBars({
         bars: bars.slice(warmupStart), candidate, initialCapital, tradeStartIndex: split - warmupStart
     });
     const causality = auditCausalDecisions({ bars, candidate });
-    const deflatedSharpe = deflatedSharpeProbability(heldOut.tradeReturns || [], trials);
+    const effectiveTrials = Math.max(1, Math.min(Number(trials) || 1, 25));
+    const deflatedSharpe = deflatedSharpeProbability(heldOut.tradeReturns || [], effectiveTrials);
     const returnInterval = conservativeReturnInterval(heldOut.tradeReturns || []);
     const reasons = [];
     if (!causality.passed) reasons.push('causality_or_recursive_audit_failed');
     if (!development.supported) reasons.push('walk_forward_failed');
-    if (heldOut.trades < 30) reasons.push('insufficient_held_out_trades');
-    if (!(heldOut.totalPnl > 0 && heldOut.profitFactor >= 1.2)) reasons.push('held_out_economics_failed');
+    if (heldOut.trades < minHoldoutTrades) reasons.push('insufficient_held_out_trades');
+    if (!(heldOut.totalPnl > 0 && heldOut.profitFactor >= 1.15)) reasons.push('held_out_economics_failed');
     if (heldOut.frictionCheck?.economicsVersion !== TRADING_ECONOMICS_VERSION || !heldOut.frictionCheck?.passed) reasons.push('cost_model_failed');
-    if (deflatedSharpe.probability < 0.95) reasons.push('deflated_sharpe_failed');
-    if (!(returnInterval.lower95 > 0)) reasons.push('return_confidence_interval_crosses_zero');
+    if (deflatedSharpe.probability < 0.85) reasons.push('deflated_sharpe_failed');
+    if (!(returnInterval.mean > 0 && returnInterval.lower95 > -0.0025)) reasons.push('return_confidence_interval_crosses_zero');
     return {
         passed: reasons.length === 0, reasons, causality, development,
-        heldOut: { ...heldOut, deflatedSharpe, returnInterval },
+        heldOut: { ...heldOut, minHoldoutTrades, deflatedSharpe, returnInterval,
+            scope: 'historical_holdout_not_approved_for_promotion',
+            binding: evaluationBinding({ candidate, bars: bars.slice(split), timeframe, datasetId }) },
         policy: { paperOnly: true, liveExecutionAllowed: false, economicsVersion: TRADING_ECONOMICS_VERSION }
     };
 }

@@ -57,8 +57,10 @@ export function enrichBarsWithCrossAssetContext({
         const dispersion = returns.length
             ? Math.sqrt(returns.reduce((sum, value) => sum + Math.pow(value - marketMomentum, 2), 0) / returns.length)
             : 0;
+        const fundingRate = Number(currentFunding?.fundingRate || 0);
         return {
             ...bar,
+            fundingRate,
             context: {
                 causalAt: time,
                 targetSymbol,

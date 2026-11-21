@@ -1,38 +1,37 @@
 import { DiscordArbiter } from '../arbiters/DiscordArbiter.js';
+import { attachDiscordNotificationDelivery } from '../server/discord/DiscordNotificationDelivery.js';
+import { OutboundAutonomyGate } from '../core/OutboundAutonomyGate.js';
+import { ProactivePresence } from '../core/ProactivePresence.js';
 import assert from 'assert';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
 import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
 const messageBroker = require('../core/MessageBroker.cjs');
 
-console.log('🧪 Running Discord Proactive Notification Test...');
+console.log('🧪 Running Discord Proactive Notification Boundary Test...');
 
 async function run() {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'soma-discord-proactive-'));
     const arbiter = new DiscordArbiter({
         name: 'Test-Discord-Proactivity',
         token: 'mock-token',
         masterId: 'mock-master-id'
     });
 
-    // Mock SOMA Brain for initialization
     const mockBrain = {
         processQuery: async () => ({ text: 'Mock response' }),
         reason: async () => ({ text: 'Mock response' })
     };
     arbiter.brain = mockBrain;
 
-    // Run initialization (this will subscribe to messageBroker's soma_proactive topic)
-    // We mock FS directory creation or skip errors
-    await arbiter.onInitialize().catch(err => {
-        console.log('ℹ️ Initialization connect failed as expected with mock token, continuing test setup...');
-    });
-
-    // Setup mock client and connection state
     const sentMessages = [];
     const mockUser = {
         send: async (msg) => {
-            sentMessages.push(msg);
-            return true;
+            sentMessages.push(typeof msg === 'string' ? msg : msg.content);
+            return { id: `msg-${sentMessages.length}`, channelId: 'dm-mock' };
         }
     };
     const mockClient = {
@@ -45,31 +44,47 @@ async function run() {
     };
 
     arbiter.client = mockClient;
-    arbiter.connected = true; // Pretend we are connected
+    arbiter.connected = true;
 
-    console.log('\nTesting direct master message sending...');
-    const directResult = await arbiter.sendMasterMessage('Test message direct send');
-    assert.ok(directResult, 'sendMasterMessage should return true on success');
-    assert.strictEqual(sentMessages.length, 1, 'One message should be sent');
-    assert.strictEqual(sentMessages[0], 'Test message direct send', 'Message content should match');
-    console.log('✅ Direct send passed');
+    const gate = new OutboundAutonomyGate({ ledgerPath: path.join(tempDir, 'gate.jsonl') });
+    const detach = attachDiscordNotificationDelivery({
+        broker: messageBroker,
+        gate,
+        client: mockClient,
+        masterId: arbiter.masterId,
+        directory: path.join(tempDir, 'receipts')
+    });
 
-    console.log('\nTesting MessageBroker publish subscription routing...');
-    
-    // Publish mock event to MessageBroker
+    console.log('\n1. Verifying un-gated AutonomousHeartbeat soma_proactive broadcasts are blocked from Discord DM...');
     await messageBroker.publish('soma_proactive', {
         from: 'AutonomousHeartbeat',
         to: 'broadcast',
         type: 'soma_proactive',
         payload: { message: '[Working] Just finished background trading scan: Win rate stable.' }
     });
+    assert.strictEqual(sentMessages.length, 0, 'Un-gated heartbeat broadcasts must be blocked from Discord DMs');
+    console.log('✅ Un-gated AutonomousHeartbeat broadcast blocked');
 
-    // Allow some time for callback microtask execution (though publish is async and we awaited it)
-    assert.strictEqual(sentMessages.length, 2, 'A second message should have been delivered from the broker');
-    assert.strictEqual(sentMessages[1], '[Working] Just finished background trading scan: Win rate stable.', 'Broker routed message content should match');
-    console.log('✅ MessageBroker subscription routing passed');
+    console.log('\n2. Verifying gate-verified ProactivePresence curiosity share routes to Discord DM...');
+    const presence = await new ProactivePresence({
+        system: { messageBroker },
+        gate,
+        statePath: path.join(tempDir, 'presence.json'),
+        now: () => new Date('2026-11-14T14:00:00-05:00').getTime()
+    }).initialize();
+    const result = await presence.curiosityMessage({
+        message: 'A real discovery worth sharing with Owner.\nhttps://example.org/discovery',
+        kind: 'curiosity_share',
+        evidence: { sources: ['https://example.org/discovery'] }
+    });
+    assert.strictEqual(result.delivered, true, 'ProactivePresence curiosity share should be marked delivered');
+    assert.strictEqual(sentMessages.length, 1, 'Gate-verified curiosity share should be delivered to Discord DM');
+    assert.ok(sentMessages[0].includes('A real discovery worth sharing with Owner'), 'Delivered DM content should match');
+    console.log('✅ Gate-verified ProactivePresence curiosity share delivered');
 
-    console.log('\n✅ All proactive notification assertions passed successfully!');
+    detach();
+    await fs.rm(tempDir, { recursive: true, force: true });
+    console.log('\n✅ All proactive notification boundary assertions passed successfully!');
     process.exit(0);
 }
 

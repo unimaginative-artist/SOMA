@@ -50,7 +50,7 @@ export class ASIKernel extends EventEmitter {
         this._reconcileTimer = null;
         this._reconciliation = null;
         this._cyclesFile = cyclesFile;
-        this._isolationProbe = isolationProbe || (() => new IsolatedCandidateRunner({ root: this.system.rootPath || process.cwd() }).dockerAvailable());
+        this._isolationProbe = isolationProbe || (() => new IsolatedCandidateRunner({ root: this.system.rootPath || process.cwd() }).isolationAvailable());
         this._persistQueue = Promise.resolve();
         const configuredGrace = Number(orphanGraceMs ?? process.env.SOMA_ASI_ORPHAN_GRACE_MS);
         this._orphanGraceMs = Number.isFinite(configuredGrace) ? Math.max(0, configuredGrace) : 5 * 60_000;
@@ -95,12 +95,14 @@ export class ASIKernel extends EventEmitter {
         // Resolve terminal and orphaned work before allowing an old receipt to
         // block the only authoritative improvement loop.
         this._busy = true;
+        global.__SOMA_ASI_CYCLE_ACTIVE = true;
         try {
             await this.reconcilePendingCycles();
             const pending = this._cycles.find(item => ['pending_execution', 'pending_approval'].includes(item.result));
             if (pending) return { ...pending, skipped: true, reason: 'A prior improvement proposal or goal is still unresolved' };
             return await this._runNewCycle();
         } finally {
+            global.__SOMA_ASI_CYCLE_ACTIVE = false;
             this._busy = false;
         }
     }
@@ -196,7 +198,13 @@ export class ASIKernel extends EventEmitter {
                 };
                 cycle.preparation = preparation;
                 cycle.phases.research = preparation.research || { state: 'not_configured' };
-                if (preparation.research && preparation.research.state !== 'ready') {
+                const lastGoalCycleAt = this._cycles
+                    .filter(c => c.phases?.goal)
+                    .map(c => Date.parse(c.startedAt) || 0)
+                    .sort((a, b) => b - a)[0] || 0;
+                const saturatedReadyForAudit = preparation.research?.state === 'saturated'
+                    && (preparation.selfInquiryDiagnostics?.length > 0 || (Date.now() - lastGoalCycleAt > 6 * 3600_000));
+                if (preparation.research && preparation.research.state !== 'ready' && !saturatedReadyForAudit) {
                     cycle.result = 'research_deferred';
                     cycle.error = preparation.research.reason;
                     return this._finalize(cycle, cycleStart);

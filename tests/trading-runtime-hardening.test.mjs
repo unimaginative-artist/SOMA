@@ -486,6 +486,7 @@ test('market hydration preserves an active paper-only hunt profile when no candi
   };
   runtime._hydrateFromSimToLive = () => null;
   runtime._hydrateFromOfflineEvolution = () => null;
+  runtime._hydrateFromHollyPlaybook = () => null;
   runtime._readMarketLedger = () => [];
 
   const hydrated = runtime.hydrateFromMarketLab({ persist: false });
@@ -535,6 +536,7 @@ test('mission control revalidates stale market-ledger graduation flags', () => {
   };
   runtime._readSimToLiveReport = () => null;
   runtime._readOfflineEvolutionReport = () => null;
+  runtime._hydrateFromHollyPlaybook = () => null;
   runtime._readMarketLedger = () => [{
     id: 'stale-synthetic-winner',
     strategy: { id: 'standard_portfolio', name: 'Standard Portfolio' },

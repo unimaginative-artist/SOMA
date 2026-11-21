@@ -8,6 +8,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { IdentityArbiter } from '../../arbiters/IdentityArbiter.js';
+import { EVIDENCE_REVIEWER } from '../../config/personas/EvidenceReviewer.js';
 
 // Compute project root from this file's location (server/loaders/personas.js → project root)
 const __filename = fileURLToPath(import.meta.url);
@@ -28,6 +29,7 @@ export async function loadPersonas(systemContext) {
     });
 
     await identityArbiter.initialize();
+    identityArbiter.registerPersona(EVIDENCE_REVIEWER.name, EVIDENCE_REVIEWER);
 
     // Recursive Scanner
     async function scanPersonas(dir) {
@@ -77,6 +79,7 @@ export async function loadPersonas(systemContext) {
             });
 
             if (!metadata.name) { skippedNoName++; continue; }
+            if (metadata.name === EVIDENCE_REVIEWER.name) continue;
 
             // --- NEURAL CATEGORIZATION (QuadBrain Lobe Mapping) ---
             const domainStr = metadata.domain ? metadata.domain.toUpperCase() : '';
@@ -136,7 +139,7 @@ export async function loadPersonas(systemContext) {
         }
     }
 
-    console.log(`      ✅ IdentityArbiter online - ${loadedCount} personas registered`);
+    console.log(`      ✅ IdentityArbiter online - ${identityArbiter.personas.size} distinct personas registered`);
     if (skippedNoFrontmatter || skippedNoName || skippedError) {
         console.log(`      ℹ️  Skipped: ${skippedNoFrontmatter} commands (no frontmatter), ${skippedNoName} malformed (no name), ${skippedError} errors`);
     }

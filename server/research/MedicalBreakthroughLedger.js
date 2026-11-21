@@ -1,13 +1,13 @@
 /**
  * MedicalBreakthroughLedger.js
  * 
- * Persistent ledger for verified cross-domain medical discoveries.
- * Tracks Swanson ABC bridges (Entity A -> Mechanism X <- Entity B)
- * with PubMed citations, discovery scores, and proposed falsification experiments.
+ * Persistent legacy ledger for cross-domain medical research candidates.
+ * Older rows may use breakthrough language without independent validation.
  */
 
 import fs from 'fs';
 import path from 'path';
+import { createHash } from 'node:crypto';
 
 export class MedicalBreakthroughLedger {
   constructor(config = {}) {
@@ -52,20 +52,28 @@ export class MedicalBreakthroughLedger {
 
       const entry = {
         id: discovery.id || `bt_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+        status: discovery.status || 'candidate_unvalidated',
+        evidenceMethod: discovery.evidenceMethod || 'unrecorded',
         timestamp: discovery.timestamp || Date.now(),
         isoDate: new Date().toISOString(),
         entityA: discovery.entityA,
         entityB: discovery.entityB,
         bridgeMechanism: discovery.bridgeMechanism,
-        relationA: discovery.relationA || 'INTERACTS_WITH',
-        relationB: discovery.relationB || 'INTERACTS_WITH',
+        relationA: discovery.relationA || 'UNVERIFIED_RELATION',
+        relationB: discovery.relationB || 'UNVERIFIED_RELATION',
         domainA: discovery.domainA || 'Oncology',
         domainB: discovery.domainB || 'Metabolism',
-        discoveryScore: Number((discovery.discoveryScore || 0.75).toFixed(3)),
-        noveltyScore: Number((discovery.noveltyScore || 0.85).toFixed(3)),
-        priorCooccurrences: discovery.priorCooccurrences ?? 0,
+        discoveryScore: Number.isFinite(discovery.discoveryScore) ? Number(discovery.discoveryScore.toFixed(3)) : null,
+        noveltyScore: Number.isFinite(discovery.noveltyScore) ? Number(discovery.noveltyScore.toFixed(3)) : null,
+        priorCooccurrences: discovery.priorCooccurrences ?? null,
         citations: Array.isArray(discovery.citations) ? discovery.citations : [],
         hypothesis: discovery.hypothesis || '',
+        hypothesisGeneration: discovery.hypothesisGeneration || { status: 'unrecorded', scientificallyValidated: false },
+        evidence: Array.isArray(discovery.evidence) ? discovery.evidence : [],
+        priorResearch: Array.isArray(discovery.priorResearch) ? discovery.priorResearch : [],
+        counterEvidence: discovery.counterEvidence || null,
+        searchCoverage: discovery.searchCoverage || null,
+        claimTracing: discovery.claimTracing || null,
         proposedExperiment: discovery.proposedExperiment || {
           modelSystem: 'In vitro cell culture',
           assay: 'Western blot / viability assay',
@@ -74,20 +82,25 @@ export class MedicalBreakthroughLedger {
         graphNodeIds: discovery.graphNodeIds || []
       };
 
+      entry.evidenceFingerprint = createHash('sha256').update(JSON.stringify({
+        entities: [entry.entityA, entry.entityB].sort(), mechanism: entry.bridgeMechanism,
+        evidence: entry.evidence, priorResearch: entry.priorResearch,
+        counterEvidence: entry.counterEvidence, searchCoverage: entry.searchCoverage,
+        synthesisStatus: entry.hypothesisGeneration.status,
+        claimTracing: entry.claimTracing,
+        citations: entry.citations, priorCooccurrences: entry.priorCooccurrences
+      })).digest('hex');
+
       if (!Array.isArray(data.breakthroughs)) data.breakthroughs = [];
       
-      const exists = data.breakthroughs.some(b => 
-        (b.entityA === entry.entityA && b.entityB === entry.entityB && b.bridgeMechanism === entry.bridgeMechanism) ||
-        (b.entityA === entry.entityB && b.entityB === entry.entityA && b.bridgeMechanism === entry.bridgeMechanism)
-      );
+      const existing = data.breakthroughs.find(b => b.evidenceFingerprint === entry.evidenceFingerprint);
+      if (existing) return existing;
 
-      if (!exists) {
-        data.breakthroughs.unshift(entry);
-        data.totalBreakthroughs = data.breakthroughs.length;
-        data.updatedAt = new Date().toISOString();
-        fs.writeFileSync(this.storagePath, JSON.stringify(data, null, 2), 'utf8');
-        console.log(`[MedicalBreakthroughLedger] 🧬 Recorded new breakthrough: [${entry.entityA}] ⟷ [${entry.bridgeMechanism}] ⟷ [${entry.entityB}]`);
-      }
+      data.breakthroughs.unshift(entry);
+      data.totalBreakthroughs = data.breakthroughs.length;
+      data.updatedAt = new Date().toISOString();
+      fs.writeFileSync(this.storagePath, JSON.stringify(data, null, 2), 'utf8');
+      console.log(`[MedicalBreakthroughLedger] 🧬 Recorded ${entry.status}: [${entry.entityA}] ⟷ [${entry.bridgeMechanism}] ⟷ [${entry.entityB}]`);
 
       return entry;
     } catch (err) {
@@ -100,7 +113,8 @@ export class MedicalBreakthroughLedger {
     const all = this.getAll();
     return {
       total: all.length,
-      highNoveltyCount: all.filter(b => b.priorCooccurrences === 0).length,
+      candidateCount: all.filter(b => b.status !== 'validated').length,
+      highNoveltyCount: all.filter(b => b.status === 'validated' && b.priorCooccurrences === 0).length,
       domainsCovered: [...new Set(all.flatMap(b => [b.domainA, b.domainB]))],
       latest: all[0] || null
     };

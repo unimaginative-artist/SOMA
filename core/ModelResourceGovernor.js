@@ -30,7 +30,7 @@ export class ModelResourceGovernor {
         modelPath = process.env.SOMA_LARGE_MODEL_PATH || 'C:\\Users\\owner\\Documents\\Soma\\Models\\Qwen3.8-27B-Uncensored\\Qwen3.8-27B-Uncensored-noMTP-IQ4_XS.gguf',
         host = '127.0.0.1', port = Number(process.env.SOMA_LARGE_MODEL_PORT || 8084),
         minFreeVramMiB = Number(process.env.SOMA_LARGE_MODEL_MIN_FREE_VRAM_MIB || 5500),
-        minFreeRamGiB = Number(process.env.SOMA_LARGE_MODEL_MIN_FREE_RAM_GIB || 5),
+        minFreeRamGiB = Number(process.env.SOMA_LARGE_MODEL_MIN_FREE_RAM_GIB || 16),
         // The large model cannot meet its measured VRAM gate while Fish-Speech
         // owns CUDA. Identity checks below make this safe: only the exact known
         // Siren/local-backend command lines may be paused and later restored.
@@ -59,7 +59,16 @@ export class ModelResourceGovernor {
                 const response = await this.fetchImpl(`${endpoint}/api/ps`, { signal: AbortSignal.timeout(3000) });
                 if (!response.ok) continue;
                 const payload = await response.json();
-                for (const model of payload.models || []) rows.push({ endpoint, model: model.name, keepAlive: '5m' });
+                for (const model of payload.models || []) {
+                    const size = Number(model.size);
+                    const sizeVram = Number(model.size_vram);
+                    rows.push({
+                        endpoint, model: model.name, keepAlive: '5m',
+                        // Missing size telemetry grants no optimistic RAM credit.
+                        reclaimableRamBytes: Number.isFinite(size) && Number.isFinite(sizeVram)
+                            ? Math.max(0, size - sizeVram) : 0
+                    });
+                }
             } catch {}
         }
         return rows;
@@ -112,6 +121,18 @@ export class ModelResourceGovernor {
             } catch {}
         }
         return { freeVramMiB, freeRamGiB: os.freemem() / (1024 ** 3) };
+    }
+
+    async _preflightRam(inventory) {
+        const telemetry = await this._telemetry();
+        const reclaimableGiB = inventory.reduce(
+            (sum, item) => sum + Math.max(0, Number(item.reclaimableRamBytes) || 0) / (1024 ** 3), 0
+        );
+        if (telemetry.freeRamGiB + reclaimableGiB < this.minFreeRamGiB) {
+            throw new Error(
+                `Insufficient resources for Qwen before model eviction: at most ${(telemetry.freeRamGiB + reclaimableGiB).toFixed(1)} GiB RAM could be free; ${this.minFreeRamGiB} GiB required`
+            );
+        }
     }
 
     async getStatus() {
@@ -222,11 +243,15 @@ export class ModelResourceGovernor {
         if (this.active) return this.active.then(() => this.withLargeModel(operation));
         this.active = (async () => {
             const lease = await acquireLargeModelLease({ owner: 'SOMA ModelResourceGovernor' });
-            const inventory = await this._inventory();
+            let inventory = [];
             let optional = [];
             let primaryError = null;
+            let evictionAttempted = false;
             try {
+                inventory = await this._inventory();
+                await this._preflightRam(inventory);
                 optional = await this._stopOptionalGpuServices();
+                evictionAttempted = true;
                 await this._evict(inventory);
                 await delay(1500);
                 const telemetry = await this._telemetry();
@@ -241,7 +266,7 @@ export class ModelResourceGovernor {
             } finally {
                 const restorationErrors = [];
                 await this._stop().catch(error => restorationErrors.push(error.message));
-                await this._restore(inventory).catch(error => restorationErrors.push(error.message));
+                if (evictionAttempted) await this._restore(inventory).catch(error => restorationErrors.push(error.message));
                 await this._restoreOptionalGpuServices(optional).catch(error => restorationErrors.push(error.message));
                 await releaseLargeModelLease(lease).catch(error => restorationErrors.push(error.message));
                 if (!primaryError && restorationErrors.length) throw new Error(`Large-model work completed but restoration failed: ${restorationErrors.join('; ')}`);
@@ -254,11 +279,15 @@ export class ModelResourceGovernor {
         if (this.active) return this.active.then(() => this.withExclusiveCouncil(operation));
         this.active = (async () => {
             const lease = await acquireLargeModelLease({ owner: 'SOMA LargeReasoningCouncil' });
-            const originalInventory = await this._inventory();
+            let originalInventory = [];
             let optional = [];
             let primaryError = null;
+            let evictionAttempted = false;
             try {
+                originalInventory = await this._inventory();
+                await this._preflightRam(originalInventory);
                 optional = await this._stopOptionalGpuServices();
+                evictionAttempted = true;
                 await this._evict(originalInventory);
                 await delay(1500);
                 const phases = {
@@ -309,7 +338,7 @@ export class ModelResourceGovernor {
             } finally {
                 const restorationErrors = [];
                 await this._stop().catch(error => restorationErrors.push(error.message));
-                await this._restore(originalInventory).catch(error => restorationErrors.push(error.message));
+                if (evictionAttempted) await this._restore(originalInventory).catch(error => restorationErrors.push(error.message));
                 await this._restoreOptionalGpuServices(optional).catch(error => restorationErrors.push(error.message));
                 await releaseLargeModelLease(lease).catch(error => restorationErrors.push(error.message));
                 if (!primaryError && restorationErrors.length) throw new Error(`Large council completed but restoration failed: ${restorationErrors.join('; ')}`);

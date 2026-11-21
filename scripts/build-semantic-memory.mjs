@@ -12,6 +12,7 @@ function arg(name, fallback = null) {
 }
 
 const has = name => process.argv.includes(`--${name}`);
+if (has('promote')) throw new Error('Corpus builds cannot promote memory. Use the trusted reviewed-suite verifier after reconciliation.');
 
 function lexicalBaseline(sourceDbPath) {
   return {

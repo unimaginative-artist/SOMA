@@ -409,9 +409,13 @@ function App() {
           }
       };
 
-      // The Stage iframe (Studio.dc.html) posts this when its logo is clicked.
+      // The Stage logo returns to the Studio profile dashboard.
       const handleStageMessage = (e: MessageEvent) => {
-          if (e?.data?.type === 'studio-stage-exit') handleNavigate('home');
+          if (e.origin === window.location.origin && e?.data?.type === 'studio-stage-exit') {
+              setCurrentView('home');
+              setActiveChat(null);
+              setActiveIdentity(null);
+          }
       };
 
       window.addEventListener('app:navigate', handleAppNavigate);
@@ -509,7 +513,7 @@ function App() {
 
   return (
     <div className="relative flex h-full min-h-0 w-full flex-col overflow-hidden bg-[#000000] font-sans text-white selection:bg-purple-500/30 [transform:translateZ(0)]">
-      {profileStatus !== 'loading' && studioProfile && (!identityRegistered || signedOut) && (
+      {currentView !== 'stage' && profileStatus !== 'loading' && studioProfile && (!identityRegistered || signedOut) && (
         <StudioSignInGate profile={studioProfile} onRegistered={handleIdentityRegistered} mode={identityRegistered ? 'signin' : 'register'} />
       )}
       {identityRegistered && !signedOut && !activeChat && currentView !== 'home' && currentView !== 'ecosystem' && currentView !== 'stage' && currentView !== 'profile-editor' && (

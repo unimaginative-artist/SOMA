@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { conversationModel } from './ConversationVoice.js';
+import { withStandardModelResources } from './LargeModelResourceGate.js';
 
 const CHAT_ENDPOINT = process.env.SOMA_CHAT_OLLAMA_ENDPOINT || 'http://127.0.0.1:11435';
-const CHAT_MODEL = process.env.SOMA_CHAT_LOCAL_MODEL || 'soma-aurora:v2';
+const CHAT_MODEL = process.env.SOMA_CHAT_LOCAL_MODEL || process.env.SOMA_DISCORD_CHAT_MODEL || conversationModel();
 let readinessPromise = null;
 let retryTimer = null;
 globalThis.__SOMA_CHAT_SIDECAR_READY = false;
@@ -49,7 +51,11 @@ export function ensureLocalChatOllamaSidecar() {
           OLLAMA_NUM_PARALLEL: '1',
           OLLAMA_KEEP_ALIVE: '-1',
         },
-        detached: true,
+        // On win32, detached:true sets DETACHED_PROCESS which overrides windowsHide:true
+        // and causes ollama.exe child runners (llama-server/GPU probes) to pop visible
+        // Windows Terminal windows. Omitting detached on win32 enables CREATE_NO_WINDOW
+        // so ollama.exe and all child runners inherit a hidden console.
+        detached: process.platform !== 'win32',
         stdio: 'ignore',
         windowsHide: true,
       });
@@ -60,6 +66,7 @@ export function ensureLocalChatOllamaSidecar() {
 
     // Load the small conversational model during SOMA startup and retain it.
     // This avoids making the first human message pay a CPU-bound cold start.
+    await withStandardModelResources(async signal => {
     const warm = await fetch(`${CHAT_ENDPOINT}/api/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -70,9 +77,11 @@ export function ensureLocalChatOllamaSidecar() {
         keep_alive: -1,
         options: { num_predict: 1, temperature: 0 },
       }),
-      signal: AbortSignal.timeout(120000),
+      signal,
     });
     if (!warm.ok) throw new Error(`Chat sidecar warmup failed with HTTP ${warm.status}`);
+    await warm.json();
+    }, { signal: AbortSignal.timeout(120000), timeoutMs: 120000 });
     globalThis.__SOMA_CHAT_SIDECAR_READY = true;
     return { endpoint: CHAT_ENDPOINT, model: CHAT_MODEL };
   })().catch(error => {

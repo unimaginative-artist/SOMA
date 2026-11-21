@@ -15,7 +15,7 @@
  */
 
 import tradeLogger from './TradeLogger.js';
-import { eligiblePaperTrade } from './TradeEvidenceScope.js';
+import { auditPaperTrades } from './TradeEvidenceScope.js';
 import scalpingEngine from './scalpingEngine.js';
 import performanceCalculator from './PerformanceCalculator.js';
 import { signalLibrary } from './SignalLibrary.js';
@@ -420,7 +420,9 @@ export class SimulationLearningEngine {
      * Get the full performance report (for the paper→live gate)
      */
     getPerformanceReport() {
-        const closedTrades = tradeLogger.getClosedTrades(30).filter(eligiblePaperTrade); // Last 30 days
+        const now = Date.now();
+        const closedTrades = auditPaperTrades(tradeLogger.getClosedTrades()).included
+            .filter(row => Date.parse(row.exit_time) >= now - 30 * 86400_000 && Date.parse(row.exit_time) <= now);
         const equityCurve = tradeLogger.getEquityCurve(30);
         const report = performanceCalculator.calculateReport(closedTrades, equityCurve);
         return report;

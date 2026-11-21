@@ -251,6 +251,49 @@ export class SomaBeingKernel {
             };
         }
 
+        const mindStatus = this.system?.curiosityMind?.getStatus?.() || null;
+        if (mindStatus) {
+            this.state.curiosity = {
+                drives: mindStatus.drives || {},
+                topWonders: (mindStatus.wonders || []).slice(0, 3).map(w => ({
+                    id: w.id,
+                    question: w.question,
+                    domain: w.domain,
+                    score: w.score
+                })),
+                calibration: mindStatus.calibration || null,
+                updatedAt: this.now()
+            };
+        }
+
+        const workspaceCandidates = [
+            ...active.slice(0, 5).map(item => ({
+                kind: 'commitment',
+                id: item.id,
+                summary: `${item.title} [${item.status}]`,
+                salience: Number(Math.min(1, (Number(item.priority || 60) / 100) * 0.75 + 0.25).toFixed(3))
+            })),
+            ...((mindStatus?.wonders || []).slice(0, 4).map(w => ({
+                kind: 'curiosity_wonder',
+                id: w.id,
+                summary: w.question,
+                domain: w.domain,
+                salience: Number(Math.min(0.92, Number(w.score || 0.5) * 0.85).toFixed(3))
+            }))),
+            ...(this.state.experiences.slice(0, 3).map(exp => ({
+                kind: 'verified_experience',
+                id: exp.id,
+                summary: `${exp.summary} (${exp.outcome || exp.type})`,
+                salience: exp.type === 'goal_completed' ? 0.78 : 0.64
+            })))
+        ].sort((a, b) => b.salience - a.salience).slice(0, 5);
+
+        this.state.globalWorkspace = {
+            updatedAt: this.now(),
+            focus: this.state.attention.focus || workspaceCandidates[0]?.summary || null,
+            topSalienceItems: workspaceCandidates
+        };
+
         await this._publishCanonical(reason).catch(() => {});
         return this.snapshot();
     }
@@ -262,12 +305,14 @@ export class SomaBeingKernel {
     getContextBlock() {
         const active = this.state.commitments.filter(item => !TERMINAL_GOAL_STATES.has(item.status)).slice(0, 4);
         const recent = this.state.experiences.slice(0, 3);
+        const workspaceTop = (this.state.globalWorkspace?.topSalienceItems || []).slice(0, 3);
         const initiative = this.system?.goalPlanner?.missionDirector?.status?.();
         const relationship = this.state.identity.relationshipToOwner;
         const lines = [
             `Identity: ${this.state.identity.name}; ${relationship}`,
             this.state.attention.focus ? `Present focus: ${this.state.attention.focus}` : '',
             active.length ? `Current commitments: ${active.map(item => `${item.title} [${item.status}]`).join(' | ')}` : 'Current commitments: none.',
+            workspaceTop.length ? `Global workspace focus: ${workspaceTop.map(item => `${item.summary} (${item.kind})`).join(' | ')}` : '',
             recent.length ? `Recent grounded experience: ${recent.map(item => `${item.summary} (${item.outcome || item.type})`).join(' | ')}` : '',
             this.state.world.currentPerson?.displayName ? `Currently present: ${this.state.world.currentPerson.displayName}` : '',
             initiative?.activeMissions?.length ? `Self-chosen mission: ${initiative.activeMissions[0].title} [${initiative.activeMissions[0].status}]` : ''
@@ -305,7 +350,9 @@ export class SomaBeingKernel {
                 procedures: this.system?.proceduralMemory?.getStatus?.() || null,
                 reusableSkills: this.system?.skillCompiler?.getStatus?.() || null
             },
-            selfModel: this.state.selfModel
+            selfModel: this.state.selfModel,
+            curiosity: this.state.curiosity || null,
+            globalWorkspace: this.state.globalWorkspace || null
         };
     }
 
@@ -391,7 +438,9 @@ export class SomaBeingKernel {
             continuity: this.state.continuity,
             attention: this.state.attention,
             commitments: this.state.commitments.slice(0, 12),
-            experienceCount: this.state.experiences.length
+            experienceCount: this.state.experiences.length,
+            curiosity: this.state.curiosity || null,
+            globalWorkspace: this.state.globalWorkspace || null
         }, { owner: 'SomaBeingKernel', source: reason, status: 'observed', confidence: 1 });
     }
 

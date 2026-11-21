@@ -26,8 +26,22 @@ import { BeeLearningBridge } from './BeeLearningBridge.js';
 import enterpriseRiskGate from './EnterpriseRiskGate.js';
 import autonomicTuner from './BeeAutonomicTuner.js';
 import tradeLogger from '../finance/TradeLogger.js';
+import riskGateway from '../finance/RiskGateway.js';
 import beePrometheusBridge from './BeePrometheusBridge.js';
 import { paperEntryCosts, paperNetPnl, PAPER_TAKER_FEE_RATE, PAPER_SLIPPAGE_RATE } from './BeePaperExecutionCosts.js';
+import { hashEvidence } from '../finance/PaperTradeIntegrity.js';
+
+function paperQuoteFill({ orderId, symbol, side, size, price, costs, quote }) {
+    if (!(quote?.bid > 0) || !(quote.ask >= quote.bid) || !Number.isFinite(quote.quoteTimestamp)) return null;
+    const mid = (quote.bid + quote.ask) / 2;
+    const spreadPerUnit = (quote.ask - quote.bid) / 2;
+    return { accepted: true, status: 'filled', orderId, symbol, side, requestedQty: size, filledQty: size,
+        executionAt: quote.quoteTimestamp, executionSequence: 0, feeCurrency: 'USD', feeToUsdRate: 1,
+        referencePrice: mid, filledPrice: price, fee: costs.fee, feeBps: PAPER_TAKER_FEE_RATE * 10000,
+        liquidity: 'taker', economicsVersion: 'okx_public_quote_paper_v1', spreadBps: spreadPerUnit * 20000 / mid,
+        spreadPerUnit, impactPerUnit: 0, slippagePct: (side === 'buy' ? 1 : -1) * (price - mid) / mid * 100,
+        slippageReserve: costs.slippageReserve, quote: { bid: quote.bid, ask: quote.ask, at: quote.quoteTimestamp } };
+}
 
 const SYSTEM1_ENDPOINT = process.env.SOMA_SYSTEM1_URL || 'http://127.0.0.1:5055/predict/trading_decision';
 const DEFAULT_LEDGER_FILE = path.join(process.cwd(), 'data', 'trading', 'soma_bee_ledger.json');
@@ -445,8 +459,9 @@ export class SomaBeeTradingEngine {
         // A close sells at bid or buys at ask when a current quote is available.
         const quoteExit = isLong ? marketState?.bid : marketState?.ask;
         if (Number.isFinite(quoteExit) && quoteExit > 0) exitPrice = quoteExit;
+        const exitTime = new Date().toISOString();
         const costs = paperNetPnl({ side: pos.side, entryPrice: pos.entryPrice,
-            exitPrice, size: pos.size, heldMs: Date.now() - Date.parse(pos.entryTime),
+            exitPrice, size: pos.size, heldMs: Date.parse(exitTime) - Date.parse(pos.entryTime),
             entryCosts: pos.entryCosts });
         const realizedPnl = Number(costs.netPnl.toFixed(2));
         const initialRiskDollars = pos.initialRiskDollars
@@ -470,12 +485,14 @@ export class SomaBeeTradingEngine {
             size: pos.size,
             notional: Number((exitPrice * pos.size).toFixed(2)),
             entryTime: pos.entryTime,
-            exitTime: new Date().toISOString(),
+            exitTime,
             pnl: realizedPnl,
             grossPnl: Number(costs.grossPnl.toFixed(2)),
             executionCosts: costs,
             rMultiple,
             exitReason: reason,
+            conviction: pos.conviction,
+            confidence: pos.confidence ?? null,
             entryConviction: pos.conviction,
             centralTradeId: pos.tradeId ?? null
         };
@@ -486,11 +503,14 @@ export class SomaBeeTradingEngine {
                 tradeId: pos.tradeId,
                 exitData: {
                     exitPrice,
-                    pnl: realizedPnl,
+                    pnl: costs.netPnl,
                     pnlPct: Number((realizedPnl / (pos.entryPrice * pos.size)).toFixed(6)),
-                    exitFee: Number(costs.exit.fee.toFixed(6)),
-                    modeledExecutionCost: Number((costs.entry.slippageReserve + costs.exit.slippageReserve).toFixed(6)),
-                    modeledFundingReserve: Number(costs.exit.fundingReserve.toFixed(6)),
+                    exitFee: costs.exit.fee,
+                    modeledExecutionCost: costs.entry.slippageReserve + costs.exit.slippageReserve,
+                    modeledFundingReserve: costs.exit.fundingReserve,
+                    paperExecutionAt: exitTime,
+                    paperFill: paperQuoteFill({ orderId: `${pos.id}_exit`, symbol: pos.centralSymbol,
+                        side: isLong ? 'sell' : 'buy', size: pos.size, price: exitPrice, costs: costs.exit, quote: marketState }),
                     reason,
                     strategy: `beebots_${beeKey}`
                 }
@@ -555,6 +575,8 @@ export class SomaBeeTradingEngine {
     openPosition(beeKey, side, marketState, conviction, layaDecision) {
         const bee = this.state.bees[beeKey];
         if (!bee || bee.position) return null; // Already in position
+        if (marketState?.stale === true) return null;
+        if (riskGateway?.isHardHalted) return null;
 
         // 0. Anti-Revenge Post-Stop Cooldown Check
         const cd = this.autonomicTuner ? this.autonomicTuner.isUnderCooldown(marketState.instId, side) : { active: false };
@@ -628,6 +650,7 @@ export class SomaBeeTradingEngine {
         if (positionSize <= 0) return null;
 
         // 3. Central Enterprise Pre-Trade Risk Gate
+        let paperAdmission;
         if (this.riskGate) {
             const approval = this.riskGate.checkOrderApproval({
                 engine: 'BEEBOTS',
@@ -640,6 +663,7 @@ export class SomaBeeTradingEngine {
                 console.warn(`[SomaBeeEngine] 🛑 Enterprise Risk Gate rejected trade: ${approval.reason}`);
                 return null;
             }
+            paperAdmission = { admitted: true, source: 'EnterpriseRiskGate', checkedAt: new Date().toISOString(), signal: side };
         }
 
         const position = {
@@ -668,26 +692,41 @@ export class SomaBeeTradingEngine {
             try {
                 if (!this.tradeLogger.db) this.tradeLogger.initialize();
                 const canonicalSym = marketState.instId.includes('BTC') ? 'BTC-USD' : (marketState.instId.includes('ETH') ? 'ETH-USD' : (marketState.instId.includes('SOL') ? 'SOL-USD' : marketState.instId));
+                position.centralSymbol = canonicalSym;
+                const strategyId = `beebots_${beeKey}`;
+                const model = layaDecision?.isFallback ? 'bee_algorithmic_fallback_v1' : layaDecision?.model;
+                const parameterHash = hashEvidence({ bee: BEE_CONFIGS[beeKey], tuning: autoAdj,
+                    regimePolicy: adj, minConviction: this.minConviction, riskPerTradePct: this.riskPerTradePct, maxLeverage: this.maxLeverage });
+                const strategyVersion = `bee-${hashEvidence({ parameterHash, model }).slice(0, 16)}`;
+                const fillSide = side === 'LONG' ? 'buy' : 'sell';
                 position.tradeId = this.tradeLogger.logTradeEntry({
                     orderId: position.id,
                     symbol: canonicalSym,
-                    side: side.toLowerCase() === 'long' ? 'buy' : 'sell',
+                    side: fillSide,
                     qty: positionSize,
                     entryPrice: Number(entryPrice.toFixed(4)),
                     expectedPrice: Number(entryPrice.toFixed(4)),
                     filledPrice: Number(entryPrice.toFixed(4)),
-                    entryFee: Number(position.entryCosts.fee.toFixed(6)),
-                    strategy: `beebots_${beeKey}`,
-                    strategyVersion: 'v1.0-system1',
+                    entryFee: position.entryCosts.fee,
+                    strategy: strategyId,
+                    strategyVersion,
+                    mode: 'paper',
+                    broker: 'beebots_paper',
+                    paperExecutionAt: position.entryTime,
+                    paperAdmission,
+                    paperFill: paperQuoteFill({ orderId: position.id, symbol: canonicalSym, side: fillSide,
+                        size: positionSize, price: position.entryPrice, costs: position.entryCosts, quote: marketState }),
                     regime: adj?.regime || 'RANGING',
                     attribution: {
                         beeKey,
-                        strategyId: `beebots_${beeKey}`,
+                        strategyId, strategyVersion, symbol: canonicalSym, timeframe: marketState.candleTimeframe,
+                        signalSource: layaDecision?.isFallback ? 'beebots_algorithmic_fallback' : 'laya_system1',
+                        parameterHash, ruleVersion: model, runId: position.id,
                         source: 'soma_beebots',
                         mode: 'paper',
                         venue: 'okx_public_quotes_paper',
                         executionCostModel: 'okx_level1_taker_plus_modeled_slippage_funding_reserve_v1',
-                        model: layaDecision?.model || 'laya-system1-modernbert',
+                        model,
                         conviction
                     }
                 });
@@ -729,7 +768,11 @@ export class SomaBeeTradingEngine {
     /**
      * Execute a full tick cycle across all 3 bees
      */
-    async tick({ allowEntries = true } = {}) {
+    async tick({ allowEntries = true, allowedBees = null } = {}) {
+        const isBeeEntryAllowed = beeKey => allowEntries && (
+            allowedBees == null
+            || (allowedBees instanceof Set ? allowedBees.has(beeKey) : Array.isArray(allowedBees) && allowedBees.includes(beeKey))
+        );
         this.flushPendingCentralExits();
         const tickReport = {
             timestamp: new Date().toISOString(),
@@ -781,12 +824,22 @@ export class SomaBeeTradingEngine {
                 const bandit = this.learningBridge.computeCapitalWeights(this.state.closedTrades);
                 if (bandit.isBanditActive) {
                     const totalPortfolioNetWorth = this.state.totalInitialCapital + Object.values(this.state.bees).reduce((sum, b) => sum + (b.realizedPnl || 0), 0);
-                    // Rebalance cash pool across idle bees anchored to true net worth
-                    for (const [beeKey, weight] of Object.entries(bandit.weights)) {
-                        const bee = this.state.bees[beeKey];
-                        if (bee && !bee.position) {
-                            bee.cash = Number((totalPortfolioNetWorth * weight).toFixed(2));
-                        }
+                    const allBees = Object.entries(this.state.bees);
+                    const lockedCash = allBees.filter(([, b]) => b && b.position).reduce((sum, [, b]) => sum + Number(b.cash || 0), 0);
+                    const idleBees = allBees.filter(([, b]) => b && !b.position);
+                    const idlePool = Math.max(0, totalPortfolioNetWorth - lockedCash);
+                    const idleWeightSum = idleBees.reduce((sum, [k]) => sum + Number(bandit.weights[k] || 0), 0);
+                    if (idleBees.length > 0 && idleWeightSum > 0) {
+                        let allocated = 0;
+                        idleBees.forEach(([beeKey, bee], idx) => {
+                            if (idx === idleBees.length - 1) {
+                                bee.cash = Number(Math.max(0, idlePool - allocated).toFixed(2));
+                            } else {
+                                const share = Number((idlePool * (Number(bandit.weights[beeKey] || 0) / idleWeightSum)).toFixed(2));
+                                bee.cash = share;
+                                allocated += share;
+                            }
+                        });
                     }
                     tickReport.banditWeights = bandit.weights;
                 }
@@ -866,7 +919,7 @@ export class SomaBeeTradingEngine {
                         beeResult.closedTrade = closed;
 
                         // If it was a reversal with strong conviction, immediately enter opposite
-                        if (allowEntries && choice === oppositeSide && conviction >= this.minConviction) {
+                        if (isBeeEntryAllowed(beeKey) && choice === oppositeSide && conviction >= this.minConviction) {
                             const newPos = this.openPosition(beeKey, choice, marketState, conviction, layaRes);
                             beeResult.action += `_AND_OPENED_${choice}`;
                             beeResult.newPosition = newPos;
@@ -876,7 +929,7 @@ export class SomaBeeTradingEngine {
                     }
                 } else {
                     // Flat: Check for valid entry with conviction threshold
-                    if (allowEntries && (choice === 'LONG' || choice === 'SHORT') && conviction >= this.minConviction) {
+                    if (isBeeEntryAllowed(beeKey) && (choice === 'LONG' || choice === 'SHORT') && conviction >= this.minConviction) {
                         const newPos = this.openPosition(beeKey, choice, marketState, conviction, layaRes);
                         beeResult.action = `OPENED_${choice}`;
                         beeResult.newPosition = newPos;

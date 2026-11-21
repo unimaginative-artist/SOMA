@@ -8,6 +8,7 @@ import { SomaAgenticExecutor } from '../core/SomaAgenticExecutor.js';
 
 const require = createRequire(import.meta.url);
 const GoalPlannerArbiter = require('../arbiters/GoalPlannerArbiter.cjs');
+const { LearningSpine } = require('../core/LearningSpine.cjs');
 const AutonomousHeartbeat = require('../server/services/AutonomousHeartbeat.cjs');
 const { GoalExecutionLease } = require('../core/GoalExecutionLease.cjs');
 const { transitionGoal } = require('../core/GoalLifecycle.cjs');
@@ -656,7 +657,11 @@ test('two execution sessions produce one verified completion', async () => {
   const leaseRoot = path.join(ROOT, 'data', 'test-e2e-leases', suffix);
   await fs.mkdir(dataDir, { recursive: true });
 
-  const planner = new GoalPlannerArbiter({ dataDir });
+  const learningDir = path.join(dataDir, 'learning');
+  const seedDir = path.join(dataDir, 'seeds');
+  const trainingDir = path.join(dataDir, 'training');
+  const learningSpine = new LearningSpine({ root: dataDir, learningDir, seedDir, trainingDir });
+  const planner = new GoalPlannerArbiter({ dataDir, learningSpine });
   const goal = {
     id: goalId,
     type: 'operational',

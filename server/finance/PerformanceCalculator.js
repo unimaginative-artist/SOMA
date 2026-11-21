@@ -13,6 +13,8 @@
  * Produces a go/no-go recommendation for transitioning from paper to live.
  */
 
+import { equityDrawdown, profitFactorEvidence, readObject } from './PaperTradeIntegrity.js';
+
 class PerformanceCalculator {
     constructor() {
         this.riskFreeRate = 0.05; // 5% annual risk-free rate
@@ -113,22 +115,24 @@ class PerformanceCalculator {
     /**
      * Calculate full performance report from trade data
      * @param {object[]} trades - Closed trades from TradeLogger
-     * @param {object[]} equityCurve - Daily snapshots from TradeLogger
+     * @param {object|null} equityBaseline - Explicit account series and its continuity evidence
      * @returns {object} Complete performance report
      */
-    calculateReport(trades, equityCurve = []) {
+    calculateReport(trades, equityBaseline = null, { incompleteProvenance = false } = {}) {
         if (trades.length === 0) {
             return {
                 period: 0,
                 trades: 0,
-                metrics: this._emptyMetrics(),
-                verdict: { ready: false, reason: 'No trades recorded yet' }
+                metrics: { ...this._emptyMetrics(), ...profitFactorEvidence([], { incomplete: incompleteProvenance }),
+                    sampleStatus: 'insufficient_sample' },
+                verdict: { ready: false, recommendation: 'DO_NOT_GO_LIVE', strengths: [],
+                    issues: ['Insufficient eligible sample'], reason: 'No eligible closes in this window' }
             };
         }
 
         // Basic stats
         const wins = trades.filter(t => t.pnl > 0);
-        const losses = trades.filter(t => t.pnl <= 0);
+        const losses = trades.filter(t => t.pnl < 0);
         const totalPnl = trades.reduce((sum, t) => sum + (t.pnl || 0), 0);
         const totalProfit = wins.reduce((sum, t) => sum + t.pnl, 0);
         const totalLoss = losses.reduce((sum, t) => sum + Math.abs(t.pnl), 0);
@@ -142,37 +146,51 @@ class PerformanceCalculator {
         // the REAL trade frequency instead of assuming one trade per day (the old code
         // annualized per-trade returns by sqrt(252), which produced absurd Sharpe values
         // like -71.8 on a small losing window).
-        const firstTrade = new Date(trades[0].entry_time || trades[0].created_at);
-        const lastTrade = new Date(trades[trades.length - 1].exit_time || trades[trades.length - 1].created_at);
-        const periodDays = Math.max(1, Math.ceil((lastTrade - firstTrade) / (1000 * 60 * 60 * 24)));
+        const firstTrade = new Date(trades[0].entry_time || trades[0].created_at || Date.now());
+        const lastTrade = new Date(trades[trades.length - 1].exit_time || trades[trades.length - 1].entry_time || trades[trades.length - 1].created_at || Date.now());
+        const validFirst = !isNaN(firstTrade.getTime()) ? firstTrade : new Date();
+        const validLast = !isNaN(lastTrade.getTime()) ? lastTrade : new Date();
+        const periodDays = Math.max(1, Math.ceil((validLast - validFirst) / (1000 * 60 * 60 * 24)));
         const tradesPerYear = returns.length > 0 ? returns.length * (365 / periodDays) : this.tradingDaysPerYear;
         const annualization = Math.sqrt(Math.max(1, tradesPerYear));
 
-        // Equity curve for drawdown — REALIZED path synthesized from the actual closed
-        // trades in chronological order. Daily snapshots were stale/flat and silently
-        // reported 0% drawdown even on losing windows; the trade sequence is ground truth.
-        let equityValues;
-        {
-            const ordered = [...trades].sort((a, b) =>
-                new Date(a.exit_time || a.entry_time || a.created_at) - new Date(b.exit_time || b.entry_time || b.created_at));
-            let runningEquity = (equityCurve.length > 0 && Number.isFinite(equityCurve[0]?.equity))
-                ? equityCurve[0].equity : 10000;
-            equityValues = [runningEquity];
-            for (const trade of ordered) {
-                runningEquity += trade.pnl || 0;
-                equityValues.push(runningEquity);
-            }
-        }
+        const { equityCurve: equityValues, ...drawdown } = equityDrawdown(trades, equityBaseline);
 
         const sharpe = this.calculateSharpe(returns, annualization);
         const sortino = this.calculateSortino(returns, annualization);
-        const drawdown = this.calculateMaxDrawdown(equityValues);
 
         const winRate = trades.length > 0 ? (wins.length / trades.length * 100) : 0;
-        const profitFactor = totalLoss > 0 ? totalProfit / totalLoss : (totalProfit > 0 ? Infinity : 0);
+        const ratio = profitFactorEvidence(trades.map(row => row.pnl), { minTrades: 50, incomplete: incompleteProvenance });
         const expectancy = trades.length > 0 ? totalPnl / trades.length : 0;
         const avgWin = wins.length > 0 ? totalProfit / wins.length : 0;
         const avgLoss = losses.length > 0 ? totalLoss / losses.length : 0;
+
+        // Friction Decomposition (Fees, Slippage, Funding)
+        const totalFees = trades.reduce((sum, t) => sum + Number(t.entry_fee || 0) + Number(t.exit_fee || 0), 0);
+        const totalExecutionCost = trades.reduce((sum, t) => {
+            const evidence = readObject(t.paper_integrity_json);
+            if (evidence.costTreatment !== 'embedded_in_fills') return sum + Number(t.modeled_execution_cost || 0);
+            const fills = Array.isArray(evidence.stages) ? evidence.stages.map(s => s.provenance?.fill).filter(Boolean) : [];
+            return sum + fills.reduce((total, f) => total + (f.spreadPerUnit + f.impactPerUnit) * f.filledQty, 0);
+        }, 0);
+        const totalFundingCost = trades.reduce((sum, t) => sum + Number(t.modeled_funding_reserve || 0), 0);
+        const totalFriction = totalFees + totalExecutionCost + totalFundingCost;
+        const totalGrossPnl = totalPnl + totalFriction;
+
+        const grossExpectancy = trades.length > 0 ? totalGrossPnl / trades.length : 0;
+        const netExpectancy = trades.length > 0 ? totalPnl / trades.length : 0;
+        const frictionPerTrade = trades.length > 0 ? totalFriction / trades.length : 0;
+
+        let edgeDiagnosis = 'INSUFFICIENT_DATA';
+        if (trades.length >= 5 && !incompleteProvenance) {
+            if (totalGrossPnl > 0 && totalPnl <= 0) {
+                edgeDiagnosis = 'FRICTION_DRAG'; // Gross edge positive, but costs consuming alpha
+            } else if (totalGrossPnl <= 0) {
+                edgeDiagnosis = 'NEGATIVE_EDGE'; // Raw signal/direction unprofitable before costs
+            } else {
+                edgeDiagnosis = 'POSITIVE_NET_EDGE'; // True profitable edge after all friction
+            }
+        }
 
         // (trading period `periodDays` computed above, before the ratio calculations)
 
@@ -188,11 +206,23 @@ class PerformanceCalculator {
         const metrics = {
             sharpeRatio: trustworthyRatio(sharpe),
             sortinoRatio: trustworthyRatio(sortino),
-            maxDrawdownPct: parseFloat(drawdown.maxDrawdownPct.toFixed(2)),
-            maxDrawdownDollars: parseFloat(drawdown.maxDrawdown.toFixed(2)),
+            ...drawdown,
+            displayWarning: drawdown.displayWarning || trades.length < 50 || incompleteProvenance,
+            maxDrawdownDollars: Math.abs(drawdown.realizedDrawdownDollars),
             winRate: parseFloat(winRate.toFixed(1)),
-            profitFactor: isFinite(profitFactor) ? parseFloat(profitFactor.toFixed(2)) : 0,
+            ...ratio,
+            sampleStatus: trades.length < 50 ? 'insufficient_sample' : 'sufficient_count',
             expectancy: parseFloat(expectancy.toFixed(2)),
+            grossExpectancy: parseFloat(grossExpectancy.toFixed(2)),
+            netExpectancy: parseFloat(netExpectancy.toFixed(2)),
+            frictionPerTrade: parseFloat(frictionPerTrade.toFixed(2)),
+            grossPnl: parseFloat(totalGrossPnl.toFixed(2)),
+            netPnl: parseFloat(totalPnl.toFixed(2)),
+            totalFees: parseFloat(totalFees.toFixed(2)),
+            totalExecutionCost: parseFloat(totalExecutionCost.toFixed(2)),
+            totalFundingCost: parseFloat(totalFundingCost.toFixed(2)),
+            totalFriction: parseFloat(totalFriction.toFixed(2)),
+            edgeDiagnosis,
             totalPnl: parseFloat(totalPnl.toFixed(2)),
             totalTrades: trades.length,
             wins: wins.length,
@@ -208,8 +238,8 @@ class PerformanceCalculator {
 
         return {
             period: periodDays,
-            startDate: firstTrade.toISOString().split('T')[0],
-            endDate: lastTrade.toISOString().split('T')[0],
+            startDate: validFirst.toISOString().split('T')[0],
+            endDate: validLast.toISOString().split('T')[0],
             trades: trades.length,
             metrics,
             verdict,
@@ -250,7 +280,10 @@ class PerformanceCalculator {
         }
 
         // Max drawdown threshold
-        if (metrics.maxDrawdownPct > 15) {
+        if (metrics.maxDrawdownPct == null || metrics.displayWarning) {
+            issues.push('Drawdown is unavailable or the sample is insufficient');
+            ready = false;
+        } else if (metrics.maxDrawdownPct > 15) {
             issues.push(`Max drawdown ${metrics.maxDrawdownPct}% exceeds 15% limit`);
             ready = false;
         } else if (metrics.maxDrawdownPct < 5) {
@@ -266,7 +299,10 @@ class PerformanceCalculator {
         }
 
         // Profit factor threshold
-        if (metrics.profitFactor < 1.2) {
+        if (metrics.profitFactorStatus !== 'comparable') {
+            issues.push(`Profit factor is not comparable: ${metrics.profitFactorStatus}`);
+            ready = false;
+        } else if (metrics.profitFactor < 1.2) {
             issues.push(`Profit factor ${metrics.profitFactor} is below 1.2 threshold`);
             ready = false;
         } else if (metrics.profitFactor > 2.0) {
@@ -302,10 +338,14 @@ class PerformanceCalculator {
 
     _emptyMetrics() {
         return {
-            sharpeRatio: 0, sortinoRatio: 0, maxDrawdownPct: 0,
-            maxDrawdownDollars: 0, winRate: 0, profitFactor: 0,
-            expectancy: 0, totalPnl: 0, totalTrades: 0,
-            wins: 0, losses: 0, avgWin: 0, avgLoss: 0,
+            sharpeRatio: null, sortinoRatio: null, maxDrawdownPct: null,
+            maxDrawdownStatus: 'unavailable_missing_equity_baseline', displayWarning: true,
+            maxDrawdownDollars: null, realizedDrawdownDollars: null, winRate: null, profitFactor: null,
+            expectancy: 0, grossExpectancy: 0, netExpectancy: 0, frictionPerTrade: 0,
+            grossPnl: 0, netPnl: 0, totalPnl: 0,
+            totalFees: 0, totalExecutionCost: 0, totalFundingCost: 0, totalFriction: 0,
+            edgeDiagnosis: 'NO_TRADES',
+            totalTrades: 0, wins: 0, losses: 0, avgWin: 0, avgLoss: 0,
             largestWin: 0, largestLoss: 0
         };
     }

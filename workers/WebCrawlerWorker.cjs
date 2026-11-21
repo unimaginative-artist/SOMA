@@ -399,7 +399,7 @@ class WebCrawlerWorker {
       return;
     }
 
-    const searchUrl = `https://duckduckgo.com/html/?q=${encodeURIComponent(cleanQuery)}`;
+    const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(cleanQuery)}`;
     try {
       const html = await this.fetchWithDelay(searchUrl);
       const $ = cheerio.load(html);

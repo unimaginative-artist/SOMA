@@ -97,6 +97,7 @@ class GoalPlannerArbiter extends BaseArbiter {
     // Persistence
     this.dataDir = config.dataDir || path.join(process.cwd(), 'data');
     this.persistPath = path.join(this.dataDir, 'goals.json');
+    this.learningSpine = config.learningSpine || defaultLearningSpine;
     this.workGovernor = config.workGovernor || new WorkGovernor({ dataDir: this.dataDir });
     this.missionDirector = config.missionDirector || new AutonomousMissionDirector({
       planner: this,
@@ -144,6 +145,8 @@ class GoalPlannerArbiter extends BaseArbiter {
       const byStatus = new Map();
       for (const goal of this.goals.values()) {
         if (!goal || !TERMINAL.has(goal.status)) continue;
+        if (goal.metadata?.discordHandoff?.version === 1 && !goal.metadata.discordOutcome?.messageId
+            && Date.now() - Number(goal.metadata?.lastTransition?.at || goal.createdAt) < 7 * 24 * 60 * 60_000) continue;
         if (!byStatus.has(goal.status)) byStatus.set(goal.status, []);
         byStatus.get(goal.status).push(goal);
       }
@@ -826,6 +829,15 @@ Rules:
       } else {
         this.stats.autonomousGoals++;
       }
+
+      if (goal.metadata.discordHandoff && this._saveToDisk() === false) {
+        this.goals.delete(goal.id);
+        this.activeGoals.delete(goal.id);
+        this.stats.goalsCreated--;
+        if (incomingHuman) this.stats.userRequestedGoals--;
+        else this.stats.autonomousGoals--;
+        return { success: false, error: 'Could not durably save the Discord goal.' };
+      }
       
       // Broadcast goal creation (direct message to arbiters)
       await messageBroker.sendMessage({
@@ -1015,6 +1027,49 @@ Rules:
     };
   }
 
+  // Host-owned conversation revisions amend the same goal. They do not create
+  // a competing execution lane or claim that an in-flight action was undone.
+  reviseConversationTask(goalId, update, { taskId, scope } = {}) {
+    const goal = this.goals.get(goalId);
+    const previous = goal?.metadata?.conversationTask;
+    const next = update?.metadata?.conversationTask;
+    if (!goal || !previous || previous.id !== taskId || previous.scope !== scope
+        || next?.id !== taskId || next?.scope !== scope) return { success: false, error: 'Conversation task ownership does not match this goal.' };
+    if (![STATUS.PENDING, STATUS.PROPOSED, STATUS.ACTIVE, STATUS.DELEGATED].includes(goal.status)) {
+      return { success: false, error: 'This goal is no longer accepting revisions.' };
+    }
+    if (!Number.isInteger(next.revision) || next.revision <= previous.revision) {
+      return { success: false, error: 'This conversation revision is stale.' };
+    }
+    const report = goal.metadata.discordComparisonReport;
+    if (report && !update.metadata.discordComparisonReport) {
+      return { success: false, error: 'A comparison revision must include the replacement inputs.' };
+    }
+    const before = { description: goal.description, verification: goal.verification, metadata: goal.metadata,
+      updatedAt: goal.updatedAt, metrics: goal.metrics };
+    goal.description = update.description;
+    goal.verification = { ...goal.verification, ...update.verification,
+      requiresCodeChange: goal.verification?.requiresCodeChange === true || update.verification?.requiresCodeChange === true,
+      requiresExecutableProof: !report };
+    goal.metadata = { ...goal.metadata, conversationTask: next,
+      verification: goal.verification,
+      ...(report ? {
+        discordComparisonReport: update.metadata.discordComparisonReport,
+        lastVerification: null, latestExecutionReceipt: null, latestAutopsy: null, discordBlocker: null
+      } : { verifiedTargetPaths: update.metadata.verifiedTargetPaths, workspaceRoot: update.metadata.workspaceRoot }),
+      authoritativeLoop: { lifecycle: 'revised', verified: false },
+      executionAttempts: 0,
+      conversationRevisionAt: Date.now() };
+    goal.updatedAt = Date.now();
+    if (report) goal.metrics = { ...goal.metrics, progress: 0 };
+    this._dirty = true;
+    if (this._saveToDisk() === false) {
+      Object.assign(goal, before);
+      return { success: false, error: 'Could not save the revision.' };
+    }
+    return { success: true, goal };
+  }
+
   transitionGoal(goalId, nextStatus, options = {}) {
     const goal = this.goals.get(goalId);
     if (!goal) return { success: false, error: 'Goal not found' };
@@ -1122,14 +1177,24 @@ Rules:
     if (goal.status === STATUS.COMPLETED) {
       return { success: true, alreadyCompleted: true, goal, verification: goal.metadata?.lastVerification || null };
     }
+    if (goal.metadata?.discordComparisonReport && result.force) return { success: false, error: 'Comparison reports require verified read-back.' };
 
+    const taskRevised = () => goal.metadata?.conversationTask && result.expectedConversationRevision !== goal.metadata.conversationTask.revision;
+    if (taskRevised()) return { success: false, error: 'Completion evidence does not match the current conversation revision.' };
     // verifyGoal performs Poseidon certification asynchronously. Omitting await
     // stored a Promise as {}, then treated verification.passed as undefined.
-    const verification = await verifyGoal(goal, result, { repoRoot: process.cwd() });
+    const verification = await verifyGoal(goal, result, {
+      repoRoot: process.cwd(), learningDir: this.learningSpine?.learningDir
+    });
+    if (taskRevised()) return { success: false, error: 'Conversation instructions changed during completion verification.' };
     goal.metadata = goal.metadata || {};
     goal.metadata.lastVerification = verification;
     if (!verification.passed && !result.force) {
-      const explicitIncomplete = result.state === 'incomplete_step_budget' || result.stopReason === 'max_iterations_reached';
+      const explicitIncomplete = result.state === 'incomplete_step_budget'
+        || result.status === 'paused_for_budget'
+        || result.state === 'paused_for_budget'
+        || result.stopReason === 'max_iterations_reached'
+        || result.stopReason === 'step_budget_exhausted';
       const defaultContinuationFile = path.join(process.cwd(), 'data', 'goal-progress', `${goal.id}.json`);
       const continuationFile = result.continuationFile || goal.metadata.continuationFile || defaultContinuationFile;
       const hasContinuation = Boolean(continuationFile && fs.existsSync(continuationFile));
@@ -1142,7 +1207,7 @@ Rules:
       if (!failedTransition.success) return failedTransition;
       goal.metrics.progress = Math.min(goal.metrics.progress || 0, resumable ? 75 : 95);
       try {
-        goal.metadata.learningLesson = defaultLearningSpine.recordGoalOutcome(goal, {
+        goal.metadata.learningLesson = (this.learningSpine || defaultLearningSpine).recordGoalOutcome(goal, {
           ...result,
           success: false,
           reason: explicitIncomplete
@@ -1153,7 +1218,7 @@ Rules:
         this.logger.warn(`[${this.name}] Learning spine negative distillation failed: ${err.message}`);
       }
       goal.metadata.incompleteReason = explicitIncomplete
-        ? 'max_iterations_reached'
+        ? (result.stopReason || result.status || 'max_iterations_reached')
         : resumable
           ? 'verification_failed_with_continuation'
           : (result.reason || result.stopReason || 'verification_failed');
@@ -1180,7 +1245,7 @@ Rules:
     const silentCanary = Boolean(goal.metadata?.lifecycleCanary && result.silent);
     if (!silentCanary) {
       try {
-        goal.metadata.learningLesson = defaultLearningSpine.recordGoalOutcome(goal, result, verification);
+        goal.metadata.learningLesson = (this.learningSpine || defaultLearningSpine).recordGoalOutcome(goal, result, verification);
       } catch (err) {
         this.logger.warn(`[${this.name}] Learning spine distillation failed: ${err.message}`);
       }
@@ -1804,6 +1869,13 @@ Rules:
       if (!goal) continue;
       if (isTerminal(goal.status) || [STATUS.BROKEN, STATUS.DEFERRED, 'cancelled'].includes(normalizeStatus(goal.status))) continue;
 
+      const incoming = goalData.metadata?.discordHandoff?.destination;
+      const existing = goal.metadata?.discordHandoff?.destination;
+      if (incoming && (!existing || incoming.channelId !== existing.channelId || incoming.userId !== existing.userId)) continue;
+      if (goalData.metadata?.discordComparisonReport || goal.metadata?.discordComparisonReport) {
+        if (incoming && goal.id === goalData.id) return goal;
+        continue; // Distinct supplied inputs can share the same human-readable title.
+      }
       // Semantic title similarity check (>50% Jaccard overlap)
       const titleSim = this._calculateTitleSimilarity(title, goal.title);
       if (titleSim > 0.5) {
@@ -2904,7 +2976,8 @@ Rules:
         if (this.activeGoals.has(id)) {
           goalsToSave[id] = goal; // Always save active goals
         } else {
-          const age = now - (goal.completedAt || goal.createdAt || 0);
+          const lastOutcome = goal.metadata?.discordHandoff && goal.metadata?.lastTransition?.at;
+          const age = now - (goal.completedAt || lastOutcome || goal.createdAt || 0);
           if (age < SEVEN_DAYS) {
             goalsToSave[id] = goal; // Save recent non-active goals
           }
@@ -2927,8 +3000,10 @@ Rules:
       this._dirty = false;
       this.logger.info(`[${this.name}] 💾 Saved ${this.goals.size} goals to disk`);
       this._writePlanMd();
+      return true;
     } catch (err) {
       this.logger.error(`[${this.name}] Failed to save goals: ${err.message}`);
+      return false;
     }
   }
 

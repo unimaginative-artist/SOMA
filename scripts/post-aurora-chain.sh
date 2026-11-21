@@ -2,7 +2,7 @@
 # Waits for AURORA training to complete, then exports + registers + trains PROMETHEUS
 set -e
 
-SOMA_ROOT="C:\Users\YOUR_USER/OneDrive/Desktop/The Stack/SOMA"
+SOMA_ROOT="C:/Users/owner/OneDrive/Desktop/The Stack/SOMA"
 LOBE_DIR="$SOMA_ROOT/SOMA/models/lobe-aurora"
 ADAPTER="$LOBE_DIR/adapter_model.safetensors"
 

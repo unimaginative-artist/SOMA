@@ -32,8 +32,15 @@ export function isContextualFollowup(input = '') {
     // actually be a follow-up request. An unanchored "fix it" used to turn
     // statements such as "I attempted to fix it, but the goal loop is broken"
     // into continuations of an unrelated older task.
-    return /^(?:(?:no[, ]+)?(?:just|please)\s+)?(?:fix|finish|continue|resume|do|check|retry|try|execute|run|implement|test|backtest)\s*(?:it|that|this)?\b/i.test(value)
-        || /^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:fix|finish|continue|resume|do|check|retry|try|execute|run|implement|test|backtest)\s+(?:it|that|this)\b|I\s+thought\s+you\s+were\s+going\s+to\b|(?:you were|you(?:'|’)re|you are)\s+going\s+to\b|what happened(?:\s+with\s+(?:it|that))?\b)/i.test(value);
+    const ackPrefix = '(?:(?:no|ok(?:ay)?|yes|yeah|yep|sure|alright)[,! ]+)?(?:(?:go\\s+ahead(?:\\s+and)?|just|please)\\s+)*';
+    const actionVerb = '(?:fix|finish|do|execute|implement|check|try|run|test|backtest|look\\s+up|search|fetch|pull\\s+up)';
+    return new RegExp(`^${ackPrefix}(?:${actionVerb}\\s+(?:it|that|this)(?:\\s+now)?|(?:continue|resume|retry)(?:\\s+(?:it|that|this))?)\\b`, 'i').test(value)
+        || /^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:fix|finish|continue|resume|do|check|retry|try|execute|run|implement|test|backtest|look\s+up|fetch)\s+(?:it|that|this)\b|I\s+thought\s+you\s+were\s+going\s+to\b|(?:you were|you(?:'|’)re|you are)\s+going\s+to\b|what happened(?:\s+with\s+(?:it|that))?\b)/i.test(value)
+        || /\b(?:can|could|would|will)\s+(?:you\s+)?(?:make\s+(?:those|the|these)\s+(?:edits|fixes|changes)|apply\s+(?:those|the|these)\s+(?:edits|fixes|changes))\b/i.test(value)
+        || /\b(?:implement|apply|make)\s+(?:all\s+)?(?:the|those|these)?\s*(?:\w+\s+)?(?:fixes|edits|changes)\b/i.test(value)
+        || /\b(?:(?:stop\s+(?:talking|speaking)\s+about\s+it\s+and\s+)?(?:just\s+)?do\s+the\s+work|act\s+and\s+do(?:\s+shit|\s+it)?)\b/i.test(value)
+        || /\b(?:make\s+those\s+edits|make\s+those\s+changes)\b/i.test(value)
+        || /^(?:(?:ok(?:ay)?|yes|yeah|sure)[,! ]+)?(?:yes(?: proceed)?|proceed|make it happen|do it(?:\s+now)?|just do it|stop asking(?: to proceed)? and just do it[!.]*|(?:let['’]?s|lets) do it(?:\s+if you can)?)\b/i.test(value);
 }
 
 export function resolveContextualTask(input = '', prior = null) {

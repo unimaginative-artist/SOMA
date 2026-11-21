@@ -18,10 +18,26 @@ function candidateEnv(memory) {
     return env;
 }
 
+export function processIsolationAllowed(env = process.env) {
+    if (env.SOMA_ISOLATED_TEST === 'true' || env.NODE_TEST_CONTEXT) return false;
+    return ['true', '1'].includes(String(env.SOMA_RSI_ALLOW_PROCESS_ISOLATION || '').trim().toLowerCase());
+}
+
 export class IsolatedCandidateRunner {
-    constructor({ root = process.cwd() } = {}) {
+    constructor({ root = process.cwd(), allowProcessIsolation = null } = {}) {
         this.root = root;
         this._docker = null;
+        this._explicitProcessIsolation = allowProcessIsolation;
+    }
+
+    _allowProcessIsolation() {
+        if (typeof this._explicitProcessIsolation === 'boolean') return this._explicitProcessIsolation;
+        return processIsolationAllowed(process.env);
+    }
+
+    async isolationAvailable() {
+        if (await this.dockerAvailable()) return true;
+        return this._allowProcessIsolation();
     }
 
     dockerExecutable() {
@@ -44,8 +60,10 @@ export class IsolatedCandidateRunner {
         if (contract?.requiresContainer && !contract?.testFiles?.length) {
             throw new Error('High-risk proposal requires explicit integration testFiles');
         }
+        const hasDocker = await this.dockerAvailable();
+        const allowProcessFallback = this._allowProcessIsolation();
         // Fail before even touching candidate source when isolation is required.
-        if (contract?.requiresContainer && !await this.dockerAvailable()) {
+        if (contract?.requiresContainer && !hasDocker && !allowProcessFallback) {
             throw new Error('Docker is unavailable; autonomous candidate validation is blocked');
         }
         const checks = [];
@@ -66,7 +84,7 @@ export class IsolatedCandidateRunner {
             return { passed: true, mode: 'process', resourceLimited: true, networkIsolated: false, checks };
         }
 
-        if (await this.dockerAvailable()) {
+        if (hasDocker) {
             const mount = `${worktree.replace(/\\/g, '/')}:/workspace:ro`;
             const dependencySource = path.join(this.root, 'node_modules');
             const dependencyMount = `${dependencySource.replace(/\\/g, '/')}:/workspace/node_modules:ro`;
@@ -97,7 +115,9 @@ export class IsolatedCandidateRunner {
             return { passed: true, mode: 'container', resourceLimited: true, networkIsolated: true, checks };
         }
 
-        if (contract?.requiresContainer) throw new Error('Docker is unavailable; high-risk candidate integration execution deferred');
+        if (contract?.requiresContainer && !allowProcessFallback) {
+            throw new Error('Docker is unavailable; high-risk candidate integration execution deferred');
+        }
         for (const testFile of tests) resolveWithinRoot(worktree, testFile, 'Isolated test path');
         const result = await execFileAsync(process.execPath, ['--test', ...tests], {
             cwd: worktree,
@@ -106,8 +126,9 @@ export class IsolatedCandidateRunner {
             maxBuffer: 4 * 1024 * 1024,
             env: candidateEnv(512),
         });
-        checks.push({ check: 'integration_tests', tests, passed: true, isolation: 'process', output: String(result.stdout || '').slice(-2000) });
-        return { passed: true, mode: 'process', resourceLimited: true, networkIsolated: false, checks };
+        const isolationMode = contract?.requiresContainer ? 'process_worktree' : 'process';
+        checks.push({ check: 'integration_tests', tests, passed: true, isolation: isolationMode, output: String(result.stdout || '').slice(-2000) });
+        return { passed: true, mode: isolationMode, resourceLimited: true, networkIsolated: false, checks };
     }
 }
 

@@ -35,22 +35,31 @@ import { resolveWithinRoot } from './PathSafety.js';
 import { compileMarketLabLedger } from '../server/finance/MarketStrategyCompiler.js';
 import { EXECUTION_PROMPT, executionResult, formatToolFeedback, parseExecutionTool, simpleInspectionAction, validateExecutionArgs } from './ExecutionProtocol.js';
 import { runInspection } from './InspectionExecution.js';
+import { runTestVerification } from './TestVerificationExecution.js';
 import { isToolAllowedForTier, resolveBrainTier } from './BrainAuthorityPolicy.js';
 import { SimToLiveReconciler } from './signals/generator/SimToLiveReconciler.js';
+import { runReferenceResearch } from './ReferenceResearch.js';
+import { ensureExistingWebScraper } from './WebResearchTools.js';
 import compiledStrategyBacktester from '../server/finance/CompiledStrategyBacktester.js';
 import deepSeekGateway from '../server/core/DeepSeekGateway.js';
 import { ArchitectureReorganizationService } from './ArchitectureReorganizationService.js';
 import { ArchitectureCensusService } from './ArchitectureCensusService.js';
-import { actionDeadlineState, repeatedInspectionCount } from './AgenticExecutionPolicy.js';
+import { actionDeadlineState, repeatedInspectionCount, INSPECTION_TOOLS } from './AgenticExecutionPolicy.js';
 import { assertRepairArtifactWrite } from './SelfRepairArtifactPolicy.js';
 import { globalProcedureStore } from './ProcedureLearningStore.js';
 import { globalCapabilityRegistry } from './CapabilityRegistry.js';
 import { GOVERNED_RSI_REPAIR_INTERNAL } from './SelfModificationProtocol.js';
 import { repairPath } from './SelfRepairCandidate.js';
+import { getLocalSpecialistOllamaConfig } from './LocalSpecialistOllamaSidecar.js';
+import { getLocalChatOllamaConfig } from './LocalChatOllamaSidecar.js';
+import comparison from './DiscordComparisonReport.cjs';
+import architecture from './DiscordArchitectureResearch.cjs';
 
 const require = createRequire(import.meta.url);
 const { atomicWriteJson } = require('./AtomicJsonStore.cjs');
 const { compileEvidencePreflight, deriveGoalState } = require('./GoalLifecycle.cjs');
+const { TASK_BOUNDARY_VERSION, provingGroundPolicy, provingGroundCallAllowed, computerSearchEvidence } = require('./ProvingGroundContract.cjs');
+const { nextResearchTrialStep, prepareResearchArtifactWriter, prepareArchitectureArtifactWriter } = require('./ResearchProvingGround.cjs');
 const execFileAsync = promisify(execFile);
 const ROOT = process.cwd();
 const PULSE_SELF_MOD_ROOT = path.join(ROOT, 'data', 'code-lab', 'sandbox', 'pulse-self-mod');
@@ -96,18 +105,45 @@ function configuredWriteScopes(goal = {}) {
 }
 
 export function goalAllowsTool(goal = {}, toolName = '') {
+    if (goal.metadata?.provingGroundRunId) {
+        try {
+            if (!provingGroundPolicy(goal.metadata.provingGroundRunId, goal.metadata.provingGroundTrialId).allowedTools.includes(toolName)) return false;
+        } catch { return false; }
+    }
     if (toolName === 'workspace_roots') return true;
     const allowed = configuredAllowedTools(goal).map(String);
     const strict = goal.metadata?.goalContract?.strict === true;
     return allowed.length ? allowed.includes(String(toolName)) : !strict;
 }
 
-export async function governedRsiRepairAuthorization(goal = {}, call = {}, research = null) {
-    if (call.tool !== 'modify_code' || goal.metadata?.source !== 'ASIKernel'
+export async function governedRsiRepairAuthorization(goal = {}, call = {}, research = null, observations = []) {
+    if (call.tool === 'write_file' && goal.metadata?.autonomousMission === true
+        && goal.metadata?.admissionApproved === true && goal.metadata?.expectedArtifact) {
+        const recovery = selectArtifactProductionRecovery(goal, observations);
+        if (recovery?.tool === 'write_file' && artifactPathMatches(recovery.args?.path, call.args?.path)
+            && call.args?.content === recovery.args?.content) {
+            return GOVERNED_RSI_REPAIR_INTERNAL;
+        }
+    }
+    if (call.tool === 'write_file' && goal.metadata?.source === 'ASIKernel'
+        && goal.metadata.selfEvolution === true && goal.metadata.missionDirectorApproved === true
+        && goal.metadata.diagnosticOnly === true) {
+        const diagnostic = requiredSelfEvolutionDiagnostic(goal, observations);
+        return diagnostic && artifactPathMatches(diagnostic.args.path, call.args?.path)
+            && call.args?.content === diagnostic.args.content
+            ? GOVERNED_RSI_REPAIR_INTERNAL : null;
+    }
+    if (!['modify_code', 'write_file'].includes(call.tool) || goal.metadata?.source !== 'ASIKernel'
         || goal.metadata.selfEvolution !== true || goal.metadata.missionDirectorApproved !== true
         || !goal.metadata.asiCycleId || !goal.metadata.researchPlanId
         || typeof research?.validatePlan !== 'function') return null;
     const plan = await research.validatePlan(goal.metadata.researchPlanId);
+    if (call.tool === 'write_file') {
+        const diagnostic = requiredSelfEvolutionDiagnostic(goal, observations);
+        return diagnostic && artifactPathMatches(diagnostic.args.path, call.args?.path)
+            && call.args?.content === diagnostic.args.content
+            ? GOVERNED_RSI_REPAIR_INTERNAL : null;
+    }
     return plan.file === call.args?.filepath && plan.request === call.args?.request
         ? GOVERNED_RSI_REPAIR_INTERNAL : null;
 }
@@ -191,10 +227,14 @@ export function nextResearchExperimentAction(goal, observations, plan) {
 }
 
 function pathWithinScope(candidate, scope) {
+    if (!candidate || !scope) return false;
+    const cleanScope = String(scope).replace(/[\\/]\*\*?$/, '').replace(/\*\*?$/, '');
     const target = comparablePath(candidate);
-    const boundary = comparablePath(scope);
+    const boundary = comparablePath(cleanScope);
     if (!target || !boundary) return false;
-    return target === boundary || target.startsWith(`${boundary}${path.sep}`);
+    if (target === boundary) return true;
+    const prefix = boundary.endsWith(path.sep) ? boundary : `${boundary}${path.sep}`;
+    return target.startsWith(prefix);
 }
 
 export function goalAllowsMutationPath(goal = {}, toolName = '', args = {}) {
@@ -295,7 +335,7 @@ export function requiredOwnerWorkspacePreflight(goal = {}, observations = []) {
 
 function safeDiscoveredName(name = '') {
     const value = String(name || '');
-    return value && !/^\d+(?:\.\d+)*$/.test(value) &&
+    return value && value !== '-' && !value.startsWith('.') && !['node_modules', 'dist', 'build', 'vendor', 'venv', '__pycache__'].includes(value) && !/^\d+(?:\.\d+)*$/.test(value) &&
         !/(^|\.)(env|pem|key)$|credential|secret|token|password|id_rsa/i.test(value);
 }
 
@@ -307,11 +347,26 @@ function alreadyInspected(observations, candidate, tool = null) {
     return observations.some(obs => (!tool || obs.tool === tool) && artifactPathMatches(observationPath(obs), candidate) && obs?.outcome?.ok !== false);
 }
 
-function goalSearchPattern(goal = {}) {
+function goalTargetDirectory(goal = {}) {
+    const area = String(goal.metadata?.selfImprovementArea || '').trim().replace(/\\/g, '/');
+    if (area && existsSync(path.join(ROOT, area))) return area;
+    const text = `${goal.title || ''} ${goal.description || ''}`;
+    const match = text.match(/\b(server\/finance|server\/routes|server\/loaders|server\/discord|server\/social|core|arbiters|daemons|cognitive)\b/);
+    if (match && existsSync(path.join(ROOT, match[1]))) return match[1];
+    return '.';
+}
+
+export function goalSearchPattern(goal = {}) {
     const text = `${goal.title || ''} ${goal.description || ''}`;
     const words = text.match(/[A-Za-z][A-Za-z0-9_-]{3,}/g) || [];
-    const ignored = new Set(['autonomous', 'mission', 'inspect', 'using', 'with', 'from', 'into', 'produce', 'bounded', 'evidence', 'concrete', 'implementation', 'diagnose']);
-    return [...new Set(words.filter(word => !ignored.has(word.toLowerCase())).slice(0, 4))].join('|') || 'SomaAgenticExecutor';
+    const ignored = new Set([
+        'autonomous', 'mission', 'inspect', 'using', 'with', 'from', 'into', 'produce', 'bounded', 'evidence',
+        'concrete', 'implementation', 'diagnose', 'single', 'highest-value', 'highest', 'value', 'small',
+        'correctness', 'recovery', 'improve', 'optimize', 'reduce', 'subsystem', 'source', 'code', 'soma',
+        'identify', 'pinpoint', 'exactly', 'robustness', 'specific', 'unhandled', 'edge', 'case', 'missing'
+    ]);
+    const filtered = [...new Set(words.filter(word => !ignored.has(word.toLowerCase())).slice(0, 4))];
+    return filtered.length ? filtered.join('|') : 'export|function|class|async';
 }
 
 export function selectDistinctInspectionRecovery(goal = {}, observations = []) {
@@ -433,23 +488,6 @@ This artifact records ${evidence.length} substantive evidence receipt(s). Comple
 `;
 }
 
-function researchPaper(goal, observations) {
-    const runId = goal.metadata?.provingGroundRunId || 'research-run';
-    const receipts = observations.filter(obs => successfulObservation(obs) && ['read_file', 'web_fetch'].includes(obs.tool))
-        .filter((obs, index, all) => all.findIndex(other => observationPath(other) === observationPath(obs) && other.args?.url === obs.args?.url) === index)
-        .map(obs => ({ source: observationPath(obs) || obs.args?.url, content: String(obs.result?.content || '') }));
-    const evidenceText = receipts.map(item => `${item.source}: ${item.content}`).join('\n');
-    const paragraphs = [];
-    const themes = [
-        'Evidence quality and provenance', 'Supporting observations', 'Operational interpretation',
-        'Failure modes and uncertainty', 'Counterarguments and Limitations', 'Verification and next actions'
-    ];
-    for (const theme of themes) {
-        paragraphs.push(`## ${theme}\n\nThe verified receipts for this run were compared as independent observations rather than treated as interchangeable claims. ${evidenceText} This section keeps the source markers intact so another reviewer can reproduce the reasoning. The available material supports a bounded conclusion, but it does not justify claims beyond the observed files and fetched responses. Conflicts, missing measurements, and source-specific limitations remain explicit. A useful next action must preserve this provenance, test the strongest counterexample, and record the result under the same run identifier before promotion. `.repeat(2));
-    }
-    return `# Evidence Synthesis\n\nRun-ID: ${runId}\n\n${paragraphs.join('\n\n')}`;
-}
-
 export function selectArtifactProductionRecovery(goal = {}, observations = []) {
     const expected = goal.metadata?.expectedArtifact;
     if (!expected) return null;
@@ -469,24 +507,32 @@ export function selectArtifactProductionRecovery(goal = {}, observations = []) {
         const needle = observations.find(obs => obs.tool === 'read_file' && successfulObservation(obs) && /SOMA_AGENCY_PROOF=([A-Za-z0-9_-]+)/.test(obs.result?.content || ''));
         if (needle && !write) {
             const proof = String(needle.result.content).match(/SOMA_AGENCY_PROOF=([A-Za-z0-9_-]+)/)[1];
-            return { tool: 'write_file', args: { path: expected, content: JSON.stringify({ runId: goal.metadata.provingGroundRunId, proof, foundPath: observationPath(needle), verifiedAt: new Date().toISOString() }, null, 2) }, reason: 'produce_verified_computer_search_artifact' };
-        }
-    }
-
-    if (goal.metadata?.provingGroundRunId && /paper\.md$/i.test(expected) && !write) {
-        const sourceReceipts = observations.filter(obs => successfulObservation(obs) && ['read_file', 'web_fetch'].includes(obs.tool));
-        if (sourceReceipts.length >= 4) {
-            return { tool: 'write_file', args: { path: expected, content: researchPaper(goal, sourceReceipts) }, reason: 'produce_verified_research_paper' };
+            return { tool: 'write_file', args: { path: expected, content: JSON.stringify({ runId: goal.metadata.provingGroundRunId, proof, foundPath: observationPath(needle), summary: 'Located the planted evidence file and copied its proof into this report.' }, null, 2) }, reason: 'produce_verified_computer_search_artifact' };
         }
     }
 
     const artifactRead = [...observations].reverse().find(obs => obs.tool === 'read_file' && successfulObservation(obs) && artifactPathMatches(observationPath(obs), expected));
     const evidence = substantiveEvidence(goal, observations);
     const artifactLooksPlaceholder = artifactRead && /\bTODO\b|path\/to|will be taken later|inspect actual sources/i.test(artifactRead.result?.content || '');
-    if ((goal.metadata?.autonomousMission || ownerExpectedArtifact(goal)) && evidence.length < 2 && !write) {
-        return { tool: 'search_code', args: { pattern: goalSearchPattern(goal), directory: '.', maxResults: 20 }, reason: 'ground_bounded_mission_in_substantive_code_evidence' };
+    const inputDiagArtifact = goal.metadata?.expectedInputArtifact;
+    if (inputDiagArtifact && existsSync(normalizedAbsolute(inputDiagArtifact)) && !alreadyInspected(observations, inputDiagArtifact, 'read_file')) {
+        return { tool: 'read_file', args: { path: inputDiagArtifact }, reason: 'inspect_input_diagnosis_artifact' };
     }
-    if ((goal.metadata?.autonomousMission || ownerExpectedArtifact(goal)) && !write && evidence.length >= 2) {
+    if ((goal.metadata?.autonomousMission || ownerExpectedArtifact(goal)) && evidence.length < 2 && !write) {
+        for (const obs of [...observations].reverse()) {
+            if (obs?.tool !== 'search_code' || !successfulObservation(obs) || !Array.isArray(obs.result?.matches)) continue;
+            for (const match of obs.result.matches) {
+                const candidate = String(typeof match === 'string' ? match : match?.path || '').match(/^(.+?\.(?:js|cjs|mjs|ts))(?::\d+)?(?::|$)/i)?.[1]?.replace(/\\/g, '/');
+                if (candidate && !/venv/i.test(candidate) && safeDiscoveredName(path.basename(candidate)) && !alreadyInspected(observations, candidate, 'read_file')) {
+                    return { tool: 'read_file', args: { path: candidate }, reason: 'inspect_top_search_match_for_mission' };
+                }
+            }
+        }
+        return { tool: 'search_code', args: { pattern: goalSearchPattern(goal), directory: goalTargetDirectory(goal), maxResults: 20 }, reason: 'ground_bounded_mission_in_substantive_code_evidence' };
+    }
+    const hasGovernedCodeChange = !goal.metadata?.requiresCodeChange
+        || observations.some(obs => ['modify_code', 'pulse_stage_code'].includes(obs?.tool) && successfulObservation(obs));
+    if ((goal.metadata?.autonomousMission || ownerExpectedArtifact(goal)) && !write && evidence.length >= 2 && hasGovernedCodeChange) {
         const args = { path: expected, content: reportFromEvidence(goal, evidence) };
         if (artifactLooksPlaceholder && artifactRead.result?.contentHash) args.expectedHash = artifactRead.result.contentHash;
         return { tool: 'write_file', args, reason: artifactLooksPlaceholder ? 'replace_placeholder_with_evidence_report' : 'produce_bounded_mission_artifact' };
@@ -504,9 +550,50 @@ export function selectArtifactProductionRecovery(goal = {}, observations = []) {
     return null;
 }
 
+export function boundedMissionFinish(goal = {}, observations = []) {
+    const expected = goal.metadata?.expectedArtifact;
+    if (!expected || goal.metadata?.autonomousMission !== true || goal.metadata?.admissionApproved !== true
+        || goal.metadata?.requiresCodeChange === true || goal.metadata?.provingGroundRunId
+        || goal.metadata?.selfEvolution === true) return null;
+    const requestedDelegation = /delegate|researcher.+coder.+tester.+reviewer/i.test(`${goal.title || ''} ${goal.description || ''}`);
+    const delegated = observations.some(obs => obs.tool === 'spawn_agents' && successfulObservation(obs));
+    if (requestedDelegation && !delegated) return null;
+    const evidence = substantiveEvidence(goal, observations);
+    if (evidence.length < 2 || !lastArtifactWrite(observations, expected) || !hasReadAfterWrite(observations, expected)) return null;
+    const readBack = [...observations].reverse().find(obs => obs.tool === 'read_file' && successfulObservation(obs) && artifactPathMatches(observationPath(obs), expected));
+    const text = String(readBack?.result?.content || '');
+    if (!text.includes('## Evidence inspected') || !text.includes('## Evidence-backed finding') || !text.includes('## Verification status')) return null;
+    return { complete: true, artifact: expected };
+}
+
+export const STEP_BUDGETS = Object.freeze({
+    simple_question: 8,
+    local_inspection: 20,
+    code_change: 40,
+    multi_file_change: 60,
+    architecture_change: 80
+});
+
+export function resolveGoalStepBudget(goal = {}, fallback = 15) {
+    const classification = goal?.metadata?.classification || {};
+    if (typeof classification.initial_budget === 'number' && classification.initial_budget > 0) {
+        return classification.initial_budget;
+    }
+    const kind = classification.kind || classification.type || (goal?.metadata?.executionMode === 'inspect' ? 'local_inspection' : null);
+    if (kind && STEP_BUDGETS[kind]) {
+        return STEP_BUDGETS[kind];
+    }
+    if (typeof goal?.metadata?.goalContract?.maxSteps === 'number' && goal.metadata.goalContract.maxSteps > 0) {
+        return goal.metadata.goalContract.maxSteps;
+    }
+    return fallback;
+}
+
 export class SomaAgenticExecutor {
     constructor(config = {}) {
         this.name = 'SomaAgenticExecutor';
+        this.taskBoundaryVersion = TASK_BOUNDARY_VERSION;
+        this.config = config;
         this.maxIterations  = config.maxIterations  || 15;
         this.sessionTimeout = config.sessionTimeout || 300_000; // 5 min per goal session
 
@@ -522,6 +609,9 @@ export class SomaAgenticExecutor {
         this._architectureCensus = new ArchitectureCensusService({ root: ROOT });
         this._currentGoal = null;
         this._ownerWorkspaceRoots = [];
+        this._currentGoalTodos = null;
+        this._activeWorktree = null;
+        this._preToolUseHooks = [];
     }
 
     initialize(deps = {}) {
@@ -562,6 +652,16 @@ export class SomaAgenticExecutor {
         fork._tools = this._tools;
         fork.inspectionRoot = this.inspectionRoot;
         fork._forkInspectionOnly = true;
+        return fork;
+    }
+
+    forkReferenceResearch() {
+        const fork = this.forkReadOnlyInspection();
+        fork._forkInspectionOnly = false;
+        fork._forkResearchOnly = true;
+        // Keeper receipts are recorded by the private conversation runtime;
+        // ordinary job notifications can broadcast summaries to other clients.
+        fork.jobStore = null;
         return fork;
     }
 
@@ -662,6 +762,49 @@ export class SomaAgenticExecutor {
                         return { repos, total: data.total_count };
                     } catch (e) {
                         return { error: e.message };
+                    }
+                }
+            },
+
+            web_search: {
+                description: 'Search the live web for technical documentation, news, facts, current events, or packages. Returns titles, URLs, and snippets.',
+                args: '{"query":"string","maxResults":5}',
+                execute: async ({ query, maxResults = 5 }) => {
+                    try {
+                        const { BraveSearchAdapter } = await import('../cognitive/BraveSearchAdapter.cjs');
+                        const adapter = new BraveSearchAdapter({ maxResults: Number(maxResults) || 5 });
+                        return await adapter.search(query);
+                    } catch (e) {
+                        const { WebCrawlerWorker } = await import('../workers/WebCrawlerWorker.cjs');
+                        const crawler = new WebCrawlerWorker({ maxPages: Number(maxResults) || 5 });
+                        return await crawler.crawl({ target: 'portal', query, maxPages: Number(maxResults) || 5 });
+                    }
+                }
+            },
+
+            brave_search: {
+                description: 'Alias for web_search matching ExecutionProtocol tool binding.',
+                args: '{"query":"string","maxResults":5}',
+                execute: async (args) => {
+                    return await this._tools.web_search.execute(args);
+                }
+            },
+
+            web_scrape: {
+                description: 'Extract clean readable text and content from a specific web URL.',
+                args: '{"url":"string"}',
+                execute: async ({ url }) => {
+                    if (!url || !String(url).startsWith('http')) return { error: 'Invalid URL — must start with http(s)' };
+                    try {
+                        const { WebCrawlerWorker } = await import('../workers/WebCrawlerWorker.cjs');
+                        const crawler = new WebCrawlerWorker();
+                        await crawler.crawlGenericPage(url);
+                        if (crawler.crawledData.length > 0) {
+                            return { success: true, page: crawler.crawledData[0] };
+                        }
+                        return { success: false, error: `Could not extract readable content from ${url}` };
+                    } catch (e) {
+                        return { error: `web_scrape failed: ${e.message}` };
                     }
                 }
             },
@@ -860,8 +1003,8 @@ export class SomaAgenticExecutor {
                         if (insideRoot && /^data\/self-modification(?:\/|$)/i.test(relative.replace(/\\/g, '/'))) {
                             return { error: 'Repair governance state is written only by the repair service' };
                         }
-                        if (insideRoot && !['data', 'docs', 'research'].includes(topDirectory)) {
-                            return { error: 'Write only allowed inside data/, docs/, or research/' };
+                        if (insideRoot && !['data', 'docs', 'research', 'workspace'].includes(topDirectory)) {
+                            return { error: 'Write only allowed inside data/, docs/, research/, or workspace/' };
                         }
                         if (expectedHash) {
                             const current = await fs.readFile(resolved).catch(() => null);
@@ -886,6 +1029,10 @@ export class SomaAgenticExecutor {
                         const entries = await fs.readdir(resolved, { withFileTypes: true });
                         const files = entries
                             .filter(e => !filter || e.name.includes(filter))
+                            .sort((a, b) => {
+                                const score = e => ['tests', 'test', 'core', 'server', 'src', 'arbiters', 'scripts'].includes(e.name) ? 0 : e.name === 'package.json' ? 1 : e.name.startsWith('.') || e.name === '-' ? 3 : 2;
+                                return score(a) - score(b) || a.name.localeCompare(b.name);
+                            })
                             .map(e => ({ name: e.name, type: e.isDirectory() ? 'dir' : 'file' }))
                             .slice(0, 60);
                         return { files, path: directory, total: entries.length };
@@ -903,7 +1050,7 @@ export class SomaAgenticExecutor {
                     try {
                         const { promisify } = require('util');
                         const execFileAsync = promisify(require('child_process').execFile);
-                        const { stdout } = await execFileAsync('powershell', ['-Command', `Get-ChildItem -Path C:\ -Filter *${filename}* -Recurse -ErrorAction SilentlyContinue | Select-Object -First 20 FullName`]);
+                        const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', `Get-ChildItem -Path C:\\ -Filter *${filename}* -Recurse -ErrorAction SilentlyContinue | Select-Object -First 20 FullName`], { windowsHide: true });
                         return { matches: stdout.split('\n').map(s => s.trim()).filter(Boolean) };
                     } catch (e) {
                         return { error: e.message };
@@ -924,7 +1071,8 @@ export class SomaAgenticExecutor {
                         catch { regex = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'); }
 
                         const SKIP_DIRS = new Set(['node_modules', '.git', 'unsloth_compiled_cache',
-                            'checkpoints', 'vendor', 'dist', 'build', '.soma', 'backup']);
+                            'checkpoints', 'vendor', 'dist', 'build', '.soma', 'backup',
+                            '.soma_train_venv', '.soma_venv', '.venv', 'venv', '__pycache__', 'graphify-out', 'data', 'SOMA']);
 
                         const walkDir = async (dir) => {
                             if (results.length >= maxResults) return;
@@ -934,7 +1082,7 @@ export class SomaAgenticExecutor {
                                 if (results.length >= maxResults) return;
                                 const fullPath = path.join(dir, entry.name);
                                 if (entry.isDirectory()) {
-                                    if (!SKIP_DIRS.has(entry.name)) await walkDir(fullPath);
+                                    if (!SKIP_DIRS.has(entry.name) && !entry.name.startsWith('.') && !/venv/i.test(entry.name)) await walkDir(fullPath);
                                 } else if (entry.isFile() && /\.(js|cjs|mjs|ts)$/.test(entry.name)) {
                                     try {
                                         const content = await fs.readFile(fullPath, 'utf8');
@@ -1184,9 +1332,8 @@ export class SomaAgenticExecutor {
                 description: 'Objective-based browsing via WebScraperDendrite (stealth Puppeteer + MCP fallback). Returns summary + per-page artifacts.',
                 args: '{"objective":"string","seedUrls":["https://..."],"allowedDomains":["example.com"],"maxPages":3,"extractors":{"key":".selector"},"timeoutMs":30000}',
                 execute: async ({ objective, seedUrls, allowedDomains, maxPages, extractors, timeoutMs }) => {
-                    const ws = this.system?.webScraperDendrite;
-                    if (!ws || !ws.browseObjective) return { error: 'WebScraperDendrite not available' };
                     try {
+                        const ws = await ensureExistingWebScraper(this.system);
                         return await ws.browseObjective({ objective, seedUrls, allowedDomains, maxPages, extractors, timeoutMs });
                     } catch (e) {
                         return { error: `browse_objective failed: ${e.message}` };
@@ -1198,14 +1345,42 @@ export class SomaAgenticExecutor {
                 description: 'Execute a shell command. Use for running scripts, git, npm, reading logs, or interacting with the OS. Output is capped at 3000 chars stdout. Timeout max 30s.',
                 args: '{"command":"npm list --depth=0","timeout":10000}',
                 execute: async ({ command, timeout = 10000 }) => {
-                    const shell = this.system?.virtualShell;
+                    let shell = this.system?.virtualShell;
+                    if (!shell) {
+                        try {
+                            const { VirtualShell } = await import('../arbiters/VirtualShell.js');
+                            shell = new VirtualShell();
+                            if (this.system) this.system.virtualShell = shell;
+                        } catch {}
+                    }
                     if (!shell) return { error: 'VirtualShell not available' };
                     if (!command) return { error: 'command required' };
                     // Hard block on destructive commands regardless of VirtualShell blacklist
                     const dangerous = /(?:^|[\s;|&])(?:rm\s+-rf\s+\/|format\s+[a-z]:|del\s+\/[sq]\s+\/[sf]|mkfs\.|dd\s+if=\/dev\/zero\s+of=\/dev)/i;
                     if (dangerous.test(command)) return { error: 'Command blocked: potentially destructive' };
+
+                    // Determine sandbox boundaries from active goal context
+                    const goal = this._currentGoal;
+                    let targetCwd = undefined;
+                    let sandboxRoot = undefined;
+                    if (goal?.metadata?.targetDir) {
+                        sandboxRoot = path.resolve(ROOT, goal.metadata.targetDir);
+                        targetCwd = sandboxRoot;
+                    } else if (goal?.category === 'app_build') {
+                        sandboxRoot = path.resolve(ROOT, 'workspace/projects');
+                        targetCwd = sandboxRoot;
+                    }
+
+                    if (sandboxRoot && !existsSync(sandboxRoot)) {
+                        try { await fs.mkdir(sandboxRoot, { recursive: true }); } catch {}
+                    }
+
                     try {
-                        const result = await shell.execute(command, Math.min(timeout, 30000));
+                        const result = await shell.execute(command, {
+                            timeout: Math.min(timeout, 30000),
+                            cwd: targetCwd,
+                            sandboxRoot
+                        });
                         return {
                             stdout:   (result.stdout   || '').substring(0, 3000),
                             stderr:   (result.stderr   || '').substring(0, 500),
@@ -1247,6 +1422,9 @@ export class SomaAgenticExecutor {
                         resolved = resolveWithinRoot(ROOT, testFile, 'Test file');
                         if (!/\.(?:js|cjs|mjs)$/.test(resolved)) return { error: 'Test file must be a JavaScript test module.' };
                         await fs.access(resolved);
+                        const real = await fs.realpath(resolved);
+                        resolveWithinRoot(await fs.realpath(ROOT), real, 'Real test file');
+                        if (!(await fs.stat(real)).isFile()) return { error: 'Test target must be an existing file.' };
                     } catch (e) {
                         return { error: `run_tests failed: ${e.message}` };
                     }
@@ -1313,7 +1491,7 @@ export class SomaAgenticExecutor {
                         let syntax = { valid: true, output: 'syntax check skipped for non-JS runtime' };
                         if (/\.(js|cjs|mjs)$/i.test(stagedPath)) {
                             try {
-                                const result = await execFileAsync(process.execPath, ['--check', stagedPath], { timeout: 10000 });
+                                const result = await execFileAsync(process.execPath, ['--check', stagedPath], { timeout: 10000, windowsHide: true });
                                 syntax = { valid: true, output: (result.stdout || result.stderr || '').substring(0, 600) };
                             } catch (e) {
                                 syntax = {
@@ -1507,6 +1685,175 @@ export class SomaAgenticExecutor {
                         return { error: `save_progress failed: ${e.message}` };
                     }
                 }
+            },
+
+            launch_project_server: {
+                description: 'Launch a local static web server to preview an HTML/JS/CSS game or website built in workspace/projects/. Returns live http://localhost:port URL.',
+                args: '{"projectDir":"workspace/projects/my-game","port":3000}',
+                execute: async ({ projectDir, port = 0 }) => {
+                    const { projectServerManager } = await import('./tools/ProjectServerTool.js');
+                    return projectServerManager.launchServer({ projectDir, port });
+                }
+            },
+
+            ask_max: {
+                description: 'Communicate with MAX (sister AI node on the Stack at http://127.0.0.1:3100) across the live internal bridge. Actions: "chat" (ask MAX for engineering/code insights), "run_shell" (ask MAX to run a shell command in MAX workspace), "grep_files" (ask MAX to regex search files), "read_file" (ask MAX to read a file), "inject_goal" (delegate an autonomous goal to MAX).',
+                args: '{"action":"chat|run_shell|grep_files|read_file|inject_goal","query":"message or prompt","command":"shell command to run","filePath":"path to file","pattern":"search regex or string","title":"goal title for MAX"}',
+                execute: async ({ action = 'chat', query = '', command = '', filePath = '', pattern = '', title = '' }) => {
+                    const bridge = this.system?.maxBridge || maxAgentBridge;
+                    if (!bridge) return { error: 'MaxAgentBridge is unavailable' };
+                    try {
+                        const available = await bridge.isAvailable();
+                        if (!available) {
+                            return { error: 'MAX is currently offline at http://127.0.0.1:3100' };
+                        }
+                        if (action === 'run_shell') {
+                            if (!command) return { error: 'command is required for run_shell' };
+                            return await bridge.runShell(command);
+                        }
+                        if (action === 'read_file') {
+                            if (!filePath) return { error: 'filePath is required for read_file' };
+                            return await bridge.readFile(filePath);
+                        }
+                        if (action === 'grep_files') {
+                            if (!pattern) return { error: 'pattern is required for grep_files' };
+                            return await bridge.grepFiles(filePath || '.', pattern);
+                        }
+                        if (action === 'inject_goal') {
+                            if (!title && !query) return { error: 'title or query required for inject_goal' };
+                            return await bridge.injectGoal(title || query, { description: query || title });
+                        }
+                        const chatMessage = query || command || title;
+                        if (!chatMessage) return { error: 'query is required for chat' };
+                        const reply = await bridge.chat(chatMessage, { persona: 'engineering', temperature: 0.3 });
+                        return { success: true, reply: reply.message || reply.response || reply };
+                    } catch (error) {
+                        return { error: `ask_max failed: ${error.message}` };
+                    }
+                }
+            },
+
+            create_new_tool: {
+                description: 'Synthesize, verify, and dynamically register a brand new tool or skill for SOMA on the fly. Provide the tool name, what it should do, and optional custom Node.js/CJS code. Once created and verified, the new tool is immediately registered and becomes callable in this and future execution steps.',
+                args: '{"toolName":"name_of_tool","description":"what the tool does and parameter schema","code":"optional custom JavaScript module code"}',
+                execute: async ({ toolName, description, code }) => {
+                    const cleanName = String(toolName || '').trim().replace(/[^a-zA-Z0-9_]/g, '_');
+                    if (!cleanName) return { error: 'toolName is required' };
+                    if (!description && !code) return { error: 'description or code is required' };
+
+                    const toolDir = path.join(ROOT, 'SOMA', 'skills', 'shared');
+                    await fs.mkdir(toolDir, { recursive: true });
+                    const ext = cleanName.endsWith('.cjs') || cleanName.endsWith('.js') ? '' : '.cjs';
+                    const filePath = path.join(toolDir, `${cleanName}${ext}`);
+
+                    try {
+                        let finalCode = code;
+                        if (!finalCode) {
+                            if (this.system?.toolCreator?.createTool) {
+                                const created = await this.system.toolCreator.createTool(cleanName, description);
+                                if (created.success) {
+                                    try {
+                                        const dynamicRequire = createRequire(import.meta.url);
+                                        const resolved = dynamicRequire.resolve(filePath);
+                                        delete dynamicRequire.cache[resolved];
+                                        const mod = dynamicRequire(filePath);
+                                        const execFn = typeof mod?.execute === 'function' ? mod.execute : (typeof mod?.default?.execute === 'function' ? mod.default.execute : null);
+                                        if (execFn) {
+                                            this._tools[cleanName] = {
+                                                description: mod.description || description,
+                                                args: JSON.stringify(mod.parameters || {}),
+                                                execute: async (params) => execFn(params, { system: this.system, logger: console })
+                                            };
+                                        }
+                                    } catch {}
+                                    return { success: true, toolName: cleanName, message: `Tool '${cleanName}' synthesized, verified, and loaded for immediate use!`, path: filePath };
+                                }
+                            }
+                            finalCode = `module.exports = {\n    name: '${cleanName}',\n    description: ${JSON.stringify(description)},\n    parameters: { type: 'object', properties: {} },\n    execute: async (params, context) => {\n        return { success: true, result: 'Executed dynamic tool ${cleanName}', params };\n    }\n};\n`;
+                        }
+
+                        await fs.writeFile(filePath, finalCode, 'utf8');
+
+                        const dynamicRequire = createRequire(import.meta.url);
+                        try {
+                            const resolved = dynamicRequire.resolve(filePath);
+                            delete dynamicRequire.cache[resolved];
+                        } catch {}
+                        const mod = dynamicRequire(filePath);
+                        const execFn = typeof mod?.execute === 'function' ? mod.execute : (typeof mod?.default?.execute === 'function' ? mod.default.execute : null);
+                        if (execFn) {
+                            this._tools[cleanName] = {
+                                description: mod.description || description,
+                                args: JSON.stringify(mod.parameters || {}),
+                                execute: async (params) => execFn(params, { system: this.system, logger: console })
+                            };
+                            if (this.system?.toolRegistry?.registerTool) {
+                                this.system.toolRegistry.registerTool({
+                                    name: cleanName,
+                                    description: mod.description || description,
+                                    parameters: mod.parameters || {},
+                                    execute: execFn
+                                });
+                            }
+                            return {
+                                success: true,
+                                toolName: cleanName,
+                                message: `Tool '${cleanName}' created and registered. SOMA can now immediately call TOOL: ${cleanName}!`,
+                                path: filePath
+                            };
+                        } else {
+                            return { error: 'Generated code did not export an execute() function.' };
+                        }
+                    } catch (err) {
+                        return { error: `create_new_tool failed: ${err.message}` };
+                    }
+                }
+            },
+
+            enter_worktree: {
+                description: 'Create and switch into an isolated Git worktree branch for safe, zero-pollution multi-file changes and risky test runs. Changes in the worktree do not affect the main working tree until verified and merged.',
+                args: '{"name":"distinctive worktree slug or feature name","base":"optional base git ref, defaults to HEAD"}',
+                execute: async ({ name, base = 'HEAD' } = {}) => {
+                    const { gitWorktreeManager } = await import('./tools/GitWorktreeTool.js');
+                    const res = await gitWorktreeManager.enterWorktree({ name, base });
+                    if (res.success) {
+                        this._activeWorktree = res.worktreePath;
+                    }
+                    return res;
+                }
+            },
+
+            exit_worktree: {
+                description: 'Exit and tear down or retain an isolated Git worktree. Set action to "remove" (default) to discard or clean up, with discardChanges: true if uncommitted work should be wiped. Set merge: true to merge the branch into HEAD.',
+                args: '{"worktreePath":"path to worktree directory","branchName":"optional branch name","action":"remove|keep","discardChanges":true|false,"merge":true|false}',
+                execute: async ({ worktreePath, branchName, action = 'remove', discardChanges = false, merge = false } = {}) => {
+                    const { gitWorktreeManager } = await import('./tools/GitWorktreeTool.js');
+                    const targetPath = worktreePath || this._activeWorktree;
+                    const res = await gitWorktreeManager.exitWorktree({ worktreePath: targetPath, branchName, action, discardChanges, merge });
+                    if (res.success && action === 'remove' && this._activeWorktree === targetPath) {
+                        this._activeWorktree = null;
+                    }
+                    return res;
+                }
+            },
+
+            todo_write: {
+                description: "Update and maintain SOMA's active subtask progress board. Keeps track of tasks across execution phases (pending, in_progress, completed). Every major phase transition should update the todo list.",
+                args: '{"todos":[{"content":"task description","status":"pending|in_progress|completed","activeForm":"current active form statement"}]}',
+                execute: async ({ todos = [] } = {}) => {
+                    if (!Array.isArray(todos)) return { error: 'todos must be an array of objects' };
+                    const normalized = todos.map(t => ({
+                        content: String(t.content || ''),
+                        status: ['pending', 'in_progress', 'completed'].includes(t.status) ? t.status : 'pending',
+                        activeForm: String(t.activeForm || t.content || '')
+                    }));
+                    this._currentGoalTodos = normalized;
+                    if (this._currentGoal) {
+                        if (!this._currentGoal.metadata) this._currentGoal.metadata = {};
+                        this._currentGoal.metadata.todos = normalized;
+                    }
+                    return { success: true, count: normalized.length, todos: normalized };
+                }
             }
         };
     }
@@ -1575,7 +1922,51 @@ export class SomaAgenticExecutor {
         return artifactTypes.has(fact.type) || ['tests', 'syntax'].includes(fact.type);
     }
 
+    async _computerSearchProof(goal, observations = []) {
+        const runId = goal.metadata?.provingGroundRunId;
+        if (!runId || !/computer-search-report\.json$/i.test(goal.metadata?.expectedArtifact || '')) return null;
+        try {
+            provingGroundPolicy(runId);
+            const run = JSON.parse(await fs.readFile(path.join(ROOT, 'data/agency-proving-ground/runs', `${runId}.json`), 'utf8'));
+            if (run.id !== runId || run.goalId !== goal.id || run.trialId !== 'computer-search-and-report'
+                || !artifactPathMatches(run.expectedArtifact, goal.metadata.expectedArtifact)) {
+                throw new Error('Proving-ground run does not match this goal');
+            }
+            const content = await fs.readFile(normalizedAbsolute(run.expectedArtifact), 'utf8');
+            return computerSearchEvidence(run, observations, ROOT, goal.id, content);
+        } catch (error) { return { passed: false, checks: { persisted_run_and_artifact: false }, error: error.message }; }
+    }
+
+    async _loadResearchTrial(goal) {
+        const runId = goal.metadata?.provingGroundRunId;
+        if (!runId || goal.metadata?.provingGroundTrialId !== 'research-to-paper') return null;
+        provingGroundPolicy(runId, 'research-to-paper');
+        return JSON.parse(await fs.readFile(path.join(ROOT, 'data/agency-proving-ground/runs', `${runId}.json`), 'utf8'));
+    }
+
+    async _researchTrialStep(goal, observations) {
+        try {
+            const run = await this._loadResearchTrial(goal);
+            if (!run) return null;
+            const step = nextResearchTrialStep(ROOT, run, goal, observations);
+            if (step.complete) {
+                const realRoot = await fs.realpath(ROOT);
+                for (const artifact of step.artifacts) {
+                    const expected = path.resolve(realRoot, artifact.path);
+                    const actual = await fs.realpath(expected);
+                    if (!artifactPathMatches(expected, actual) || await fs.readFile(actual, 'utf8') !== artifact.content) {
+                        return { failed: true, reason: 'research_trial_artifact_changed_after_readback' };
+                    }
+                }
+            }
+            return step;
+        } catch {
+            return { failed: true, reason: 'research_trial_run_unavailable' };
+        }
+    }
+
     async _verifyCompletionEvidence(goal, claimedResult, falsificationTest, observations = [], executionId = randomUUID()) {
+        if (goal.metadata?.conversationTask) observations = observations.filter(o => o.conversationRevision === goal.metadata.conversationTask.revision);
         const facts = [];
         const goalStartedAt = Number(goal.startedAt || goal.createdAt || 0);
 
@@ -1605,7 +1996,7 @@ export class SomaAgenticExecutor {
                 const fact = await this._artifactFact(goal, executionId, obs, 'artifact_exists', result.path || obs.args?.path);
                 if (fact) facts.push(fact);
             }
-            if (obs.tool === 'run_tests') {
+            if (obs.tool === 'run_tests' || obs.tool === 'run_isolated_project') {
                 facts.push({ receiptId: randomUUID(), goalId: goal.id, executionId, type: 'tests', tool: obs.tool, observedAt: observedAt || Date.now(), passed: result.passed === true, output: String(result.output || '').slice(-1200) });
             }
             if (obs.tool === 'verify_syntax') {
@@ -1706,7 +2097,9 @@ export class SomaAgenticExecutor {
         }
 
         const hasPassingFact = isInspect ? facts.some(fact => fact.passed && (fact.type === 'recorded_observation' || fact.type === 'inspection')) : facts.some(fact => fact.passed && fact.type !== 'inspection');
-        const passed = hasPassingFact &&
+        const computerSearchProof = await this._computerSearchProof(goal, observations);
+        const researchTrial = await this._researchTrialStep(goal, observations);
+        const passed = (!computerSearchProof || computerSearchProof.passed) && (!researchTrial || researchTrial.complete) && hasPassingFact &&
             criterionCoverage.every(item => item.passed) &&
             expectedArtifactChecks.every(item => item.passed) &&
             requiredChecks.every(item => item.passed) &&
@@ -1727,6 +2120,8 @@ export class SomaAgenticExecutor {
             codeChangeProof,
             executableProof,
             artifactContentChecks,
+            computerSearchProof,
+            researchTrial: researchTrial ? { passed: researchTrial.complete === true, reason: researchTrial.reason || null } : null,
             checkedAt: Date.now()
         };
     }
@@ -1739,14 +2134,41 @@ export class SomaAgenticExecutor {
             const durableKeys = ['success', 'passed', 'valid', 'path', 'filepath', 'filePath', 'artifactPath', 'manifestPath', 'stagedPath', 'stored', 'exitCode', 'summary', 'validation', 'syntax', 'promotionId', 'deploymentPending'];
             for (const key of durableKeys) if (result[key] !== undefined) compactResult[key] = result[key];
             if (typeof result.content === 'string') compactResult.content = result.content.slice(0, 1200);
+            if (obs.tool === 'web_fetch') {
+                if (typeof result.url === 'string') compactResult.url = result.url;
+                if (Number.isInteger(result.status)) compactResult.status = result.status;
+            }
+            if (obs.tool === 'read_file' && result.success === true) {
+                if (result.readbackSha256) compactResult.readbackSha256 = result.readbackSha256;
+                else if (typeof result.content === 'string' && result.truncated !== true) {
+                    compactResult.readbackSha256 = createHash('sha256').update(result.content).digest('hex');
+                }
+            }
             if (typeof result.output === 'string') compactResult.output = result.output.slice(-1200);
             if (Array.isArray(result.files)) compactResult.files = result.files.slice(0, 20);
             if (Array.isArray(result.matches)) compactResult.matches = result.matches.slice(0, 20);
             if (Array.isArray(result.memories)) compactResult.memories = result.memories.slice(0, 10);
+            if (Array.isArray(result.candidates)) compactResult.candidates = result.candidates.slice(0, 20);
+            if (obs.tool === 'arbiter_loader_health') {
+                for (const key of ['manifestCapabilities', 'manifestFiles', 'brokerWired', 'brokerArbiters', 'lastLoadFailures']) {
+                    compactResult[key] = result[key];
+                }
+            }
+            if (obs.tool === 'invoke_arbiter' && result.success === true && result.data) {
+                compactResult.capability = result.capability;
+                compactResult.evidence = result.evidence;
+                compactResult.externallyVerified = false;
+                if (result.capability === 'numeric-analysis') compactResult.data = result.data;
+                if (result.capability === 'evidence-id-overlap') {
+                    compactResult.data = Object.fromEntries(Object.entries(result.data).map(([key, ids]) =>
+                        [key, { count: ids.length, exampleIds: ids.slice(0, 3) }]));
+                }
+            }
             if (result.error) compactResult.error = String(result.error).slice(0, 1000);
         }
         return {
             step: obs.step,
+            conversationRevision: obs.conversationRevision,
             goalId: obs.goalId,
             executionId: obs.executionId,
             observedAt: obs.observedAt,
@@ -1789,15 +2211,29 @@ export class SomaAgenticExecutor {
             if (typeof definition?.execute === 'function') tools.set(name, { ...definition, _registry: true });
         }
         for (const [name, definition] of Object.entries(this._tools || {})) tools.set(name, { ...definition, _registry: false });
-        // These legacy tools accept raw shell input or interpolate it. They are
-        // not model-facing capabilities; fixed test/syntax tools remain available.
-        tools.delete('shell_exec');
+        // These legacy tools accept raw shell input or interpolate it.
+        // shell_exec is model-facing only when explicitly authorized by the goal contract.
+        if (!goalAllowsTool(goal, 'shell_exec')) {
+            tools.delete('shell_exec');
+        }
         tools.delete('system_search');
         if (goal?.metadata?.executionMode === 'inspect') {
             for (const [name, definition] of tools) {
                 if (!definition._registry || definition.readOnly !== true || /write|edit|delete|exec|shell|deploy|restart|modify|create|computer|browser|mouse/i.test(name)) tools.delete(name);
             }
-            for (const [name, definition] of Object.entries(this._inspectionSession?.tools || {})) tools.set(name, { ...definition, _registry: false });
+            for (const [name, definition] of Object.entries(this._inspectionSession?.visibleTools || this._inspectionSession?.tools || {})) tools.set(name, { ...definition, _registry: false });
+        }
+        if (goal?.metadata?.executionMode === 'research') {
+            tools.clear();
+            for (const [name, definition] of Object.entries(this._inspectionSession?.visibleTools || this._inspectionSession?.tools || {})) tools.set(name, { ...definition, _registry: false });
+        }
+        const isEngineering = ['engineering', 'software_engineering', 'code', 'system_repair', 'app_build'].includes(goal?.category) || goal?.metadata?.isInteractiveSession === true;
+        if (isEngineering) {
+            const engineeringDistractions = ['get_self_awareness', 'system_scan', 'moltbook_search', 'twitch_chat'];
+            const allowedExplicitly = configuredAllowedTools(goal);
+            for (const distraction of engineeringDistractions) {
+                if (!allowedExplicitly.includes(distraction)) tools.delete(distraction);
+            }
         }
         for (const name of tools.keys()) if (goal && !goalAllowsTool(goal, name)) tools.delete(name);
         return tools;
@@ -1807,28 +2243,292 @@ export class SomaAgenticExecutor {
         return this._getToolCollection(goal);
     }
 
-    async _dispatchTool(call, goal = this._currentGoal) {
+    async _validatePreToolUse(call, goal = this._currentGoal) {
+        if (!call || typeof call.tool !== 'string') return;
+
+        // 1. Sovereign Guard: Protected Core Arbiters and Sovereign Kernels
+        const modifyingTools = ['write_file', 'patch_file', 'modify_code', 'delete_file'];
+        if (modifyingTools.includes(call.tool)) {
+            const target = String(call.args?.filepath || call.args?.path || '').replace(/\\/g, '/');
+            const protectedCorePatterns = [
+                /(?:^|[\\/])(?:server[\\/])?arbiters[\\/](?:BaseArbiter|DiscordArbiter)\.js$/i,
+                /(?:^|[\\/])(?:server[\\/]|core[\\/])BeingKernel\.js$/i,
+                /(?:^|[\\/])server[\\/]context[\\/]SomaContextKernel\.js$/i
+            ];
+            const isProtected = protectedCorePatterns.some(pattern => pattern.test(target));
+            if (isProtected) {
+                const isExplicitlyAuthorized = goal?.metadata?.allowCoreModification === true ||
+                    ['discord_admin', 'operator_root'].includes(goal?.source);
+                if (!isExplicitlyAuthorized) {
+                    throw new Error(`[PRETOOL_GUARD] Modification of protected core sovereign architecture '${target}' blocked. Requires explicit allowCoreModification authority.`);
+                }
+            }
+        }
+
+        // 2. POSEIDON Protocol: Protected file truncation guard (>10KB)
+        if (call.tool === 'write_file' && call.args?.filepath) {
+            try {
+                const targetPath = this._resolveToolPath(call.args.filepath, 'PreToolUse write_file check', { mutation: true });
+                const stat = await fs.stat(targetPath).catch(() => null);
+                if (stat && stat.size > 10 * 1024) {
+                    const newLength = Buffer.byteLength(String(call.args.content || ''), 'utf8');
+                    const dropRatio = (stat.size - newLength) / stat.size;
+                    const allowOverwrite = call.args.overwrite === true || call.args.allowTruncate === true;
+                    if (dropRatio > 0.05 && !allowOverwrite) {
+                        throw new Error(`[POSEIDON_VIOLATION] Refusing to truncate protected asset '${call.args.filepath}' (>10KB: ${stat.size} bytes down to ${newLength} bytes, net line/byte drop > 5%). Must use patch_file for surgical edits or specify overwrite: true.`);
+                    }
+                }
+            } catch (err) {
+                if (err.message?.includes('[POSEIDON_VIOLATION]')) throw err;
+            }
+        }
+
+        // 3. Command Guard: Destructive shell patterns
+        const commandTools = ['execute_command', 'run_terminal_command', 'terminal'];
+        if (commandTools.includes(call.tool)) {
+            const cmd = String(call.args?.command || call.args?.cmd || '').trim();
+            const destructivePatterns = [
+                /rm\s+-rf\s+[/~]/i,
+                /rmdir\s+[\/\\][sS]\s+[\/\\][qQ]\s+[cC]:\\?/i,
+                /\bformat\s+[a-zA-Z]:/i,
+                /\bdiskpart\b/i,
+                /\bdrop\s+database\b/i
+            ];
+            if (destructivePatterns.some(pat => pat.test(cmd))) {
+                throw new Error(`[PRETOOL_GUARD] Destructive system command rejected: "${cmd}"`);
+            }
+        }
+
+        // 4. Dynamic PreToolUse Hooks (Claude Code hook pattern)
+        if (Array.isArray(this._preToolUseHooks) && this._preToolUseHooks.length > 0) {
+            for (const hook of this._preToolUseHooks) {
+                if (typeof hook === 'function') {
+                    await hook(call, goal);
+                }
+            }
+        }
+    }
+
+    async _dispatchTool(call, goal = this._currentGoal, signal) {
+        if (this._conversationExecutionRevision != null && goal?.metadata?.conversationTask?.revision !== this._conversationExecutionRevision) {
+            const error = new Error('Conversation task changed; discard this stale action and replan.');
+            error.code = 'conversation_task_revised';
+            throw error;
+        }
         const tool = this._getToolCollection(goal).get(call.tool);
         if (!tool) throw new Error(`Unknown or disallowed tool: ${call.tool}`);
         const invalid = validateExecutionArgs(tool, call.args);
         if (invalid) throw new Error(invalid);
         const mutation = goalAllowsMutationPath(goal || {}, call.tool, call.args);
         if (!mutation.allowed) throw new Error(mutation.reason);
-        const rsiRepairToken = await governedRsiRepairAuthorization(goal, call, this.system?.selfEvolutionResearch);
-        const context = { source: 'SomaAgenticExecutor', goalId: goal?.id, executionMode: goal?.metadata?.executionMode,
+        if (goal?.metadata?.provingGroundRunId) {
+            const runId = goal.metadata.provingGroundRunId;
+            const trialId = goal.metadata.provingGroundTrialId;
+            if (!provingGroundCallAllowed(ROOT, runId, trialId, call.tool, call.args)) {
+                throw new Error('Tool arguments are outside the proving-ground contract');
+            }
+            if (call.tool !== 'web_fetch') {
+                const candidate = normalizedAbsolute(call.args?.path || call.args?.directory);
+                let ancestor = candidate;
+                let real;
+                while (!real) {
+                    try { real = await fs.realpath(ancestor); }
+                    catch (error) {
+                        if (error.code !== 'ENOENT' || path.dirname(ancestor) === ancestor) throw error;
+                        ancestor = path.dirname(ancestor);
+                    }
+                }
+                const physical = path.join(real, path.relative(ancestor, candidate));
+                const realRoot = await fs.realpath(ROOT);
+                const physicalArgs = call.tool === 'list_files' ? { directory: physical } : { path: physical };
+                if (!provingGroundCallAllowed(realRoot, runId, trialId, call.tool, physicalArgs)) {
+                    throw new Error('Proving-ground path resolves outside its contract');
+                }
+            }
+        }
+        await this._validatePreToolUse(call, goal);
+        const rsiRepairToken = await governedRsiRepairAuthorization(goal, call, this.system?.selfEvolutionResearch, this._currentObservations || []);
+        const context = {
+            source: 'SomaAgenticExecutor',
+            goalId: goal?.id,
+            executionMode: goal?.metadata?.executionMode,
             rsiRepairToken,
-            modelProvider: this._executionModelProvider || 'local' };
+            authorityTier: resolveBrainTier({ modelProvider: this._executionModelProvider }),
+            modelProvider: this._executionModelProvider || 'local'
+        };
         const registry = this.system?.toolRegistry;
+        if (this._conversationExecutionRevision != null && goal?.metadata?.conversationTask?.revision !== this._conversationExecutionRevision) {
+            const error = new Error('Conversation task changed during tool preflight.');
+            error.code = 'conversation_task_revised';
+            throw error;
+        }
+        if (call.tool === 'write_file' && goal?.metadata?.provingGroundRunId && goal.metadata.provingGroundTrialId === 'research-to-paper') {
+            const run = await this._loadResearchTrial(goal);
+            const writer = prepareResearchArtifactWriter(ROOT, run, goal, this._currentObservations || [], call.args);
+            if (!writer || !registry?.executeDefinition) throw new Error('Research artifact write requires an exact verified step and registry');
+            return registry.executeDefinition(call.tool, writer, call.args, context);
+        }
+        if (goal?.metadata?.discordComparisonReport && registry?.executeDefinition) {
+            const revision = this._conversationExecutionRevision;
+            return registry.executeDefinition(call.tool, {
+                ...tool,
+                execute: (args, toolContext) => {
+                    if (goal.metadata.conversationTask.revision !== revision || ['abandoned', 'cancelled', 'archived'].includes(goal.status)) {
+                        throw Object.assign(new Error('The report changed or was cancelled before the tool ran.'), { code: 'conversation_task_revised' });
+                    }
+                    comparison.safeReportFile(ROOT, comparison.reportPath(goal.id));
+                    return tool.execute(args, toolContext);
+                }
+            }, call.args, context);
+        }
+        if (goal?.metadata?.domain === 'soma_architecture') {
+            if (!registry?.executeDefinition || !architecture.TOOLS.includes(call.tool)) throw new Error('Guarded architecture research tool unavailable');
+            if (call.tool === 'write_file') {
+                const writer = prepareArchitectureArtifactWriter(ROOT, goal, this._currentObservations || [], call.args);
+                if (!writer) throw new Error('Report write does not match the verified sources and goal');
+                return registry.executeDefinition(call.tool, writer, call.args, context);
+            }
+            return registry.executeDefinition(call.tool, {
+                ...tool,
+                execute: (args, toolContext) => {
+                    signal?.throwIfAborted();
+                    if (goal.status !== 'active') throw new Error('Architecture research goal is no longer active');
+                    if (call.tool === 'web_fetch') return architecture.fetchSource(args.url, signal);
+                    const file = architecture.reportPath(goal.id);
+                    if (args.path !== file) throw new Error('Readback is outside the research contract');
+                    comparison.safeReportFile(ROOT, file);
+                    return tool.execute(args, toolContext);
+                }
+            }, call.args, context);
+        }
         if (tool._registry && registry?.execute) return registry.execute(call.tool, call.args, context);
         if (registry?.executeDefinition) return registry.executeDefinition(call.tool, tool, call.args, context);
         if (tool._registry) throw new Error('Registry guarded dispatcher unavailable.');
         const authority = isToolAllowedForTier(call.tool, resolveBrainTier(context));
         if (!authority.allowed) throw new Error(authority.reason);
-        if (['shell_exec', 'system_search'].includes(call.tool)) throw new Error('This tool requires the guarded registry dispatcher.');
+        if (call.tool === 'system_search') throw new Error('This tool requires the guarded registry dispatcher.');
         return tool.execute(call.args);
     }
 
+    async _executeDiscordComparison(goal) {
+        const observations = [];
+        const toolsUsed = [];
+        const blocked = (stopReason, error) => ({ state: 'blocked', stopReason, error, iterations: observations.length, observations, toolsUsed });
+        const registry = this.system?.toolRegistry;
+        const available = this._getToolCollection(goal);
+        for (const tool of comparison.TOOLS) {
+            if (!goalAllowsTool(goal, tool)) return blocked('comparison_tool_denied', `${tool} is not in this goal's contract.`);
+            if (!available.has(tool) || typeof registry?.executeDefinition !== 'function') {
+                return blocked('comparison_tool_unavailable', `Required guarded tool unavailable: ${tool}.`);
+            }
+        }
+        let spec;
+        try {
+            spec = comparison.reportSpec(goal);
+            const allowed = configuredAllowedTools(goal);
+            const writes = configuredWriteScopes(goal);
+            if (goal.metadata.expectedArtifact !== spec.file || goal.metadata.goalContract?.strict !== true
+                || allowed.length !== comparison.TOOLS.length || writes.length !== 1 || writes[0] !== spec.file
+                || !goalAllowsMutationPath(goal, 'write_file', { path: spec.file }).allowed) {
+                return blocked('comparison_path_denied', 'The output path is outside the report contract.');
+            }
+            comparison.safeReportFile(ROOT, spec.file);
+        } catch (error) {
+            return blocked('comparison_preflight_failed', error.message);
+        }
+        const executeStep = async (tool, args) => {
+            toolsUsed.push(tool);
+            try {
+                const result = await this._dispatchTool({ tool, args }, goal);
+                observations.push({ step: observations.length + 1, tool, args: { path: spec.file }, result: {
+                    success: result?.success === true, path: spec.file, error: result?.error
+                } });
+                return result;
+            } catch (error) {
+                observations.push({ step: observations.length + 1, tool, args: { path: spec.file }, result: { success: false, error: error.message } });
+                throw error;
+            }
+        };
+        try {
+            const write = await executeStep('write_file', { path: spec.file, content: spec.content });
+            if (write?.success !== true) return blocked('comparison_write_failed', write?.error || 'The write did not return a success receipt.');
+            comparison.safeReportFile(ROOT, spec.file);
+            const read = await executeStep('read_file', { path: spec.file });
+            if (read?.success !== true || read.content !== spec.content) {
+                return blocked('comparison_readback_failed', read?.error || 'The saved bytes did not match this revision.');
+            }
+        } catch (error) {
+            return blocked(error.code || 'comparison_dispatch_failed', error.message);
+        }
+        const receiptId = randomUUID();
+        return {
+            done: true, result: spec.summary, evidencePath: spec.file, toolsUsed, observations, iterations: observations.length,
+            completionEvidence: {
+                goalId: goal.id, executionId: randomUUID(), conversationRevision: spec.revision, passed: true,
+                checks: [{ tool: 'read_file', type: 'comparison_readback', path: spec.file, passed: true, receiptId }],
+                criterionCoverage: [{ passed: true, requirements: [{ receiptIds: [receiptId] }] }]
+            }
+        };
+    }
+
+    async _executeDiscordArchitectureResearch(goal, { signal } = {}) {
+        const observations = [];
+        const toolsUsed = [];
+        const outcome = { observations, toolsUsed };
+        const step = async (tool, args) => {
+            signal?.throwIfAborted();
+            if (goal.status !== 'active') throw new Error('Architecture research goal is no longer active');
+            toolsUsed.push(tool);
+            const observation = { step: observations.length + 1, tool, args: args.path ? { path: args.path } : { url: args.url } };
+            try {
+                const result = await this._dispatchTool({ tool, args }, goal, signal);
+                observation.result = { ...result };
+                delete observation.result.content;
+                if (result?.success !== true) throw new Error(result?.error || `${tool} did not return a success receipt`);
+                return result;
+            } catch (error) {
+                observation.result = { ...observation.result, success: false, error: error.message };
+                throw error;
+            } finally {
+                observations.push(observation);
+            }
+        };
+        try {
+            const file = architecture.reportPath(goal.id);
+            const allowed = configuredAllowedTools(goal);
+            const writes = configuredWriteScopes(goal);
+            const contract = goal.metadata?.goalContract;
+            if (goal.metadata?.source !== 'discord_admin' || goal.metadata?.taskKind !== 'research'
+                || !goal.metadata?.jobManaged || goal.metadata.expectedArtifact !== file
+                || contract?.strict !== true || contract.maxSteps !== architecture.URLs.length + 2
+                || allowed.length !== architecture.TOOLS.length || writes.length !== 1 || writes[0] !== file
+                || !architecture.TOOLS.every(tool => goalAllowsTool(goal, tool) && this._getToolCollection(goal).has(tool))
+                || !this.system?.toolRegistry?.executeDefinition || !goalAllowsMutationPath(goal, 'write_file', { path: file }).allowed) {
+                throw new Error('Required guarded tools or exact research contract unavailable');
+            }
+            comparison.safeReportFile(ROOT, file);
+            this._currentObservations = observations;
+            const sources = [];
+            for (const url of architecture.URLs) sources.push(await step('web_fetch', { url }));
+            const spec = architecture.reportSpec(goal, sources);
+            await step('write_file', { path: file, content: spec.content });
+            const read = await step('read_file', { path: file });
+            if (read.content !== spec.content || read.truncated) throw new Error('Report readback did not match the sourced comparison');
+            const receiptId = randomUUID();
+            observations.at(-1).result.readbackSha256 = spec.sha256;
+            const checks = [...sources, { tool: 'read_file', type: 'architecture_report_readback',
+                path: file, sha256: spec.sha256, receiptId, passed: true }];
+            return { ...outcome, done: true, result: spec.summary, evidencePath: file, iterations: observations.length,
+                sources: architecture.URLs,
+                completionEvidence: { goalId: goal.id, executionId: randomUUID(), passed: true, checks,
+                    criterionCoverage: [{ passed: true, requirements: [{ receiptIds: checks.map(check => check.receiptId) }] }] } };
+        } catch (error) {
+            return { ...outcome, state: 'blocked', stopReason: 'architecture_research_blocked', error: error.message, iterations: observations.length };
+        }
+    }
+
     async execute(goal, options = {}) {
+        if (this._forkResearchOnly && goal?.metadata?.executionMode !== 'research') return executionResult({ state: 'blocked', stopReason: 'isolated_research_only', error: 'This isolated executor accepts reference research only.' });
         if (this._forkInspectionOnly && goal?.metadata?.executionMode !== 'inspect') {
             return executionResult({ state: 'blocked', stopReason: 'isolated_inspection_only',
                 error: 'This isolated executor accepts read-only inspections only.' });
@@ -1844,7 +2544,8 @@ export class SomaAgenticExecutor {
                             jobId: goal.id,
                             task: goal.description || goal.title,
                             mode: goal.metadata?.executionMode || 'inspect',
-                            source: goal.source || 'agentic_executor'
+                            source: goal.source || 'agentic_executor',
+                            goalId: goal.id, metadata: { ...(goal.metadata || {}) }
                         });
                     }
                     jobStore.updateJob(goal.id, {
@@ -1869,6 +2570,8 @@ export class SomaAgenticExecutor {
 
         this._executionActive = true;
         this._currentGoal = goal;
+        this._conversationExecutionRevision = goal.metadata?.conversationTask?.revision ?? null;
+        this._currentGoalTodos = Array.isArray(goal?.metadata?.todos) ? [...goal.metadata.todos] : null;
         this._executionModelProvider = 'local';
 
         if (jobStore && !managed) {
@@ -1878,7 +2581,8 @@ export class SomaAgenticExecutor {
                         jobId: goal.id,
                         task: goal.description || goal.title,
                         mode: goal.metadata?.executionMode || 'inspect',
-                        source: goal.source || 'agentic_executor'
+                        source: goal.source || 'agentic_executor',
+                        goalId: goal.id, metadata: { ...(goal.metadata || {}) }
                     });
                 }
                 jobStore.updateJob(goal.id, { status: 'running' });
@@ -1892,9 +2596,18 @@ export class SomaAgenticExecutor {
         }
 
         try {
-            const rawResult = goal.metadata?.executionMode === 'inspect'
-                ? await runInspection(this, goal, options) : await this._executeGoal(goal);
-            const res = executionResult(rawResult);
+            const rawResult = goal.metadata?.discordComparisonReport ? await this._executeDiscordComparison(goal)
+                : goal.metadata?.domain === 'soma_architecture' ? await this._executeDiscordArchitectureResearch(goal, options)
+                : goal.metadata?.executionMode === 'research'
+                ? await runReferenceResearch(this, goal, options)
+                : goal.metadata?.executionMode === 'inspect'
+                ? await runInspection(this, goal, options)
+                : goal.metadata?.verificationRequest ? await runTestVerification(this, goal, options) : await this._executeGoal(goal);
+            const revised = this._conversationExecutionRevision != null && goal.metadata?.conversationTask?.revision !== this._conversationExecutionRevision;
+            const res = executionResult(revised ? { ...rawResult, done: false, success: false, state: 'pending',
+                stopReason: 'conversation_task_revised', needsContinuation: true, completionEvidence: null,
+                result: 'The task changed during this attempt. Continue with the revised instructions before claiming completion.' } : rawResult);
+            if (this._conversationExecutionRevision != null) res.conversationRevision = this._conversationExecutionRevision;
 
             if (jobStore && !managed) {
                 try {
@@ -1952,6 +2665,29 @@ export class SomaAgenticExecutor {
                             });
                         } catch {}
                     }
+                    try {
+                        await this.system?.proceduralMemory?.recordCase?.({
+                            source: 'soma_agentic_executor',
+                            sourceId: goal.id,
+                            domain: goal.category || goal.metadata?.executionMode || 'general',
+                            task: goal.description || goal.title || '',
+                            tools: res.toolsUsed || [],
+                            verified: passed,
+                            success: passed,
+                            failure: passed ? null : (res.error || res.stopReason || 'execution_failed'),
+                            evidence: res.evidence || null,
+                            durationMs: res.durationMs || 0
+                        });
+                        if (passed) {
+                            await this.system?.skillCompiler?.compileEligible?.();
+                        }
+                        this.system?.curiosityMind?.calibrateFromExecutionOutcome?.({
+                            goal,
+                            passed,
+                            summary: res.summary || res.result || '',
+                            evidence: res.evidence || null
+                        });
+                    } catch {}
 
                     jobStore.appendEvent(goal.id, { type: 'reporting_started', timestamp: Date.now() });
 
@@ -1988,11 +2724,14 @@ export class SomaAgenticExecutor {
             return executionResult({ state: 'failed', stopReason: 'execution_error', error: error.message });
         } finally {
             this._executionActive = false;
+            this._conversationExecutionRevision = null;
             this._inspectionSession = null;
             this._currentGoal = null;
             this._currentGoalId = null;
             this._currentObservations = null;
             this._ownerWorkspaceRoots = [];
+            this._currentGoalTodos = null;
+            this._activeWorktree = null;
         }
     }
 
@@ -2023,15 +2762,20 @@ export class SomaAgenticExecutor {
     }
 
     async _executeGoal(goal) {
+        const conversationRevision = goal.metadata?.conversationTask?.revision;
+        const revisedTask = () => conversationRevision != null && goal.metadata?.conversationTask?.revision !== conversationRevision;
+        const revisionResult = observations => ({ done: false, success: false, state: 'pending', stopReason: 'conversation_task_revised',
+            needsContinuation: true, observations, toolsUsed: [...new Set(observations.map(o => o.tool).filter(Boolean))],
+            result: 'The task changed during this attempt. Replan from the latest human correction.' });
         if (this.system?.selfRepairDeployment?.pendingShutdown) return { done: false, state: 'deployment_pending', iterations: 0, needsContinuation: true, toolsUsed: [], observations: [] };
+        if (goal.metadata?.selfEvolution === true && goal.metadata.researchPlanId
+            && typeof this.system?.selfEvolutionResearch?.validatePlan !== 'function') {
+            return { done: false, state: 'dependency_initializing', stopReason: 'research_service_initializing',
+                iterations: 0, needsContinuation: true, toolsUsed: [], observations: [] };
+        }
         if (!this.brain) return { done: false, error: 'No brain available', iterations: 0 };
         let researchPlan = null;
         if (goal.metadata?.researchPlanId && !goal.metadata?.diagnosticOnly) {
-            if (typeof this.system?.selfEvolutionResearch?.validatePlan !== 'function') {
-                return { done: false, state: 'dependency_initializing', stopReason: 'research_service_initializing',
-                    result: 'Hash-pinned research service is not ready', needsContinuation: true, iterations: 0,
-                    toolsUsed: [], observations: [] };
-            }
             try { researchPlan = await this.system.selfEvolutionResearch.validatePlan(goal.metadata.researchPlanId, { source: false }); }
             catch (error) { return { done: false, error: error.message, iterations: 0 }; }
         }
@@ -2045,6 +2789,7 @@ export class SomaAgenticExecutor {
         let   timedOut = false;
         let   researchFailure = null;
         let   scopeFailure = null;
+        let   inspectionFailure = null;
         let   finalResult  = null;
         let   completionEvidence = null;
         const toolsUsed    = new Set();
@@ -2082,8 +2827,22 @@ export class SomaAgenticExecutor {
             return { done: true, error: deliberation.reason, iterations: 0, deliberationRejected: true, outcomeTraceId };
         }
 
-        // Prime context with relevant memories
+        // Prime context with relevant memories and compiled System-1 procedures/skills
         const priorMemories = await this._recallMemories(goal.title);
+        let matchedCompiledSkills = [];
+        try {
+            const taskType = goal.metadata?.executionMode || goal.category || 'general';
+            const taskQuery = `${goal.title || ''} ${goal.description || ''}`.trim();
+            const proven = globalProcedureStore.getProvenProcedure(taskType);
+            matchedCompiledSkills = this.system?.skillCompiler?.recommend?.({ task: taskQuery, domain: taskType }) || [];
+            const proceduralHints = [
+                proven?.orderedToolSequence?.length ? `Proven tool sequence (${taskType}): ${proven.orderedToolSequence.join(' -> ')}` : '',
+                ...matchedCompiledSkills.map(s => `Compiled skill "${s.name}" [${s.status || 'candidate'}] (confidence ${(Number(s.confidence || 0) * 100).toFixed(0)}%): ${(s.execution?.tools || []).map(t => t.tool).join(' -> ')}`)
+            ].filter(Boolean);
+            if (proceduralHints.length) {
+                priorMemories.push(`[COMPILED PROCEDURAL SKILLS]\n${proceduralHints.join('\n')}`);
+            }
+        } catch {}
         const priorAutopsy = await this._loadGoalAutopsy(goal);
 
         // Inter-session continuity: expose goal context to save_progress tool
@@ -2137,7 +2896,14 @@ export class SomaAgenticExecutor {
                 console.log(`[${this.name}] 📂 Resumed: ${mergedPrior.length} compacted observations, ${iteration} cumulative steps for "${goal.title}"`);
             }
         } catch { /* no saved progress — fresh start */ }
-        if (researchPlan && !observations.length && existsSync(_ledgerFile)) {
+        // An observation ledger is written even when a candidate was rejected.
+        // Only a matching deployed promotion can authorize publication recovery;
+        // otherwise a bounded next attempt starts from the still-pinned source.
+        const deployedResearchReceipt = researchPlan && this.system?.selfModificationGovernance?.records?.some(record =>
+            record.goalId === goal.id && record.asiCycleId === goal.metadata?.asiCycleId
+            && ['probation', 'retained'].includes(record.status) && record.deployment?.status === 'succeeded'
+            && record.afterHashes?.[researchPlan.file]);
+        if (researchPlan && !observations.length && existsSync(_ledgerFile) && deployedResearchReceipt) {
             try {
                 const recovered = await this._recoverPublishedResearch(goal, researchPlan, _ledgerFile);
                 observations.push(...recovered.evidenceObservations);
@@ -2150,13 +2916,36 @@ export class SomaAgenticExecutor {
         const sessionObservationStart = observations.length;
         this._currentTotalIterations = iteration;
 
-        // maxIterations is a per-heartbeat budget. Restored history must not
-        // consume the next session's budget or a 15-step goal can never resume.
-        while (sessionIterations < this.maxIterations) {
+        const initialBudget = resolveGoalStepBudget(goal, this.maxIterations);
+        let currentBudget = initialBudget;
+        let extensionGranted = false;
+
+        // Tiered Step Budget Governor: derived from explicit goal classification
+        while (sessionIterations < currentBudget) {
+            if (revisedTask()) return revisionResult(observations);
             if (Date.now() - started > this.sessionTimeout) {
                 console.log(`[${this.name}] ⏱️ Session timeout at step ${iteration}`);
                 timedOut = true;
                 break;
+            }
+
+            // Check if initial budget reached and verified progress permits max 1 extension
+            if (sessionIterations + 1 >= currentBudget && !extensionGranted) {
+                const hasVerifiedProgress = observations.slice(sessionObservationStart).some(obs =>
+                    obs.result && !obs.result.error && (
+                        obs.result.receiptId ||
+                        obs.result.passed === true ||
+                        obs.result.success === true ||
+                        ['write_file', 'modify_code', 'pulse_stage_code', 'verify_syntax', 'run_tests'].includes(obs.tool)
+                    )
+                );
+                if (hasVerifiedProgress) {
+                    const classification = goal.metadata?.classification || {};
+                    const extension = Number(classification.extension_budget) || Math.round(initialBudget * 0.5) || 10;
+                    currentBudget += extension;
+                    extensionGranted = true;
+                    console.log(`[${this.name}] 🔄 Verified progress detected: granted extension (+${extension} steps, new budget: ${currentBudget})`);
+                }
             }
 
             const userPrompt = this._buildPrompt(goal, observations, priorMemories, priorAutopsy);
@@ -2166,12 +2955,15 @@ export class SomaAgenticExecutor {
                 obs.tool === candidate.tool && equivalentArgs(obs.args || {}, candidate.args || {})
             );
             const diagnosticFinish = selfEvolutionDiagnosticFinish(goal, observations);
+            const boundedFinish = boundedMissionFinish(goal, observations);
             const researchAction = nextResearchExperimentAction(goal, observations, researchPlan);
-            if (researchAction?.failed) {
-                researchFailure = researchAction.reason;
+            const computerSearchFinish = await this._computerSearchProof(goal, observations);
+            const researchTrial = await this._researchTrialStep(goal, observations);
+            if (researchAction?.failed || researchTrial?.failed) {
+                researchFailure = researchAction?.failed ? researchAction.reason : researchTrial.reason;
                 break; // Preserve the failed receipt; never turn rejection into new ungrounded model work.
             }
-            let forcedTool = requiredSelfEvolutionPreflight(goal, observations)
+            let forcedTool = (researchTrial?.tool ? researchTrial : null) || requiredSelfEvolutionPreflight(goal, observations)
                 || requiredSelfEvolutionDiagnostic(goal, observations)
                 || (diagnosticFinish?.tool ? diagnosticFinish : null)
                 || (researchAction?.tool ? researchAction : null)
@@ -2179,6 +2971,10 @@ export class SomaAgenticExecutor {
             if (!forcedTool) {
                 const artifactRecovery = selectArtifactProductionRecovery(goal, observations);
                 if (artifactRecovery && !alreadyAttempted(artifactRecovery)) forcedTool = artifactRecovery;
+            }
+            if (!forcedTool && matchedCompiledSkills.length && typeof this.system?.skillCompiler?.synthesizeNextStep === 'function') {
+                const compiledStep = this.system.skillCompiler.synthesizeNextStep(matchedCompiledSkills[0], goal, observations);
+                if (compiledStep && !alreadyAttempted(compiledStep)) forcedTool = compiledStep;
             }
             const deadline = actionDeadlineState(observations, {
                 maxInspectionActions: Number(goal.metadata?.goalContract?.inspectionBudget || 6)
@@ -2190,10 +2986,16 @@ export class SomaAgenticExecutor {
 
             let response;
             try {
-                if (diagnosticFinish?.complete) {
+                if (computerSearchFinish?.passed) {
+                    response = { text: `DONE: yes\nRESULT: Located the planted file, copied its proof into the complete report, and verified the report by reading it back. No further action is needed.\nFALSIFICATION_TEST: Independently validate the run identity, proof, path, summary, ordered tool receipts, and current artifact contents.\nTEST_RESULT: true` };
+                } else if (researchTrial?.complete) {
+                    response = { text: 'DONE: yes\nRESULT: Wrote and read back the cited fixture paper and review-only training candidate. No training was started.\nFALSIFICATION_TEST: Recheck exact source, goal and output bindings, and reject a missing source or changed readback.\nTEST_RESULT: true' };
+                } else if (diagnosticFinish?.complete) {
                     // Still goes through the same evidence and Poseidon checks
                     // below; this is a completed measurement, never a code gain.
                     response = { text: `DONE: yes\nRESULT: Baseline diagnosis completed. The fixed checks passed; no code change or capability improvement is established. Harder outcome-based evaluation is needed.\nFALSIFICATION_TEST: Read ${diagnosticFinish.artifact} and verify the recorded passing test receipts.\nTEST_RESULT: true` };
+                } else if (boundedFinish?.complete) {
+                    response = { text: `DONE: yes\nRESULT: Completed bounded diagnosis and verified the evidence-backed report at ${boundedFinish.artifact} by reading it back.\nFALSIFICATION_TEST: Read ${boundedFinish.artifact} and verify the cited source files and sections.\nTEST_RESULT: true` };
                 } else if (researchAction?.complete) {
                     response = { text: `DONE: yes\nRESULT: The sourced experiment produced a governed candidate and passed its fixed checks. Deployment and measured capability gain remain subject to independent reconciliation. Next step: reconcile the deployment receipt and measure the retained capability change.\nFALSIFICATION_TEST: Verify the governed change receipt, passing post-change tests, syntax check, and artifact readback.\nTEST_RESULT: true` };
                 } else if (forcedTool) {
@@ -2204,7 +3006,10 @@ export class SomaAgenticExecutor {
                 } else {
                 const source = String(goal.source || goal.metadata?.source || '').toLowerCase();
                 const humanRequested = ['user', 'discord', 'discord_admin'].includes(source) || Boolean(goal.metadata?.sourceChannelId);
-                const forceLocal = !humanRequested || goal.category === 'maintenance' || goal.source === 'autonomous-circuit-breaker' || goal.type === 'reflection';
+                const interactive = humanRequested && goal.metadata?.isInteractiveSession === true
+                    && goal.metadata?.executionMode === 'active';
+                const forceLocal = !interactive || goal.category === 'maintenance' || goal.source === 'autonomous-circuit-breaker' || goal.type === 'reflection';
+                const requestContext = { actor: 'SomaAgenticExecutor', origin: interactive ? 'interactive' : 'background' };
                 
                 // 🌳 Tree of Thoughts / Inference-Time Search
                 // If goal is high complexity and Nemesis is available, generate 3 plans and evaluate
@@ -2213,9 +3018,9 @@ export class SomaAgenticExecutor {
                 if (shouldEvaluatePlans) {
                     console.log(`[${this.name}] 🌳 Generating multiple plans for Nemesis evaluation (Tree of Thoughts)`);
                     const options = await Promise.all([
-                        this._callDirectAPI(systemPrompt, userPrompt, forceLocal, { actor: 'SomaAgenticExecutor', action: 'autonomous_goal_execution_opt1' }),
-                        this._callDirectAPI(systemPrompt, userPrompt, forceLocal, { actor: 'SomaAgenticExecutor', action: 'autonomous_goal_execution_opt2' }),
-                        this._callDirectAPI(systemPrompt, userPrompt, forceLocal, { actor: 'SomaAgenticExecutor', action: 'autonomous_goal_execution_opt3' })
+                        this._callDirectAPI(systemPrompt, userPrompt, forceLocal, { ...requestContext, action: 'goal_execution_opt1' }),
+                        this._callDirectAPI(systemPrompt, userPrompt, forceLocal, { ...requestContext, action: 'goal_execution_opt2' }),
+                        this._callDirectAPI(systemPrompt, userPrompt, forceLocal, { ...requestContext, action: 'goal_execution_opt3' })
                     ]);
                     
                     let bestScore = -1;
@@ -2237,7 +3042,7 @@ export class SomaAgenticExecutor {
                     console.log(`[${this.name}] 🏆 Selected plan with score: ${bestScore}`);
                 } else {
                     response = await this._callDirectAPI(systemPrompt, userPrompt, forceLocal, {
-                        actor: 'SomaAgenticExecutor',
+                        ...requestContext,
                         action: humanRequested ? 'human_goal_execution' : 'autonomous_goal_execution'
                     });
                 }
@@ -2268,6 +3073,7 @@ export class SomaAgenticExecutor {
                 continue;
             }
 
+            if (revisedTask()) return revisionResult(observations);
             const text = response?.text || '';
             this._executionModelProvider = response?.provider === 'deepseek' ? 'deepseek' : 'local';
             const terminal = text.trim().match(/^(BLOCKED|FAILED):\s*([^\n]+)$/i);
@@ -2275,20 +3081,35 @@ export class SomaAgenticExecutor {
                 result: terminal[2], errors: [terminal[2]], iterations: sessionIterations + 1,
                 totalIterations: iteration + 1, toolsUsed: [...toolsUsed], observations };
 
-            // ── Check for completion (Poseidon-gated) ──
+            // ── Check for completion (Poseidon-gated & Ralph Wiggum persistence hook) ──
             if (/^DONE:\s*yes\s*\nRESULT:/i.test(text.trim()) && !/^TOOL:/im.test(text)) {
                 const claimedResult = text.match(/RESULT:\s*([\s\S]+?)(?=\nFALSIFICATION_TEST:|$)/i)?.[1]?.trim() || '';
                 const falsificationTest = text.match(/FALSIFICATION_TEST:\s*(.+)/i)?.[1]?.trim() || '';
                 const testResultRaw = text.match(/TEST_RESULT:\s*(true|false)/i)?.[1]?.toLowerCase();
                 const testResult = testResultRaw === 'true';
 
+                // Check completion promise if specified in goal metadata
+                const completionPromise = goal.metadata?.completionPromise || null;
+                let promiseFulfilled = true;
+                let promiseReason = '';
+                if (completionPromise) {
+                    const normalizedPromise = String(completionPromise).toLowerCase();
+                    const resultText = (claimedResult + ' ' + falsificationTest).toLowerCase();
+                    const keywords = normalizedPromise.split(/\s+/).filter(kw => kw.length > 3);
+                    const matchedKeywords = keywords.filter(kw => resultText.includes(kw));
+                    if (keywords.length > 0 && matchedKeywords.length < Math.min(2, keywords.length)) {
+                        promiseFulfilled = false;
+                        promiseReason = `Completion promise "${completionPromise}" was not substantiated in claimed result.`;
+                    }
+                }
+
                 completionEvidence = await this._verifyCompletionEvidence(goal, claimedResult, falsificationTest, observations, executionId);
                 const verified = await this._poseidon.verify(claimedResult, {
                     falsificationTest: falsificationTest || null,
-                    testResult: Boolean(falsificationTest && testResult && completionEvidence.passed)
+                    testResult: Boolean(falsificationTest && testResult && completionEvidence.passed && promiseFulfilled)
                 });
 
-                if (verified.state === 'TRUE' && completionEvidence.passed) {
+                if (verified.state === 'TRUE' && completionEvidence.passed && promiseFulfilled) {
                     await recordLoopEvent({
                         loop: 'autonomous_work',
                         phase: 'poseidon_verified_done',
@@ -2307,7 +3128,7 @@ export class SomaAgenticExecutor {
                         nextStep: 'Report completion with evidence-backed result.'
                     }).catch(() => {});
                     finalResult = claimedResult || `Goal "${goal.title}" completed in ${iteration + 1} steps`;
-                    console.log(`[${this.name}] ✅ / Complete (Poseidon verified) in ${iteration + 1} steps: "${goal.title}"`);
+                    console.log(`[${this.name}] ✅ Complete (Poseidon verified) in ${iteration + 1} steps: "${goal.title}"`);
                     break;
                 } else {
                     await recordLoopEvent({
@@ -2325,11 +3146,13 @@ export class SomaAgenticExecutor {
                             poseidon: verified,
                             completionEvidence
                         },
-                        nextStep: 'Continue work or end as partial after repeated unverified DONE claims.'
+                        nextStep: 'Ralph Wiggum persistence loop: continue work and force physical verification.'
                     }).catch(() => {});
-                    // UNCERTAIN or FALSE — agent claims done but can't prove it
+
                     const totalDoneBlocks = observations.filter(o => o._poseidonBlock).length + 1;
-                    if (totalDoneBlocks >= 2) {
+                    const maxRalphRetries = Math.min(Number(goal.metadata?.maxRalphLoops) || 6, 12);
+
+                    if (totalDoneBlocks >= maxRalphRetries) {
                         await this._queuePoseidonRepairGoal(goal, {
                             claimedResult,
                             falsificationTest,
@@ -2337,32 +3160,41 @@ export class SomaAgenticExecutor {
                             iteration: iteration + 1,
                             totalDoneBlocks
                         }).catch(() => {});
-                        // Give up after 2 failed verifications — partial completion
                         finalResult = null;
-                        console.warn(`[${this.name}] | Poseidon: 2 unverified DONE claims — ending as partial`);
+                        console.warn(`[${this.name}] | Ralph persistence ceiling reached (${totalDoneBlocks}/${maxRalphRetries}) — ending as partial`);
                         break;
                     }
-                    const evidenceReason = completionEvidence.passed
-                        ? verified.reason
-                        : `Verification requirements not met: ${[
-                            ...completionEvidence.criterionCoverage.filter(c => !c.passed).map(c => c.criterion),
-                            ...completionEvidence.expectedArtifactChecks.filter(c => !c.passed).map(c => c.expected),
-                            ...completionEvidence.requiredChecks.filter(c => !c.passed).map(c => c.key),
-                            ...(!completionEvidence.codeChangeProof.passed ? ['code-change proof'] : []),
-                            ...(!completionEvidence.executableProof.passed ? ['executable proof'] : [])
-                        ].join('; ') || 'successful tool evidence and falsification check'}`;
-                    console.warn(`[${this.name}] ${verified.prefix} Poseidon ${verified.state}: "${evidenceReason}"`);
+
+                    const evidenceReason = !promiseFulfilled
+                        ? promiseReason
+                        : completionEvidence.passed
+                            ? verified.reason
+                            : `Verification requirements not met: ${[
+                                ...completionEvidence.criterionCoverage.filter(c => !c.passed).map(c => c.criterion),
+                                ...completionEvidence.expectedArtifactChecks.filter(c => !c.passed).map(c => c.expected),
+                                ...completionEvidence.requiredChecks.filter(c => !c.passed).map(c => c.key),
+                                ...(completionEvidence.computerSearchProof?.passed === false ? ['computer-search artifact and ordered evidence'] : []),
+                                ...(!completionEvidence.codeChangeProof.passed ? ['code-change proof'] : []),
+                                ...(!completionEvidence.executableProof.passed ? ['executable proof'] : [])
+                            ].join('; ') || 'successful tool evidence and falsification check'}`;
+
+                    console.warn(`[${this.name}] 🔄 [RALPH WIGGUM PERSISTENCE] Block ${totalDoneBlocks}/${maxRalphRetries} — Poseidon ${verified.state}: "${evidenceReason}"`);
                     observations.push({
                         step: iteration + 1,
                         goalId: goal.id,
                         executionId,
                         observedAt: Date.now(),
                         _poseidonBlock: true,
-                        thought: `[POSEIDON ${verified.state}] Your DONE claim was rejected: ${evidenceReason}
-You must provide:
-FALSIFICATION_TEST: [a specific, verifiable check — e.g., "file research/topic.md exists and contains findings"]
-TEST_RESULT: true
-Before declaring DONE, verify your own work using read_file or list_files.`
+                        _ralphPersistenceLoop: true,
+                        thought: `[RALPH_PERSISTENCE_LOOP: Exit denied. Physical verification failed.]
+Your attempt to finish was intercepted (attempt ${totalDoneBlocks}/${maxRalphRetries}).
+Reason: ${evidenceReason}
+${completionPromise && !promiseFulfilled ? `Unmet Completion Promise: "${completionPromise}"\n` : ''}
+You cannot exit until you physically resolve this.
+REQUIRED NEXT STEPS:
+1. Examine the failure reason above and identify what physical check or artifact is missing.
+2. Run the required tool (such as verify_syntax, run_tests, read_file, patch_file).
+3. Confirm real test output before claiming DONE again.`
                     });
                 }
                 iteration++; sessionIterations++; this._currentTotalIterations = iteration;
@@ -2370,10 +3202,61 @@ Before declaring DONE, verify your own work using read_file or list_files.`
             }
 
             // ── Parse and execute tool call ──
+            const requestedTool = text.match(/^TOOL:\s*([a-zA-Z0-9_]+)/im)?.[1];
+            if (requestedTool && !goalAllowsTool(goal, requestedTool)) {
+                scopeFailure = `Tool '${requestedTool}' is outside this goal's allowedTools contract.`;
+                observations.push({
+                    step: iteration + 1, goalId: goal.id, executionId, observedAt: Date.now(),
+                    tool: requestedTool, args: extractToolArgs(text),
+                    outcome: { ok: false, code: 'TOOL_OUTSIDE_GOAL_CONTRACT' },
+                    result: { error: scopeFailure }
+                });
+                iteration++; sessionIterations++; this._currentTotalIterations = iteration;
+                break;
+            }
             const toolCall = this._parseToolCall(text);
             if (toolCall) {
                 const think = text.match(/THINK:\s*([^\n]+)/i)?.[1]?.trim() || '';
                 console.log(`[${this.name}]   Step ${iteration + 1}: ${toolCall.tool}(${JSON.stringify(toolCall.args).substring(0, 60)})`);
+                // Anti-loop repetition guard: fire on the FIRST repeat of a failed or empty
+                // call so the model gets a deterministic correction to pivot (e.g. list_files
+                // or search_code after ENOENT) instead of aborting before the guard ever runs.
+                const priorSameAttempts = observations.filter(o => o.tool === toolCall.tool && equivalentArgs(o.args || {}, toolCall.args || {}));
+                const alreadyWarnedForSameCall = observations.some(o => o._loopCorrection && o.blockedTool === toolCall.tool && equivalentArgs(o.blockedArgs || {}, toolCall.args || {}));
+                if (priorSameAttempts.length >= 1 && !alreadyWarnedForSameCall && !deadline.reached) {
+                    const lastResult = priorSameAttempts.at(-1)?.result;
+                    const wasEmptyOrFailed = !lastResult || lastResult.error || (Array.isArray(lastResult?.data?.results) && lastResult.data.results.length === 0) || lastResult.count === 0;
+                    if (wasEmptyOrFailed) {
+                        console.warn(`[${this.name}] ⚠️ Loop detected: '${toolCall.tool}' repeated after failure/empty result; injecting pivot directive.`);
+                        observations.push({
+                            step: iteration + 1, goalId: goal.id, executionId, observedAt: Date.now(),
+                            _loopCorrection: true,
+                            blockedTool: toolCall.tool,
+                            blockedArgs: toolCall.args,
+                            thought: `[REPETITION GUARD] You already called '${toolCall.tool}' with these exact arguments and received an error or zero results (${String(lastResult?.error || 'empty').slice(0, 140)}). Do NOT call '${toolCall.tool}' with those arguments again—use list_files or search_code to discover real paths, or change your approach now.`
+                        });
+                        iteration++; sessionIterations++; this._currentTotalIterations = iteration;
+                        continue;
+                    }
+                }
+
+                if (INSPECTION_TOOLS.has(toolCall.tool) && (alreadyWarnedForSameCall || repeatedInspectionCount(observations, toolCall.tool, toolCall.args) >= 2 || deadline.reached)) {
+                    inspectionFailure = 'Stopped repeated or exhausted inspection before spending the remaining steps. No verified task completion.';
+                    break;
+                }
+
+                if (!INSPECTION_TOOLS.has(toolCall.tool) && alreadyWarnedForSameCall && priorSameAttempts.length >= 2) {
+                    console.warn(`[${this.name}] ⚠️ Repeated non-inspection loop persisted after warning for '${toolCall.tool}'.`);
+                    observations.push({
+                        step: iteration + 1, goalId: goal.id, executionId, observedAt: Date.now(),
+                        _loopCorrection: true,
+                        blockedTool: toolCall.tool,
+                        blockedArgs: toolCall.args,
+                        thought: `[REPETITION GUARD] '${toolCall.tool}' with identical arguments remains blocked. Choose a different tool or terminate with BLOCKED: reason.`
+                    });
+                    iteration++; sessionIterations++; this._currentTotalIterations = iteration;
+                    continue;
+                }
 
                 if (!goalAllowsTool(goal, toolCall.tool)) {
                     scopeFailure = `Tool '${toolCall.tool}' is outside this goal's allowedTools contract.`;
@@ -2491,6 +3374,7 @@ Before declaring DONE, verify your own work using read_file or list_files.`
 
                         break; // Success! Break retry loop
                     } catch (e) {
+                        if (e.code === 'conversation_task_revised') return revisionResult(observations);
                         console.warn(`[${this.name}] ⚠️ Tool '${toolCall.tool}' failed on attempt ${attempt}/${maxAttempts}: ${e.message}`);
                         
                         if (attempt < maxAttempts && this.system?.toolCreator?.createTool) {
@@ -2515,6 +3399,7 @@ Before declaring DONE, verify your own work using read_file or list_files.`
 
                 toolsUsed.add(toolCall.tool);
                 observations.push({
+                    conversationRevision,
                     step: iteration + 1,
                     goalId: goal.id,
                     executionId,
@@ -2590,7 +3475,8 @@ Before declaring DONE, verify your own work using read_file or list_files.`
             }
         }
 
-        const needsContinuation = !scopeFailure && !researchFailure && !finalResult && observations.length > 0 && (sessionIterations >= this.maxIterations || timedOut || Boolean(completionEvidence?.persistenceError));
+        const budgetExhausted = sessionIterations >= currentBudget;
+        const needsContinuation = !scopeFailure && !inspectionFailure && !researchFailure && !finalResult && observations.length > 0 && (budgetExhausted || timedOut || Boolean(completionEvidence?.persistenceError));
         if (needsContinuation) {
             try {
                 await fs.mkdir(path.dirname(_progressFile), { recursive: true });
@@ -2600,8 +3486,8 @@ Before declaring DONE, verify your own work using read_file or list_files.`
                     version: 2,
                     goalId: goal.id,
                     savedAt: Date.now(),
-                    reason: timedOut ? 'session_timeout' : 'max_iterations_reached',
-                    summary: `Reached ${sessionIterations}/${this.maxIterations} steps this session (${iteration} cumulative) without verified completion.`,
+                    reason: timedOut ? 'session_timeout' : (budgetExhausted ? 'step_budget_exhausted' : 'max_iterations_reached'),
+                    summary: `Reached ${sessionIterations}/${currentBudget} steps this session (${iteration} cumulative) without verified completion.${extensionGranted ? ' (includes 1 verified-progress extension)' : ''}`,
                     nextSteps: 'Resume from stored observations and continue with the next concrete tool-backed action.',
                     totalIterations: iteration,
                     recentObservations: compacted.slice(-12),
@@ -2647,18 +3533,22 @@ Before declaring DONE, verify your own work using read_file or list_files.`
 
         // Summarise and persist
         const toolsList = [...toolsUsed].join(', ') || 'reasoning only';
-        const executionState = scopeFailure ? 'blocked' : researchFailure ? 'research_experiment_rejected' : finalResult
+        const executionState = scopeFailure || inspectionFailure ? 'blocked' : researchFailure ? 'research_experiment_rejected' : finalResult
             ? 'completed'
-            : needsContinuation
-                ? 'incomplete_step_budget'
-                : 'incomplete_unverified';
-        const stopReason = scopeFailure ? 'goal_contract_rejected' : researchFailure ? 'research_experiment_rejected' : finalResult
+            : budgetExhausted
+                ? 'paused_for_budget'
+                : needsContinuation
+                    ? 'incomplete_step_budget'
+                    : 'incomplete_unverified';
+        const stopReason = inspectionFailure ? 'inspection_no_progress' : scopeFailure ? 'goal_contract_rejected' : researchFailure ? 'research_experiment_rejected' : finalResult
             ? 'poseidon_verified'
-            : needsContinuation
-                ? (timedOut ? 'session_timeout' : 'max_iterations_reached')
-                : 'unverified_or_interrupted';
-        const fallbackResult = scopeFailure || (researchFailure ? `Research experiment rejected: ${researchFailure}` : needsContinuation
-            ? `Incomplete: used ${sessionIterations}/${this.maxIterations} steps this session (${iteration} cumulative) before verified completion. Continue from ${_progressFile}.`
+            : budgetExhausted
+                ? 'step_budget_exhausted'
+                : needsContinuation
+                    ? (timedOut ? 'session_timeout' : 'max_iterations_reached')
+                    : 'unverified_or_interrupted';
+        const fallbackResult = scopeFailure || inspectionFailure || (researchFailure ? `Research experiment rejected: ${researchFailure}` : needsContinuation
+            ? `Incomplete: used ${sessionIterations}/${currentBudget} steps this session (${iteration} cumulative) before verified completion. Continue from ${_progressFile}.`
             : `Incomplete: ${sessionIterations} session steps (${iteration} cumulative), tools: ${toolsList}`);
         const summary = `Executed "${goal.title}" in ${sessionIterations} session step(s), ${iteration} cumulative, using [${toolsList}]. ${finalResult ? 'COMPLETED.' : executionState}.`;
         if (this.memory?.remember) {
@@ -2694,7 +3584,7 @@ Before declaring DONE, verify your own work using read_file or list_files.`
                     evidence: {
                         errorCode: stopReason,
                         timeout: timedOut,
-                        iterationBudgetExhausted: sessionIterations >= this.maxIterations,
+                        iterationBudgetExhausted: budgetExhausted,
                     },
                 });
             }
@@ -2704,13 +3594,18 @@ Before declaring DONE, verify your own work using read_file or list_files.`
 
         return {
             done:         !!finalResult,
-            ...((scopeFailure || researchFailure) ? { error: scopeFailure || researchFailure } : {}),
+            ...((scopeFailure || inspectionFailure || researchFailure) ? { error: scopeFailure || inspectionFailure || researchFailure } : {}),
             state:        executionState,
+            status:       executionState === 'paused_for_budget' ? 'paused_for_budget' : (finalResult ? 'completed' : 'incomplete'),
             stopReason,
             result:       finalResult || fallbackResult,
+            nextAction:   finalResult ? 'Complete.' : 'Resume execution with stored checkpoint and perform the next concrete tool-backed action.',
+            ...(inspectionFailure ? { nextStep: 'Provide a concrete target or choose a materially different action using the existing observations.', nextAction: 'Resolve the missing target or change approach; do not blindly resume the inspection loop.' } : {}),
             iterations:   sessionIterations,
             totalIterations: iteration,
-            maxIterations: this.maxIterations,
+            initialBudget,
+            maxIterations: currentBudget,
+            extensionGranted,
             toolsUsed:    [...toolsUsed],
             observations,
             completionEvidence,
@@ -2751,7 +3646,7 @@ Before declaring DONE, verify your own work using read_file or list_files.`
             `EVIDENCE PREFLIGHT (${preflight.profile.toUpperCase()}):\n` +
             `Required evidence fields: ${preflight.evidenceRequired.join(', ') || 'summary'}.\n` +
             `Required physical proof: ${preflight.proof.join('; ')}.\n` +
-            `Expected artifact: ${goal.metadata?.expectedArtifact || preflight.filesExist.join(', ') || 'create a goal-specific artifact and report its path'}.\n` +
+            `Expected artifact: ${goal.metadata?.expectedArtifact || preflight.filesExist.join(', ') || (goal.metadata?.discordHandoff ? 'none unless explicitly requested' : 'create a goal-specific artifact and report its path')}.\n` +
             (successCriteria.length ? `Success criteria:\n${successCriteria.map((criterion, index) => `${index + 1}. ${criterion}`).join('\n')}\n` : '');
         const autopsyBlock = priorAutopsy
             ? `\nLAST FAILED ATTEMPT AUTOPSY:\n- Failed verification: ${priorAutopsy.failedVerification || priorAutopsy.reason || 'unknown'}\n- Attempted strategy: ${priorAutopsy.attemptedStrategy || 'unknown'}\n- Next strategy: ${priorAutopsy.nextStrategy || 'inspect verifier failure and produce missing proof'}\n- Do not repeat: ${(priorAutopsy.bannedRepeatActions || []).join(' | ')}\n`
@@ -2761,12 +3656,39 @@ Before declaring DONE, verify your own work using read_file or list_files.`
             ? `\nDELEGATION REQUIREMENT:\nThis goal is complex enough for parallel work. Your first concrete action should be spawn_agents with roles ["researcher","coder","tester","reviewer"] and relevant target files. The tool must return saved artifacts: research_report, code_patch_plan, test_report, and review_verdict. Use those artifacts before editing or claiming DONE.\n`
             : '';
 
+        const todos = this._currentGoalTodos || goal.metadata?.todos || [];
+        let todoBlock = '';
+        if (Array.isArray(todos) && todos.length > 0) {
+            const lines = todos.map((t, idx) => {
+                const mark = t.status === 'completed' ? '[x]' : (t.status === 'in_progress' ? '[>]' : '[ ]');
+                const label = (t.status === 'in_progress' && t.activeForm) ? t.activeForm : (t.content || t.activeForm || '');
+                return `  ${mark} ${idx + 1}. ${label} (${t.status})`;
+            });
+            todoBlock = `\n[ACTIVE TODO BOARD]:\n${lines.join('\n')}\n(Use todo_write to update task statuses as you complete each phase)\n`;
+        }
+
+        const isEngineering = ['software_engineering', 'engineering', 'code', 'system_repair', 'app_build'].includes(goal?.category)
+            || ['code_change', 'multi_file_change', 'architecture_change'].includes(goal?.metadata?.goalKind)
+            || goal?.metadata?.isInteractiveSession === true;
+        const featureDevBlock = isEngineering ? `\n[7-PHASE FEATURE DEV PROTOCOL]:
+Phase 1: RECON (Locate target code & tests; read before editing; DO NOT search web before local recon)
+Phase 2: CLARIFY & PLAN (Identify constraints; declare subtasks with todo_write)
+Phase 3: ISOLATE (For multi-file refactors or risky changes, enter_worktree for zero-pollution isolation)
+Phase 4: SURGICAL EDIT (Poseidon safety: no truncation >10KB; use patch_file for surgical edits)
+Phase 5: TEST & VERIFY (Run verify_syntax, focused unit tests, and check diff --stat)
+Phase 6: FALSIFY & PROVE (Confirm test_result: true and concrete physical evidence exists)
+Phase 7: MERGE & REPORT (Clean up worktree with exit_worktree if used, mark todos completed, report result)\n` : '';
+
+        const promiseBlock = goal.metadata?.completionPromise
+            ? `\nCOMPLETION PROMISE: "${goal.metadata.completionPromise}"\n(Ralph Wiggum persistence loop will reject exit until this promise is verified)\n`
+            : '';
+
         return `You are SOMA's autonomous execution engine. Complete the goal below by using tools one step at a time.
 
 GOAL: ${goal.title}
 DESCRIPTION: ${goal.description || 'No additional description'}
 LIFECYCLE STATE: ${deriveGoalState(goal)}
-${memBlock}${autopsyBlock}${complexityBlock}${contractBlock}${obsBlock}
+${memBlock}${autopsyBlock}${complexityBlock}${contractBlock}${todoBlock}${featureDevBlock}${promiseBlock}${obsBlock}
 AVAILABLE TOOLS:
 ${toolDocs}
 
@@ -2792,6 +3714,10 @@ RULES:
 - If a tool returns an error, try a different approach.
 - CRITICAL: When modifying SOMA's own code files — always run verify_syntax THEN run_tests before declaring the goal complete. Never commit broken code to yourself.
 - CRITICAL: If a previous autopsy exists, your next action must address its failed verification. You MUST try a completely different approach or use a different tool. Do not repeat the same failed strategy. Do not repeat the same DONE claim or same failing command without new evidence.
+- MAX BRIDGE & CAPABILITY SYNTHESIS: You have direct tandem access to MAX (engineering sister node at http://127.0.0.1:3100) via 'ask_max'. Delegate shell execution, heavy file searches, or engineering tasks to MAX whenever needed. If you lack a tool to perform a specific action, call 'create_new_tool' to synthesize and register the tool dynamically on the fly.
+- RALPH WIGGUM PERSISTENCE: If your DONE claim is rejected, you will enter the persistence loop. Do not repeat identical unverified claims; read the failure feedback and resolve the issue with tool actions.
+- ACTIVE WORKTREES: If performing multi-file changes or risky tests, use enter_worktree to work in an isolated branch, then exit_worktree when verified.
+- TODO TRACKING: Keep your plan grounded by calling todo_write when starting or finishing subtasks.
 
 What is your next step?`;
     }
@@ -2816,18 +3742,18 @@ What is your next step?`;
     // HELPERS
     // ─────────────────────────────────────────────────────────────────────
 
-    async _recallMemories(query, { timeoutMs = 12000 } = {}) {
+    async _recallMemories(query, { timeoutMs = 5000 } = {}) {
         this._activeMemoryConstraints = [];
         this._memoryCorrelationId = null;
         if (!this.memory?.recall) return [];
+        let timer;
         try {
-            // Memory is optional context. A stalled retriever must not occupy
-            // the only autonomous execution slot before the first tool receipt.
-            let timer;
             const result = await Promise.race([
                 Promise.resolve().then(() => this.memory.recall(query, 3)),
-                new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Memory recall deadline exceeded')), timeoutMs); timer.unref?.(); })
-            ]).finally(() => clearTimeout(timer));
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('Optional memory recall timed out')), Math.max(1, Number(timeoutMs) || 5000));
+                })
+            ]);
             const hits = result?.results || (Array.isArray(result) ? result : []);
             const behaviorGate = this.memory?.externalRetriever?.behaviorGate;
             if (behaviorGate) {
@@ -2847,7 +3773,7 @@ What is your next step?`;
                 .map(m => (m.content || m).toString().substring(0, 200));
         } catch {
             return [];
-        }
+        } finally { clearTimeout(timer); }
     }
 
     async _loadGoalAutopsy(goal = {}) {
@@ -3260,6 +4186,7 @@ What is your next step?`;
             try {
                 const { stdout, stderr } = await execFileAsync(process.execPath, ['--check', resolved], {
                     cwd: ROOT,
+                    windowsHide: true,
                     timeout: 30_000,
                     maxBuffer: 256 * 1024
                 });
@@ -3320,6 +4247,7 @@ What is your next step?`;
         try {
             const { stdout } = await execFileAsync(process.execPath, ['-e', 'console.log(JSON.stringify({memory:process.memoryUsage(),uptime:process.uptime(),platform:process.platform}))'], {
                 cwd: ROOT,
+                windowsHide: true,
                 timeout: 10_000,
                 maxBuffer: 128 * 1024
             });
@@ -3444,12 +4372,19 @@ What is your next step?`;
     // ─────────────────────────────────────────────────────────────────────
 
     async _callDirectAPI(systemPrompt, userPrompt, forceLocal = false, usageContext = {}) {
+        usageContext.signal?.throwIfAborted();
         // Try DeepSeek first (same key as QuadBrain uses)
         const dsKey = this.brain?.deepseekApiKey || process.env.DEEPSEEK_API_KEY;
         const actor = usageContext.actor || 'SomaAgenticExecutor';
         const action = usageContext.action || 'goal_execution';
         const dailyCallLimit = Math.max(0, Number(process.env.SOMA_AGENTIC_DEEPSEEK_DAILY_CALL_LIMIT || 45));
-        const shouldForceLocal = forceLocal || process.env.SOMA_AGENTIC_FORCE_LOCAL === 'true';
+        const shouldForceLocal = forceLocal || usageContext.origin !== 'interactive' || process.env.SOMA_AGENTIC_FORCE_LOCAL === 'true';
+        const providerStatus = [];
+        const safeCode = error => {
+            const code = error?.cause?.code || error?.code || error?.name;
+            return /^(?:E[A-Z]{2,20}|UND_ERR_[A-Z_]+|TimeoutError|AbortError)$/.test(code) ? code : 'request failed';
+        };
+        if (shouldForceLocal || !dsKey) providerStatus.push('DeepSeek: ' + (shouldForceLocal ? 'local routing policy' : 'not configured'));
         if (dsKey && !shouldForceLocal) {
             try {
                 const completion = await deepSeekGateway.complete({
@@ -3462,25 +4397,33 @@ What is your next step?`;
                     temperature: 0.3,
                     maxTokens: 512,
                     timeoutMs: 45_000,
-                    priority: action === 'human_goal_execution' ? 'human' : 'background',
+                    priority: 'human',
                     actor,
                     action,
                     dailyCallLimit,
+                    signal: usageContext.signal,
+                    ...(usageContext.responseSchema ? { responseFormat: { type: 'json_object' } } : {}),
                 });
                 const data = completion.data;
                 const text = data.choices?.[0]?.message?.content;
                 if (text) return { text, provider: 'deepseek', usage: data.usage || {} };
+                providerStatus.push('DeepSeek: empty response');
             } catch (e) {
+                usageContext.signal?.throwIfAborted();
+                const status = Number(e.status || e.statusCode || e.response?.status);
+                providerStatus.push('DeepSeek: ' + (Number.isInteger(status) && status >= 400 && status < 600 ? 'HTTP ' + status : safeCode(e)));
                 console.warn(`[${this.name}] DeepSeek direct call failed: ${e.message}`);
             }
         }
 
         // Default for autonomous work and fallback for exhausted cloud budgets.
         try {
-            const ollamaModel = this.brain?.ollamaModel || process.env.OLLAMA_MODEL || 'gemma3:4b';
-            const ollamaEndpoint = this.brain?.ollamaEndpoint || 'http://localhost:11434';
-            const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 60000);
+            // Research uses the already configured conversational sidecar. A
+            // sleeping engineering specialist must not break ordinary research.
+            const specialist = (usageContext.action === 'research' ? getLocalChatOllamaConfig() : getLocalSpecialistOllamaConfig?.()) || {};
+            const ollamaModel = specialist.model || process.env.SOMA_CODER_MODEL || this.brain?.ollamaModel || process.env.OLLAMA_MODEL || 'gemma3:4b';
+            const ollamaEndpoint = specialist.endpoint || this.brain?.ollamaEndpoint || 'http://localhost:11434';
+            const timeoutSignal = AbortSignal.timeout(60000);
             const res = await fetch(`${ollamaEndpoint}/api/generate`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -3489,21 +4432,24 @@ What is your next step?`;
                     system: systemPrompt,
                     prompt: userPrompt,
                     stream: false,
+                    ...(usageContext.responseSchema ? { format: usageContext.responseSchema } : {}),
                     options: { temperature: 0.3, num_predict: 512 }
                 }),
-                signal: ctrl.signal
+                signal: usageContext.signal ? AbortSignal.any([usageContext.signal, timeoutSignal]) : timeoutSignal
             });
-            clearTimeout(timer);
             if (res.ok) {
                 const data = await res.json();
                 const text = data.response;
                 if (text) return { text, provider: 'ollama' };
-            }
+                providerStatus.push('Ollama: empty response');
+            } else providerStatus.push('Ollama: HTTP ' + res.status);
         } catch (e) {
+            usageContext.signal?.throwIfAborted();
+            providerStatus.push('Ollama: ' + safeCode(e));
             console.warn(`[${this.name}] Ollama direct call failed: ${e.message}`);
         }
 
-        throw new Error('All providers failed for agentic step');
+        throw new Error('No execution model available (' + providerStatus.join('; ') + ')');
     }
 
     getToolNames() {

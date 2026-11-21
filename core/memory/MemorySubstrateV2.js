@@ -15,6 +15,8 @@ function boolEnv(name, fallback = false) {
  * never silently replaced.
  */
 export class MemorySubstrateV2 {
+  #authorizedReleaseId = null;
+
   constructor({
     sourceDbPath = path.resolve('SOMA/soma-memory.db'),
     indexDbPath = path.resolve('SOMA/memory-semantic.sqlite'),
@@ -25,16 +27,24 @@ export class MemorySubstrateV2 {
     forceAuthority = boolEnv('SOMA_MEMORY_V2_AUTHORITY', false),
     shadowSampleRate = Number(process.env.SOMA_MEMORY_V2_SHADOW_SAMPLE_RATE || 0),
     minimumPromotionFixtures = Number(process.env.SOMA_MEMORY_V2_MIN_FIXTURES || 8),
-    minimumPromotionCoverage = Number(process.env.SOMA_MEMORY_V2_MIN_COVERAGE || 0.95)
+    minimumPromotionCoverage = Number(process.env.SOMA_MEMORY_V2_MIN_COVERAGE || 0.95),
+    promotionVerifier = null
   } = {}) {
     this.sourceDbPath = sourceDbPath;
     this.indexDbPath = indexDbPath;
     this.logger = logger;
-    this.forceAuthority = forceAuthority;
+    this.authorityOverrideRequested = forceAuthority === true;
+    Object.defineProperty(this, 'promotionVerifier', { value: promotionVerifier });
     this.shadowSampleRate = Math.max(0, Math.min(1, shadowSampleRate));
-    this.minimumPromotionFixtures = Math.max(1, minimumPromotionFixtures);
-    this.minimumPromotionCoverage = Math.max(0, Math.min(1, minimumPromotionCoverage));
-    this.index = new SemanticMemoryIndex({ indexDbPath, dbPath: indexDbPath, encoderModel, encoderVersion, embed, logger });
+    if (!Number.isSafeInteger(minimumPromotionFixtures) || minimumPromotionFixtures < 1) throw new Error('Invalid minimum promotion fixture count');
+    if (!Number.isFinite(minimumPromotionCoverage) || minimumPromotionCoverage < 0.95 || minimumPromotionCoverage > 1) {
+      throw new Error('Promotion coverage must be between 0.95 and 1');
+    }
+    Object.defineProperties(this, {
+      minimumPromotionFixtures: { value: minimumPromotionFixtures },
+      minimumPromotionCoverage: { value: minimumPromotionCoverage }
+    });
+    this.index = new SemanticMemoryIndex({ indexDbPath, dbPath: indexDbPath, sourceDbPath, encoderModel, encoderVersion, embed, logger });
     this.behaviorGate = null;
     this.canonical = null;
     this.lastRecall = null;
@@ -51,15 +61,15 @@ export class MemorySubstrateV2 {
   }
 
   isAuthoritative() {
-    if (this.forceAuthority) return true;
     const activeReleaseId = Number(this.index.getMeta('active_release_id')?.value || 0);
     const release = activeReleaseId ? this.index.releaseById(activeReleaseId) : null;
-    return release?.status === 'promoted' && release.encoder_id === this.index.encoderId;
+    return activeReleaseId === this.#authorizedReleaseId && release?.status === 'promoted' && release.encoder_id === this.index.encoderId;
   }
 
   async recall(query, topK = 5, options = {}) {
+    if (options.publicScope || options.publicContextOnly) throw new Error('Public recall must use the scoped memory gateway');
     await this.initialize();
-    const authoritative = this.isAuthoritative();
+    const authoritative = this.isAuthoritative() && options.forceShadow !== true;
     const shouldShadow = options.forceShadow === true || Math.random() < this.shadowSampleRate;
     if (!authoritative && !shouldShadow) {
       return { results: [], tier: 'semantic-v2-shadow', authoritative: false, skipped: 'quality_gate_not_promoted' };
@@ -70,9 +80,10 @@ export class MemorySubstrateV2 {
     for (const result of results) {
       this.behaviorGate.record({ correlationId, memoryId: result.id, stage: 'retrieved', evidence: { query, score: result.score, channels: result.channels } });
     }
-    const constraints = this.behaviorGate.deriveConstraints(results);
-    this.lastRecall = { query, resultIds: results.map(row => row.id), latencyMs: Date.now() - started, authoritative, correlationId, constraints };
-    return { results, tier: 'semantic-v2', authoritative, shadow: !authoritative, correlationId, constraints, latency: Date.now() - started };
+    const constraints = authoritative ? this.behaviorGate.deriveConstraints(results) : [];
+    this.lastRecall = { resultIds: results.map(row => row.id), latencyMs: Date.now() - started, authoritative, correlationId, constraints };
+    return { results, tier: 'semantic-v2', authoritative, shadow: !authoritative, correlationId, constraints,
+      evidenceAssessment: this.behaviorGate.assessEvidence(results), latency: Date.now() - started };
   }
 
   async search(query, options = {}) {
@@ -99,15 +110,26 @@ export class MemorySubstrateV2 {
     return this.index.indexRecord(record, { goldLocked: true, actor: 'canonical_consolidator' });
   }
 
-  promote({ evaluation, comparison = null, reason = 'retrieval quality gate passed' } = {}) {
+  promote({ verification, reason = 'reviewed retrieval verification passed' } = {}) {
+    if (!this.promotionVerifier) throw new Error('Trusted promotion verifier is not configured');
+    const { evaluation, comparison, coverage } = this.promotionVerifier.validate(verification, this);
     if (!evaluation?.passed) throw new Error('Cannot promote semantic memory: candidate evaluation did not pass');
-    if (comparison && !comparison.passed) throw new Error('Cannot promote semantic memory: candidate did not beat baseline');
+    if (!comparison?.passed) throw new Error('Cannot promote semantic memory: candidate did not beat baseline');
     const health = this.promotionHealth(evaluation);
     if (!health.eligible) {
       throw new Error(`Cannot promote semantic memory: ${health.reasons.join('; ')}`);
     }
-    const releaseId = this.index.recordRelease({ status: 'promoted', metrics: { evaluation, comparison }, reason });
-    this.index.setMeta('active_release_id', String(releaseId));
+    if (coverage.currentCoverage < this.minimumPromotionCoverage || coverage.unclassifiedOrStale > 0
+      || Object.keys(coverage.issues).some(key => key !== 'missing_index_document')) {
+      throw new Error('Cannot promote semantic memory: current source/index reconciliation did not pass');
+    }
+    const releaseId = this.index.db.transaction(() => {
+      const id = this.index.recordRelease({ status: 'promoted', metrics: { evaluation, comparison, verificationEventId: verification.eventId }, reason });
+      this.index.setMeta('active_release_id', String(id));
+      return id;
+    })();
+    this.promotionVerifier.consume(verification);
+    this.#authorizedReleaseId = releaseId;
     return { releaseId, authoritative: true };
   }
 
@@ -150,6 +172,7 @@ export class MemorySubstrateV2 {
     return {
       initialized: true,
       authoritative: this.isAuthoritative(),
+      authorityOverrideIgnored: this.authorityOverrideRequested,
       encoderId: this.index.encoderId,
       dimensions: this.index.dimensions,
       counts: this.index.counts(),
@@ -164,6 +187,7 @@ export class MemorySubstrateV2 {
   }
 
   close() {
+    this.#authorizedReleaseId = null;
     this.behaviorGate = null;
     this.canonical = null;
     this.index.close();

@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { repairPath } from './SelfRepairCandidate.js';
 import { normalizeCapabilityContract } from './SelfModificationCapabilityContract.js';
+import { MaxAgentBridge, selectBoundedRepairBridge, refreshClusterWorkerIfNeeded } from './MaxAgentBridge.js';
 
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 
@@ -28,7 +29,25 @@ export class SelfRepairCoordinator {
             ? this.system.goalPlanner?.goals?.get(goal.metadata.recoveryOfGoalId) : goal;
         if (!original) return { success: false, error: 'Recovery source goal is unavailable; original scope cannot be verified' };
         const existing = this.jobs.find(job => job.sourceGoalId === original.id);
-        if (existing) return { success: Boolean(existing.maxGoalId) && existing.status !== 'blocked', maxGoalId: existing.maxGoalId, repair: existing, error: existing.error || null };
+        if (existing) {
+            const isStaleBlock = existing.status === 'blocked' && (/fetch failed|timeout|aborted|undefined/i.test(existing.error || '') || Date.now() - (existing.createdAt || 0) > 600_000);
+            if (!isStaleBlock) {
+                return { success: Boolean(existing.maxGoalId) && existing.status !== 'blocked', maxGoalId: existing.maxGoalId, repair: existing, error: existing.error || null };
+            }
+            existing.status = 'submitting';
+            existing.submissionAttempts = 0;
+            existing.pollFailures = 0;
+            existing.error = null;
+            if (existing.maxGoalId) {
+                existing.previousMaxGoalIds ||= [];
+                existing.previousMaxGoalIds.push(existing.maxGoalId);
+            }
+            existing.maxGoalId = null;
+            existing.bridgeUrl = null;
+            await this.persist();
+            const result = await this.submit(existing);
+            return { success: true, maxGoalId: result.id, repair: { status: existing.status, files: existing.files.map(f => f.path) } };
+        }
         const planId = original.metadata?.researchPlanId;
         let pinnedPlan = null;
         if (planId) {
@@ -54,24 +73,49 @@ export class SelfRepairCoordinator {
         });
         if (pinnedPlan) capabilityContract.testFiles = [...new Set(pinnedPlan.testFiles || [])];
         if (!capabilityContract.testFiles.length) return { success: false, error: 'Repair needs an executable verification contract' };
-        const bridge = this.system.maxBridge || this.system.maxAgentBridge;
-        const availability = await bridge.ensureAvailable({ startIfOffline: true });
-        if (!availability.available) return { success: false, error: availability.error || 'MAX unavailable' };
-        if (availability.health?.boundedRepairProtocol !== 1) return { success: false, error: 'MAX must load bounded repair protocol v1 before accepting repair work' };
+        let bridge;
+        try { bridge = await selectBoundedRepairBridge(this.system.maxBridge || this.system.maxAgentBridge); }
+        catch (error) { return { success: false, error: error.message }; }
         const job = { sourceGoalId: original.id, asiCycleId: original.metadata?.asiCycleId || null,
             requestId: `soma-bounded-repair:${original.id}`, files, capabilityContract, status: 'submitting', createdAt: Date.now(),
-            title: `Propose verified repair for SOMA: ${String(original.title).slice(0, 120)}`, description: context.slice(0, 16000) };
+            title: `Propose verified repair for SOMA: ${String(original.title).slice(0, 120)}`, description: context.slice(0, 16000),
+            bridgeUrl: bridge.maxUrl || bridge._activeUrl || null };
         this.jobs.push(job); await this.persist();
-        const result = await this.submit(job);
+        const result = await this.submit(job, bridge);
         return { success: true, maxGoalId: result.id, repair: { status: job.status, files: files.map(file => file.path) } };
     }
 
-    async submit(job) {
+    async bridgeForJob(job) {
+        const base = this.system.maxBridge || this.system.maxAgentBridge;
+        if (job.bridgeUrl) {
+            const pinned = new MaxAgentBridge({ maxUrl: job.bridgeUrl, fallbackUrl: job.bridgeUrl,
+                maxPath: base?.maxPath, apiKey: base?.apiKey, logger: base?.logger, ledgerPath: base?.ledgerPath });
+            await selectBoundedRepairBridge(pinned);
+            return pinned;
+        }
+        // Legacy jobs have no endpoint receipt. Poll their original bridge;
+        // capability selection applies before any new submission.
+        if (job.maxGoalId) return base;
+        const selected = await selectBoundedRepairBridge(base);
+        job.bridgeUrl = selected.maxUrl || selected._activeUrl || null;
+        return selected;
+    }
+
+    async submit(job, selectedBridge = null) {
         job.submissionAttempts = (job.submissionAttempts || 0) + 1;
         await this.persist();
-        const result = await (this.system.maxBridge || this.system.maxAgentBridge).injectGoal(job.title, {
+        const bridge = selectedBridge || await this.bridgeForJob(job);
+        const configuredRoute = process.env.SOMA_RESEARCH_PROPOSAL_ROUTE;
+        if (configuredRoute === 'cluster') await refreshClusterWorkerIfNeeded(bridge, 'cluster');
+        const result = await bridge.injectGoal(job.title, {
             description: job.description, priority: .95, requestId: job.requestId, readOnly: true,
-            repairContract: { schemaVersion: 1, workspace: this.root, sourceGoalId: job.sourceGoalId, files: job.files },
+            repairContract: {
+                schemaVersion: 1,
+                workspace: this.root,
+                sourceGoalId: job.sourceGoalId,
+                files: job.files,
+                ...(configuredRoute === 'cluster' ? { proposalRoute: 'cluster' } : {}),
+            },
         });
         job.maxGoalId = result.id; job.status = 'queued'; await this.persist();
         return result;
@@ -79,6 +123,8 @@ export class SelfRepairCoordinator {
 
     async tick() {
         if (this.busy || this.system.selfRepairDeployment?.pendingShutdown || this.system.agenticExecutor?._currentGoalId) return;
+        const bridge = this.system.maxBridge || this.system.maxAgentBridge;
+        if (!bridge) return;
         this.busy = true;
         try {
             for (const job of this.jobs.filter(job => job.status === 'submitting')) {
@@ -87,13 +133,15 @@ export class SelfRepairCoordinator {
                     else await this.submit(job);
                 } catch (error) { job.error = error.message; await this.persist(); }
             }
-            for (const job of this.jobs.filter(job => ['queued', 'reviewing'].includes(job.status))) {
+            for (const job of this.jobs.filter(job => ['queued', 'reviewing', 'waiting_retry', 'correcting'].includes(job.status))) {
                 try {
+                if (job.status === 'waiting_retry' && Number(job.nextRetryAt || 0) > Date.now()) continue;
                 // Reconcile the exact durable promotion after a restart or lost reply.
                 const promotion = this.system.selfModificationGovernance.records.find(record => record.goalId === job.sourceGoalId &&
                     (record.id === job.promotionId || (job.status === 'reviewing' && Date.parse(record.promotedAt) >= job.createdAt)));
                 if (promotion) { job.status = 'promoted'; await this.persist(); continue; }
-                const result = await (this.system.maxBridge || this.system.maxAgentBridge).getGoal(job.maxGoalId);
+                const repairBridge = await this.bridgeForJob(job);
+                const result = await repairBridge.getGoal(job.maxGoalId);
                 if (['failed', 'cancelled'].includes(result?.status)) { job.status = 'blocked'; job.error = result.outcome?.lastError || 'MAX repair failed'; await this.persist(); continue; }
                 if (result?.status !== 'done') continue;
                 if (result.outcome?.state !== 'proposal_only' || result.outcome?.sourceGoalId !== job.sourceGoalId) throw new Error('MAX repair receipt identity/state mismatch');
@@ -107,13 +155,45 @@ export class SelfRepairCoordinator {
                 const proposal = await this.system.selfModPipeline.propose(patch.files[0].path, result.outcome.summary,
                     'max_repair', { patch, sourceHashes: Object.fromEntries(job.files.map(file => [file.path, file.sourceHash])),
                         goalId: job.sourceGoalId, asiCycleId: job.asiCycleId, capabilityContract: job.capabilityContract });
-                job.status = proposal.implemented ? 'promoted' : 'blocked';
+                job.reviewAttempts = Number(job.reviewAttempts || 0) + 1;
+                job.reviewHistory ||= [];
+                job.reviewHistory.push({ at: new Date().toISOString(), state: proposal.state || null,
+                    implemented: proposal.implemented === true, reason: proposal.reason || null,
+                    failureStage: proposal.entry?.failureStage || null });
                 job.promotionId = proposal.entry?.promotion?.id || null;
                 job.error = proposal.reason || null;
+                if (proposal.implemented) {
+                    job.status = 'promoted';
+                } else if (/fetch failed|timeout|timed out|aborted|ECONNREFUSED|ENOTFOUND/i.test(String(proposal.reason || ''))
+                    && job.reviewAttempts < 3) {
+                    job.status = 'waiting_retry';
+                    job.nextRetryAt = Date.now() + Math.min(120_000, 15_000 * job.reviewAttempts);
+                } else if (job.correctionAttempts !== 1 && proposal.entry?.failureStage === 'isolated_validation'
+                    && typeof repairBridge.injectGoal === 'function') {
+                    const feedback = String(proposal.entry?.validationFailure?.output || proposal.reason || 'Candidate failed isolated validation').slice(0, 6000);
+                    const correction = await repairBridge.injectGoal(job.title || `Correct SOMA repair ${job.sourceGoalId}`, {
+                        description: `${job.description || ''}\n\nCORRECT THE FAILED CANDIDATE WITHIN THE ORIGINAL HASH-PINNED SCOPE.\nFailure: ${feedback}`.slice(0, 16000),
+                        priority: .95, requestId: `${job.requestId || `soma-bounded-repair:${job.sourceGoalId}`}:correction:1`, readOnly: true,
+                        repairContract: { schemaVersion: 1, workspace: this.root, sourceGoalId: job.sourceGoalId,
+                            files: job.files, testFiles: job.capabilityContract?.testFiles || [] },
+                    });
+                    job.correctionAttempts = 1;
+                    job.maxGoalId = correction.id;
+                    job.status = 'correcting';
+                } else {
+                    job.status = 'blocked';
+                }
                 await this.persist();
                 break;
                 } catch (error) {
-                    job.status = 'blocked'; job.error = error.message;
+                    const isTransient = /fetch failed|timeout|aborted|ECONNREFUSED|ENOTFOUND/i.test(error.message);
+                    job.pollFailures = (job.pollFailures || 0) + 1;
+                    if (!isTransient || job.pollFailures >= 5) {
+                        job.status = 'blocked';
+                        job.error = error.message;
+                    } else {
+                        job.error = `Transient: ${error.message} (attempt ${job.pollFailures}/5)`;
+                    }
                     await this.persist();
                 }
             }

@@ -19,7 +19,9 @@ const require = createRequire(import.meta.url);
 const { writeMonologue } = require('../core/InternalMonologue.cjs');
 
 const SOMA_DIR = path.resolve(process.cwd());
-const DB_PATH = path.join(SOMA_DIR, 'soma-memory.db');
+const DB_PATH = fs.existsSync(path.join(SOMA_DIR, 'SOMA', 'soma-memory.db'))
+    ? path.join(SOMA_DIR, 'SOMA', 'soma-memory.db')
+    : path.join(SOMA_DIR, 'soma-memory.db');
 const TRAITS_PATH = path.join(SOMA_DIR, '.soma', 'soma-personality-traits.json');
 const HTML_JOURNAL = path.join(SOMA_DIR, 'DREAM_JOURNAL.html');
 const JSON_JOURNAL = path.join(SOMA_DIR, 'SOMA', 'dream-journal.json');
@@ -91,6 +93,15 @@ export class DreamConsolidationDaemon extends BaseDaemon {
 
         // Append to JSON Journal for Command Bridge
         this._updateJsonJournal(dream.dreamText, dream.echo, memories.length);
+
+        // Closed-Loop Experience Distillation: compile verified execution experiences into training datasets
+        try {
+            const { autonomousTrainingOrchestrator } = await import('../core/training/AutonomousTrainingOrchestrator.js');
+            await autonomousTrainingOrchestrator.processExperiences();
+            await autonomousTrainingOrchestrator.maybeTriggerTraining();
+        } catch (trainErr) {
+            this.logger.warn(`[DreamConsolidation] Autonomous training distillation notice: ${trainErr.message}`);
+        }
 
         writeMonologue(`Consolidation dream complete. Adjusted personality profile (Directness: ${dream.traits.directness}, Creativity: ${dream.traits.creativity}, Warmth: ${dream.traits.warmth}). Evolved dominant belief: "${dream.traits.dominant_belief}".`, 'DreamConsolidation');
         this.lastConsolidationTime = Date.now();

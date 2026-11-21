@@ -69,40 +69,18 @@ const generateFallbackAnalysis = (data) => {
 
     const momentumPct = (currentMomentum / currentClose) * 1000; // Normalized momentum scale
 
-    // Generator Helper with Organic Inertia
-    const generateScenario = (volMod, momMult, driftBiasPct) => {
-        const path = [];
-        let simPrice = currentClose;
-        let m = currentMomentum;
-
-        // Base volatility derived from recent history
-        const localVol = avgVolatility * volMod;
-
-        for (let i = 0; i < 20; i++) {
-            const noise = (Math.random() - 0.5) * localVol;
-            const drift = currentClose * (driftBiasPct / 100);
-            const targetM = (currentMomentum * momMult) + drift;
-            m = (m * 0.85) + (targetM * 0.15) + (noise * 0.1);
-            simPrice += m + noise;
-            path.push(simPrice);
-        }
-        return path;
-    };
-
-    const predictions = [
-        { type: 'SAFE', data: generateScenario(0.5, 0.2, 0) },
-        { type: 'BREAKOUT', data: generateScenario(2.5, 1.5, Math.abs(momentumPct) * 0.2 + 0.1) },
-        { type: 'DROP', data: generateScenario(3.0, 1.5, -Math.abs(momentumPct) * 0.2 - 0.1) },
-        { type: 'AVERAGE', data: generateScenario(1.0, 1.0, 0) }
-    ];
+    // Never fabricate Math.random() future price prediction curves when live forecaster output is absent;
+    // rely strictly on real price-derived momentum, volatility, and atmosphere diagnostics below.
+    const predictions = [];
 
     // Asset-Agnostic Cyberpunk Heuristics
-    if (changePct > 0.3) return { atmosphere: "SURGE", poeticState: "Vertical acceleration detected; gravity is forgotten.", predictions };
-    if (changePct < -0.3) return { atmosphere: "CASCADE", poeticState: "Structure failing; the floor dissolves into the void.", predictions };
-    if (volatilityPct > 0.05) return { atmosphere: "TURBULENCE", poeticState: "Static noise overwhelms the signal clarity.", predictions };
-    if (Math.abs(changePct) < 0.02) return { atmosphere: "STASIS", poeticState: "The horizon is flat and waiting for a pulse.", predictions };
+    const metrics = { momentumPct: Number(momentumPct.toFixed(4)) };
+    if (changePct > 0.3) return { atmosphere: "SURGE", poeticState: "Vertical acceleration detected; gravity is forgotten.", predictions, ...metrics };
+    if (changePct < -0.3) return { atmosphere: "CASCADE", poeticState: "Structure failing; the floor dissolves into the void.", predictions, ...metrics };
+    if (volatilityPct > 0.05) return { atmosphere: "TURBULENCE", poeticState: "Static noise overwhelms the signal clarity.", predictions, ...metrics };
+    if (Math.abs(changePct) < 0.02) return { atmosphere: "STASIS", poeticState: "The horizon is flat and waiting for a pulse.", predictions, ...metrics };
 
-    return { atmosphere: "DRIFT", poeticState: "Winds shifting slowly across the digital plains.", predictions };
+    return { atmosphere: "DRIFT", poeticState: "Winds shifting slowly across the digital plains.", predictions, ...metrics };
 };
 
 // --- PARTICLE SYSTEM ---
@@ -370,7 +348,7 @@ export default function CustomMarketView({ selectedSymbol, data: externalData, d
                 const mergedAnalysis = {
                     ...localAnalysis,
                     ...result,
-                    predictions: result.predictions?.length ? result.predictions : localAnalysis.predictions
+                    predictions: Array.isArray(result.predictions) ? result.predictions : []
                 };
                 setAnalysis(mergedAnalysis);
                 onInterpretAnalysis?.({

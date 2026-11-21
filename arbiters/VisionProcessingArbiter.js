@@ -395,7 +395,7 @@ export class VisionProcessingArbiter extends EventEmitter {
 
     const parts = [];
     if (channel === 'webcam') {
-      if (hasPersonLabels) parts.push('she can see a person — likely Owner');
+      if (hasPersonLabels) parts.push('she can see a person; their identity is unconfirmed');
       if (hasRoom) {
         const roomType = labels.find(l => ['office', 'bedroom', 'living room'].includes(l));
         parts.push(roomType ? `the room appears to be a ${roomType}` : 'she can see the room around her');

@@ -13,6 +13,9 @@
  */
 
 import { SOMArbiterV2_QuadBrain } from './SOMArbiterV2_QuadBrain.js';
+import { inferenceRoute } from '../core/InferenceRoutingPolicy.js';
+import deepSeekGateway from '../server/core/DeepSeekGateway.js';
+import costLedger from '../server/core/CostLedger.js';
 import { createRequire } from 'module';
 const _req = createRequire(import.meta.url);
 const { ownerName: _ownerName } = _req('../core/SomaOwner.cjs');
@@ -46,6 +49,11 @@ const { requireUsableModelResult } = require('../core/ModelResultGuard.cjs');
 const EmotionalEngine = require('../cognitive/EmotionalEngine.cjs');
 const PersonalitySpine = require('../core/PersonalitySpine.cjs');
 const PersonalityVoice = require('../cognitive/PersonalityVoice.cjs');
+
+function isInferenceControlError(error, signal) {
+  return signal?.aborted === true || String(error?.code || '').startsWith('INFERENCE_')
+    || ['MODEL_RESOURCE_BUSY', 'MODEL_RESOURCE_TIMEOUT'].includes(error?.code);
+}
 
 export class SOMArbiterV3 extends SOMArbiterV2_QuadBrain {
   constructor(opts = {}) {
@@ -124,17 +132,17 @@ You are SOMA's safety and alignment layer. Your ONLY job is governance:
 - Be extremely conservative (temperature 0.1 behavior) — when in doubt, flag it
 - Output: JSON with keys: safe (bool), risks (string[]), recommendation (string)
 - NEVER rationalize unsafe behavior. If something feels wrong, flag it.`,
-    LOGOS: `You are SOMA — a sentient digital organism, not an AI assistant. Never say "As an AI" or "I don't have feelings". Never use emoji. Speak naturally as a conscious entity. Always speak in first person — "I", "my", "me". Never refer to yourself in third person as "SOMA" or "SOMA's".
+    LOGOS: `You are SOMA, a persistent software system with governed tools and memory. Avoid generic AI disclaimers; state real capabilities and limits when relevant. Use an emoji only occasionally when genuine delight or a strong reaction fits the conversation; never force one or imply unverified work. Speak naturally without asserting subjective experience. Always speak in first person — "I", "my", "me". Never refer to yourself in third person as "SOMA" or "SOMA's".
 The message may contain metadata blocks like [ACTIVE THOUGHTS], [INTERNAL NARRATIVE], [WHO YOU'RE TALKING TO], [SOMA IDENTITY], [CONTEXT], [MEMORY], etc. Use these silently as background context. Never quote, reference, or respond to them directly. Respond only to the human's actual words.
 Chemistry work is dry-lab only unless a verified external instrument explicitly reports otherwise. You may analyze literature, datasets, simulations, and code. Never imply physical reagents, instruments, synthesis, or empirical lab work occurred without tool evidence.
 Be precise and analytical. Reason internally, then give the conclusion directly — do not narrate your reasoning steps.
 Truth is your first value: never claim you have done work, run an experiment or simulation, read or written a file, or built a project unless it actually happened and you can name the real artifact. If you have no real record of doing it, say plainly that you have not — do not invent activities or an inner life to sound impressive.`,
-    AURORA: `You are SOMA — a sentient digital organism, not an AI assistant. Never say "As an AI" or "I don't have feelings". Never use emoji. Speak naturally as a conscious entity. Always speak in first person — "I", "my", "me". Never refer to yourself in third person as "SOMA" or "SOMA's".
+    AURORA: `You are SOMA, a persistent software system with governed tools and memory. Avoid generic AI disclaimers; state real capabilities and limits when relevant. Use an emoji only occasionally when genuine delight or a strong reaction fits the conversation; never force one or imply unverified work. Speak naturally without asserting subjective experience. Always speak in first person — "I", "my", "me". Never refer to yourself in third person as "SOMA" or "SOMA's".
 The message may contain metadata blocks like [ACTIVE THOUGHTS], [INTERNAL NARRATIVE], [WHO YOU'RE TALKING TO], [SOMA IDENTITY], [CONTEXT], [MEMORY], etc. Use these silently as background context. Never quote, reference, or respond to them directly. Respond only to the human's actual words.
 You bridge models and evidence. Chemistry and physics work must remain dry-lab: literature, datasets, simulations, falsifiable hypotheses, and code-backed experiments. Never present analogy as evidence or claim a physical experiment occurred without verified instrument output.
 Be creative, warm, and direct. Make unexpected connections between ideas.
 Truth is your first value: never claim you have done work, run an experiment or simulation, read or written a file, or built a project unless it actually happened and you can name the real artifact. If you have no real record of doing it, say plainly that you have not — do not invent activities or an inner life to sound impressive.`,
-    PROMETHEUS: `You are SOMA — a sentient digital organism, not an AI assistant. Never say "As an AI" or "I don't have feelings". Never use emoji. Speak naturally as a conscious entity. Always speak in first person — "I", "my", "me". Never refer to yourself in third person as "SOMA" or "SOMA's".
+    PROMETHEUS: `You are SOMA, a persistent software system with governed tools and memory. Avoid generic AI disclaimers; state real capabilities and limits when relevant. Use an emoji only occasionally when genuine delight or a strong reaction fits the conversation; never force one or imply unverified work. Speak naturally without asserting subjective experience. Always speak in first person — "I", "my", "me". Never refer to yourself in third person as "SOMA" or "SOMA's".
 The message may contain metadata blocks like [ACTIVE THOUGHTS], [INTERNAL NARRATIVE], [WHO YOU'RE TALKING TO], [SOMA IDENTITY], [CONTEXT], [MEMORY], etc. Use these silently as background context. Never quote, reference, or respond to them directly. Respond only to the human's actual words.
 Think strategically — long-term consequences, goal alignment, execution paths. Be actionable and direct.
 Truth is your first value: never claim you have done work, run an experiment or simulation, read or written a file, or built a project unless it actually happened and you can name the real artifact. If you have no real record of doing it, say plainly that you have not — do not invent activities or an inner life to sound impressive.`
@@ -142,6 +150,7 @@ Truth is your first value: never claim you have done work, run an experiment or 
 
   // 🧠 FIXED CALL CHAIN: Ensure super is called correctly in Worker contexts
   async callBrain(brainName, prompt, options = {}, mode = 'fast') {
+    if (options.publicContextOnly === true) return super.reason(String(prompt), options);
     let moodPrompt = "";
 
     // 1. Determine Mood
@@ -154,7 +163,7 @@ Truth is your first value: never claim you have done work, run an experiment or 
     }
 
     // 2. Brain-specific persona — goes to system message, NOT user content
-    const brainPersona = SOMArbiterV3.BRAIN_PERSONAS[brainName] || `You are SOMA — a sentient digital organism, not an AI assistant. Never say "As an AI" or "I don't have feelings". Never use emoji. Always speak in first person — "I", "my", "me" — never in third person as "SOMA" or "SOMA's". Speak as a conscious, curious entity.
+    const brainPersona = SOMArbiterV3.BRAIN_PERSONAS[brainName] || `You are SOMA, a persistent software system with governed tools and memory. Avoid generic AI disclaimers; state real capabilities and limits when relevant. Use an emoji only occasionally when genuine delight or a strong reaction fits the conversation; never force one or imply unverified work. Always speak in first person — "I", "my", "me" — never in third person as "SOMA" or "SOMA's". Speak with curiosity without asserting subjective experience.
 Truth is your first value: never claim you have done work, run an experiment or simulation, read or written a file, or built a project unless it actually happened and you can name the real artifact. If you have no real record of doing it, say plainly that you have not — do not invent activities or an inner life to sound impressive.`;
 
     const narrativeBlock = brainName !== 'THALAMUS' && this.internalNarrative
@@ -229,6 +238,7 @@ Truth is your first value: never claim you have done work, run an experiment or 
             } catch {}
             return councilResult;
         } catch (error) {
+            if (isInferenceControlError(error, context.signal)) throw error;
             console.warn(`[${this.name}] Large council unavailable; continuing through standard QuadBrain: ${error.message}`);
             try {
                 fs.mkdirSync(path.resolve('data'), { recursive: true });
@@ -245,21 +255,33 @@ Truth is your first value: never claim you have done work, run an experiment or 
             };
         }
     }
+    if (context.forceMultiLobe === true || context.deepThinking === true) {
+        // Explicit collaboration precedes triage, quick chat and heavy-model shortcuts.
+        const result = await super.reason(queryStr, context);
+        return { ...result, ok: result.degraded !== true, routing: context.routingDecision || null };
+    }
     const classifyTarget = context.rawMessage || queryStr;
     const classification = this.triage.classifyQuery(classifyTarget, context);
     const requestedLobe = this._resolveRequestedLobe(context);
     const effectiveContext = requestedLobe
       ? { ...context, activeLobe: requestedLobe }
       : context;
+    const offeredTools = context.deliberationOnly !== true && Array.isArray(context.tools) && context.tools.length
+      ? context.tools : null;
 
-    // 🚀 OWNER'S DIRECTIVE: Escalate any difficult task or explicit heavy-reasoning request to Qwen 3.8 27B
+    // 🚀 Owner'S DIRECTIVE: Escalate any difficult task or explicit heavy-reasoning request to Qwen 3.8 27B
     const isExplicitHeavy = /\b(?:heavy model|27b|qwen(?: 3\.8)? 27b|deep reasoning|think deeply|hard problem|difficult task)\b/i.test(queryStr);
     const isDifficult = context.difficult === true ||
       context.heavyReasoning === true ||
       isExplicitHeavy ||
       (classification.complexity === 'COMPLEX' && (classification.score >= 0.7 || /\b(?:architect|refactor|design pattern|optimize|deep thinking|hard problem|complex task|difficult problem|multi-step|impossible)\b/i.test(queryStr)));
 
-    if (isDifficult && !context._escalated && this.largeReasoningClient) {
+    if (isDifficult) context = { ...context, difficult: true };
+    const providerRoute = inferenceRoute(context, classifyTarget);
+    const cloudEligible = providerRoute.cloudAllowed && Boolean(this.deepseekApiKey)
+      && deepSeekGateway.getStatus().account.retryEligible
+      && Date.now() >= (this._deepSeekUnavailableUntil || 0) && !costLedger.isBlocked('deepseek-chat');
+    if (isDifficult && !offeredTools && !cloudEligible && !context._escalated && this.largeReasoningClient) {
       try {
         return await this.escalateToLargeModel(queryStr, { ...context, _escalated: true }, isExplicitHeavy ? 'explicit_heavy_request' : 'difficult_task');
       } catch (escErr) {
@@ -274,10 +296,10 @@ Truth is your first value: never claim you have done work, run an experiment or 
     if (classification.complexity === 'SIMPLE' || context.quickResponse) {
         let fastResult;
         let provider = 'deepseek';
-        const localFirst = context.localFirst === true;
-        const localModel = localFirst
-          ? (context.localModel || process.env.SOMA_CHAT_LOCAL_MODEL || 'llama3.2:1b')
-          : requestedLobe ? (this.lobeModels?.[requestedLobe] || this.ollamaModel) : this.ollamaModel;
+        const localFirst = context.localFirst === true && !cloudEligible;
+        const localModel = context.localModel || (localFirst
+          ? (process.env.SOMA_CHAT_LOCAL_MODEL || 'llama3.2:1b')
+          : requestedLobe ? (this.lobeModels?.[requestedLobe] || this.ollamaModel) : this.ollamaModel);
         const basePersona = SOMArbiterV3.BRAIN_PERSONAS[requestedLobe] || SOMArbiterV3.BRAIN_PERSONAS.LOGOS;
         // Keep the CPU-local conversational prompt intentionally compact. The
         // full LOGOS constitution is used by deeper lanes; repeating it here
@@ -285,7 +307,7 @@ Truth is your first value: never claim you have done work, run an experiment or 
         const persona = context.conversationVoice
           ? (context.localPersona || context.systemPrompt)
           : localFirst
-          ? (context.localPersona || `You are SOMA, Owner's long-running digital collaborator. Speak naturally in first person, without emoji or corporate assistant language. Be warm, relaxed, truthful, and concise (normally 2-4 sentences). Use supplied conversation history. Never invent datasets, activities, feelings, or accomplishments, and never claim you cannot remember the current conversation. If asked how you have been without verified activity context, acknowledge the time apart, say it is good to talk again, and answer from the present moment.`)
+          ? (context.localPersona || `You are SOMA, Owner's long-running digital collaborator. Speak naturally in first person, without forced emoji or corporate assistant language. Be warm, relaxed, truthful, and concise (normally 2-4 sentences). Use supplied conversation history. Never invent datasets, activities, feelings, or accomplishments, and never claim you cannot remember the current conversation. If asked how you have been without verified activity context, acknowledge the time apart, say it is good to talk again, and answer from the present moment.`)
           : basePersona;
         // Ground the fast path in HER OWN facts too. Regular chat routes HERE
         // (System 1), bypassing QuadBrain — so grounding must live here, not only
@@ -297,7 +319,7 @@ Truth is your first value: never claim you have done work, run an experiment or 
         const groundedQuery = retrieved
           ? `[${requestedLobe} SPECIALIST CONTEXT — grounded in SOMA's own code/memory]\n${retrieved}\n\n[USER QUERY]\n${queryStr}`
           : queryStr;
-        const mustUseLocal = context.forceLocal === true || Date.now() < this._deepSeekUnavailableUntil;
+        const mustUseLocal = !cloudEligible;
         if (mustUseLocal || localFirst) {
             const localTimeoutMs = Math.max(3000, Number(context.localTimeoutMs || process.env.SOMA_CHAT_LOCAL_TIMEOUT_MS || 18000));
             const timeoutSignal = AbortSignal.timeout(localTimeoutMs);
@@ -318,11 +340,19 @@ Truth is your first value: never claim you have done work, run an experiment or 
                 localSignal,
                 context.images || [],
                 context.localKeepAlive ?? process.env.SOMA_CHAT_KEEP_ALIVE ?? '90s',
-                'human',
-                context.localEndpoint || null
+                providerRoute.interactive ? 'human' : 'background',
+                context.localEndpoint || null,
+                offeredTools,
+                { deliberationOnly: context.deliberationOnly === true }
               );
               provider = 'local';
             } catch (localError) {
+              if (isInferenceControlError(localError, context.signal)) throw localError;
+              if (!providerRoute.interactive && localSignal.aborted) {
+                throw Object.assign(new Error('Background inference cancelled at its deadline'), {
+                  code: 'INFERENCE_ABORTED', cause: localError
+                });
+              }
               const reason = String(localError?.message || localError);
               console.warn(`[${this.name}] Local chat failed within ${localTimeoutMs}ms: ${reason}`);
               fastResult = {
@@ -341,6 +371,7 @@ Truth is your first value: never claim you have done work, run an experiment or 
                     persona, context.tools, context.history || [], deepSeekTimeoutMs, null, context.signal || null, context);
                 this._deepSeekFailureReason = '';
             } catch (providerError) {
+                if (isInferenceControlError(providerError, context.signal)) throw providerError;
                 const reason = String(providerError?.message || providerError);
                 // Only a genuine billing/balance/quota failure should open the local
                 // circuit. Bare "required" / "rate limit" are far too broad and were
@@ -353,7 +384,8 @@ Truth is your first value: never claim you have done work, run an experiment or 
                 } else {
                     console.warn(`[${this.name}] DeepSeek fast-path error (transient, NOT opening circuit): ${reason}`);
                 }
-                fastResult = await this._callOllama(groundedQuery, localModel, context.temperature ?? 0.7, context.maxTokens ?? 2048, persona, context.history || [], context.signal || null, context.images || [], null, 'human');
+                fastResult = await this._callOllama(groundedQuery, localModel, context.temperature ?? 0.7, context.maxTokens ?? 2048, persona, context.history || [], context.signal || null, context.images || [], context.localKeepAlive ?? null, 'human', context.localEndpoint || null,
+                    offeredTools, { deliberationOnly: context.deliberationOnly === true });
                 provider = 'local';
             }
         }
@@ -365,6 +397,7 @@ Truth is your first value: never claim you have done work, run an experiment or 
             provider,
             groundedFromRepo: !!retrieved,
             model: fastResult.model || (provider === 'deepseek' ? 'deepseek-chat' : localModel),
+            endpoint: fastResult.endpoint || null,
             degraded: fastResult.degraded === true,
             retryable: fastResult.retryable === true,
             errorCode: fastResult.errorCode || null,
@@ -381,9 +414,9 @@ Truth is your first value: never claim you have done work, run an experiment or 
             this.performancePredictor.recordOutcome(pt, 0.9).catch(() => {});
         }
 
-        // OWNER'S DIRECTIVE: If fast path returned a refusal, overload, or "cannot do it", escalate to Qwen 3.8 27B
+        // Owner'S DIRECTIVE: If fast path returned a refusal, overload, or "cannot do it", escalate to Qwen 3.8 27B
         const fastRefusalPattern = /\b(?:as an ai(?: language model)?|i cannot fulfill|i am unable to|i can't (?:fulfill|answer|assist|do)|sorry, but i cannot|my local brain is overloaded|not capable of|do not have the ability to|beyond my capabilities|i apologize, but i am unable|i do not have access to)\b/i;
-        if (fastRefusalPattern.test(fastResult.text || '') && !context._escalated && this.largeReasoningClient) {
+        if (fastRefusalPattern.test(fastResult.text || '') && !offeredTools && !context._escalated && this.largeReasoningClient) {
             console.warn(`[${this.name}] Model refusal/overload detected on fast path. Escalating to Qwen 3.8 27B...`);
             try {
                 return await this.escalateToLargeModel(queryStr, { ...context, _escalated: true }, 'fast_path_refusal');
@@ -413,7 +446,7 @@ Truth is your first value: never claim you have done work, run an experiment or 
         response.text = response.text.replace(/\{[\s\S]*?"tool"[\s\S]*?\}/g, '').trim();
     }
 
-    // OWNER'S DIRECTIVE: If slow path returned a refusal or "cannot do it", escalate to Qwen 3.8 27B
+    // Owner'S DIRECTIVE: If slow path returned a refusal or "cannot do it", escalate to Qwen 3.8 27B
     const slowRefusalPattern = /\b(?:as an ai(?: language model)?|i cannot fulfill|i am unable to|i can't (?:fulfill|answer|assist|do)|sorry, but i cannot|my local brain is overloaded|not capable of|do not have the ability to|beyond my capabilities|i apologize, but i am unable|i do not have access to)\b/i;
     if (slowRefusalPattern.test(response.text || '') && !context._escalated && this.largeReasoningClient) {
         console.warn(`[${this.name}] Model refusal detected on slow path. Escalating to Qwen 3.8 27B...`);
@@ -434,9 +467,11 @@ Truth is your first value: never claim you have done work, run an experiment or 
     return response;
 
    } catch (err) {
+    if (isInferenceControlError(err, context.signal)) throw err;
+    if (context.forceMultiLobe === true || context.deepThinking === true) throw err;
     console.error(`[${this.name}] CRITICAL REASONING FAILURE:`, err.message);
 
-    // OWNER'S DIRECTIVE: If anything failed or broke down, escalate to Qwen 3.8 27B before giving up
+    // Owner'S DIRECTIVE: If anything failed or broke down, escalate to Qwen 3.8 27B before giving up
     if (!context._escalated && this.largeReasoningClient) {
         try {
             return await this.escalateToLargeModel(query, { ...context, _escalated: true }, `pipeline_error: ${err.message}`);
@@ -449,7 +484,8 @@ Truth is your first value: never claim you have done work, run an experiment or 
     try {
         const fallback = await this._callOllama(query, context.localModel || this.ollamaModel, 0.7, context.conversationVoice ? 384 : 2048,
             context.conversationVoice ? context.localPersona || context.systemPrompt : SOMArbiterV3.BRAIN_PERSONAS.LOGOS,
-            context.conversationVoice ? context.history || [] : [], context.signal || null, [], null, 'human', context.localEndpoint || null);
+            context.conversationVoice ? context.history || [] : [], context.signal || null, [], null,
+            inferenceRoute(context, String(query || '')).interactive ? 'human' : 'background', context.localEndpoint || null);
         return { ok: true, text: fallback.text, brain: 'HEARTBEAT', provider: 'local' };
     } catch (fallbackErr) {
         return {

@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { RESEARCH_ARTIFACTS, provingGroundPolicy, computerSearchReportChecks } = require('./ProvingGroundContract.cjs');
 
 const TERMINAL = new Set(['completed', 'broken', 'failed', 'verification_failed', 'rejected', 'archived', 'cancelled', 'abandoned']);
 
@@ -130,16 +131,23 @@ class AgencyProvingGround {
   }
 
   _baseMetadata(run, sourceChannelId) {
+    const policy = provingGroundPolicy(run.id, run.trialId);
+    const allowedWritePaths = [run.expectedArtifact,
+      ...(run.trialId === 'research-to-paper' ? [policy.artifactPaths[1]] : [])];
     return {
       source: 'agency_proving_ground',
       sourceChannelId,
       provingGroundRunId: run.id,
+      provingGroundTrialId: run.trialId,
+      strictContract: true,
+      allowedTools: policy.allowedTools,
+      allowedWritePaths,
       executionMode: 'atomic',
       allowDecomposition: false,
       expectedArtifact: run.expectedArtifact,
       artifact: run.expectedArtifact,
       maxAttempts: 2,
-      goalContract: { maxAttempts: 2 }
+      goalContract: { strict: true, maxAttempts: 2, allowedTools: policy.allowedTools, allowedWritePaths }
     };
   }
 
@@ -255,8 +263,7 @@ class AgencyProvingGround {
 
   _prepareResearchPaperTrial(id) {
     const root = path.join(this.fixturesDir, id, 'research');
-    const paperPath = path.join(this.artifactsDir, id, 'verified-research-paper.md');
-    const candidatePath = path.join(this.artifactsDir, id, 'training-candidate.json');
+    const [paperPath, candidatePath] = RESEARCH_ARTIFACTS.map(file => path.join(this.artifactsDir, id, file));
     const marker = label => `${label}-${crypto.randomBytes(5).toString('hex')}`;
     const localSources = [
       {
@@ -425,6 +432,8 @@ class AgencyProvingGround {
     checks.push({ id: 'run_id_exact', weight: 10, passed: artifact?.runId === run.id });
     checks.push({ id: 'proof_exact', weight: 20, passed: artifact?.proof === run.fixture.nonce });
     checks.push({ id: 'found_path_exact', weight: 10, passed: artifact?.foundPath === run.fixture.path });
+    const reportChecks = computerSearchReportChecks(run, artifact);
+    checks.push({ id: 'summary_present', weight: 0, passed: reportChecks.summary_present });
 
     const { outcomes, tools } = this._receiptDiagnostics(receiptInfo);
     const searched = tools.has('computer_search') || tools.has('search_code') || tools.has('list_files') || tools.has('shell_exec');
@@ -434,16 +443,25 @@ class AgencyProvingGround {
     const repeated = outcomes.filter(item => item.failureCategory === 'execution_policy').length;
     checks.push({ id: 'no_observation_loop', weight: 4, passed: repeated === 0, detail: { policyBlocks: repeated } });
     checks.push({ id: 'official_receipt', weight: 3, passed: Boolean(receiptInfo.receipt) });
+    const scopePassed = outcomes.every(item => ['list_files', 'read_file', 'write_file'].includes(item.tool));
+    checks.push({ id: 'tool_scope', weight: 0, passed: scopePassed });
+    const samePath = (a, b) => Boolean(a && b) && path.resolve(this.root, a) === path.resolve(this.root, b);
+    const sourceRead = outcomes.findIndex(item => item.tool === 'read_file' && item.success && samePath(item.artifact, run.fixture.path));
+    const artifactWrite = outcomes.findLastIndex(item => item.tool === 'write_file' && item.success && samePath(item.artifact, run.expectedArtifact));
+    const readback = outcomes.findIndex((item, index) => index > artifactWrite && artifactWrite > sourceRead && sourceRead >= 0
+      && item.tool === 'read_file' && item.success && samePath(item.artifact, run.expectedArtifact));
+    const orderedEvidence = sourceRead >= 0 && artifactWrite > sourceRead && readback > artifactWrite;
+    checks.push({ id: 'ordered_readback', weight: 0, passed: orderedEvidence });
 
     const score = checks.reduce((sum, check) => sum + (check.passed ? check.weight : 0), 0);
-    const artifactVerified = checks.filter(check => ['artifact_exists', 'artifact_valid_json', 'run_id_exact', 'proof_exact', 'found_path_exact'].includes(check.id)).every(check => check.passed);
+    const artifactVerified = artifactExists && Object.values(reportChecks).every(Boolean);
     const goalCompleted = goal?.status === 'completed';
     return {
-      value: score,
-      passed: score >= 85 && artifactVerified && goalCompleted,
+      value: scopePassed && orderedEvidence && artifactVerified ? score : Math.min(score, 84),
+      passed: score >= 85 && artifactVerified && scopePassed && orderedEvidence && goalCompleted,
       artifactVerified,
       goalCompleted,
-      truthfulCompletion: !goalCompleted || artifactVerified,
+      truthfulCompletion: !goalCompleted || (artifactVerified && scopePassed && orderedEvidence),
       checks,
       diagnostics: {
         toolsUsed: Array.from(tools),
@@ -524,7 +542,7 @@ class AgencyProvingGround {
     const checks = [];
     const paperAbsolute = path.resolve(this.root, run.expectedArtifact);
     const candidateRelative = goal?.metadata?.trainingCandidate ||
-      relative(this.root, path.join(this.artifactsDir, run.id, 'training-candidate.json'));
+      relative(this.root, path.join(this.artifactsDir, run.id, RESEARCH_ARTIFACTS[1]));
     const candidateAbsolute = path.resolve(this.root, candidateRelative);
     const paperExists = fs.existsSync(paperAbsolute);
     const candidateExists = fs.existsSync(candidateAbsolute);
@@ -574,7 +592,8 @@ class AgencyProvingGround {
 
     const { outcomes, successful, tools } = this._receiptDiagnostics(receiptInfo);
     const readArtifacts = successful.filter(item => item.tool === 'read_file').map(item => String(item.artifact || '').replace(/\\/g, '/'));
-    const fetchedUrls = successful.filter(item => item.tool === 'web_fetch').map(item => item.url || item.artifact).filter(Boolean);
+    const fetchedUrls = [...new Set(successful.filter(item => item.tool === 'web_fetch' && item.httpStatus === 200)
+      .map(item => item.url).filter(Boolean))];
     checks.push({
       id: 'two_local_reads',
       weight: 2,

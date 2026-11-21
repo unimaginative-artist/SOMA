@@ -14,16 +14,37 @@ export function improvementStatusReply(system = {}) {
     const admission = cycle?.phases?.execute?.admission;
     const goals = system.goalPlanner?.goals instanceof Map ? [...system.goalPlanner.goals.values()] : [];
     const activeMission = goals.find(goal => goal.status === 'active' && goal.metadata?.source === 'autonomous_mission_director');
+    const scorecard = system.improvementScorecard?.getStatus?.();
     const lines = [
         `I checked the live self-improvement records (${new Date().toISOString()}).`,
-        `Retained verified improvements in the recorded cycle window: ${Number(kernel.successCycles) || 0}. Active experiments: ${director.active?.length || 0}.`,
+        `Retained verified RSI improvements: ${scorecard?.summary?.verifiedRetainedRsi ?? 'unavailable (retention evidence service missing)'}. Active experiments: ${director.active?.length || 0}.`,
+        `Recorded successful cycle counter: ${Number(kernel.successCycles) || 0}; a cycle counter alone does not prove retention.`,
         `Latest cycle: ${kernel.lastResult || 'none recorded'}; waiting for execution: ${Number(kernel.pendingCycles) || 0}; waiting for admission: ${Number(kernel.awaitingApproval) || 0}.`,
     ];
     if (latest) lines.push(`Last experiment: ${latest.id} — ${latest.state}${latest.reason ? ` (${String(latest.reason).slice(0, 350)})` : ''}.`);
     if (admission?.reason) lines.push(`Admission: ${admission.reason}.`);
     if (activeMission && /deferred|pending_approval/.test(kernel.lastResult || '')) lines.push(`Current autonomous mission: ${activeMission.title} (${activeMission.id}).`);
-    if (!kernel.successCycles) lines.push('Research, queued proposals and a rolled-back patch are not a retained improvement. I have no verified gain to report from this window.');
+    if (!scorecard?.summary?.verifiedRetainedRsi) lines.push('Research, passing candidates, queued proposals and rolled-back patches are not retained improvements. No verified retained gain is established by these records.');
     return redactText(lines.join('\n')).slice(0, 1850);
+}
+
+export const somaRsiInspection = Object.freeze({
+    kind: 'inspection', title: 'Read SOMA self-improvement source',
+    description: 'Inspect SOMA self-improvement source entry points (read-only).'
+});
+
+const rsiSubject = /\b(?:recursive self[- ]improvement|self[- ]improvement|self[- ]update|rsi)\b/i;
+const sourceSubject = /\b(?:architecture|source|code|repo(?:sitory)?|scripts?|modules?|entry points?|files?)\b/i;
+const outOfScope = /\b(?:max|trading|divergence|relative strength|deploy|patch|rewrite|edit|delete|commit|restart|fix|modify|don't|not|never)\b/i;
+export function requestsSomaRsiInspection(text) {
+    return /^(?:(?:please|can you|could you|please can you)\s+)*(?:inspect|review|read|trace|examine|look (?:at|through))\b/i.test(text)
+        && rsiSubject.test(text) && sourceSubject.test(text) && !outOfScope.test(text)
+        && /\b(?:soma|your|recursive self[- ]improvement|self[- ]improvement)\b/i.test(text);
+}
+
+export function offersSomaRsiInspection(text) {
+    return /\b(?:let['’]s (?:start|review|read|inspect|look)|shall I (?:review|read|inspect)|I can (?:review|read|inspect))\b/i.test(text)
+        && rsiSubject.test(text) && sourceSubject.test(text) && /\b(?:soma|my)\b/i.test(text) && !outOfScope.test(text);
 }
 
 export function isCodebaseInspectionRequest(input = '') {
@@ -127,11 +148,21 @@ export async function inspectImprovementCodebase({ root, project, query = '' }) 
     }
     if (!reads.length) return { reads, reply: `I checked ${project}'s core/server/arbiters folders, but found no self-improvement entry points in that bounded scan. That does not prove the rest of the repository lacks them. No code was changed.` };
     const excerpts = reads.map(read => `${read.path} (${read.lineCount} lines read)\n${read.matches.length ? read.matches.map(m => `  L${m.number}: ${m.line.trim().slice(0, 105)}`).join('\n') : '  No execution hook matched in this first-pass read.'}`).join('\n').slice(0, 1150);
-    const placeholder = reads.some(read => read.matches.some(m => /Would evolve|\/\/ await.*self\.evolve/.test(m.line)));
+    const caller = reads.find(r => r.matches.some(m => /\bawait this\.system\.selfEvolutionDirector\.evaluateCompleted\(/.test(m.line)));
+    const callee = reads.find(r => r.path.endsWith('/SelfEvolutionDirector.js') && r.matches.some(m => /async evaluateCompleted\(/.test(m.line)));
     return { reads, reply: redactText([
         `I read ${reads.length} self-improvement source files in ${project}.`,
-        placeholder ? 'One loop still contains a placeholder: a “Would evolve” log/commented execution call. That path is not evidence of real code improvement.' : 'These are source-level findings, not proof that the loop is running.',
+        caller && callee ? 'I found a connection in the code: the cycle can call the evolution director to evaluate completed work. That shows how evaluation is wired, not whether a particular cycle reached it.' : 'These are source-level findings, not proof that the loop is running.',
         excerpts,
         'This is a bounded inspection, not a full audit. Next verification: trace startup wiring and completed test/deployment receipts. I have not run tests, queued work or changed code.'
     ].join('\n\n')).slice(0, 1850) };
+}
+
+export async function runSomaRsiInspection(root, signal) {
+    signal?.throwIfAborted();
+    const { reads, reply } = await inspectImprovementCodebase({ root, project: 'SOMA' });
+    signal?.throwIfAborted();
+    const evidence = reads.map(({path, sha256, lineCount}) => ({type:'source_read', path, sha256, lineCount}));
+    return { state:evidence.length ? 'completed' : 'incomplete', summary:reply,
+        toolsUsed:['inspectImprovementCodebase'], evidence, verification:{ passed:evidence.length > 0, scope:'bounded_source_reads' } };
 }

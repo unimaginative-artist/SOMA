@@ -37,7 +37,7 @@ class ExcelOperator {
         if (existsSync(localPath)) return localPath;
 
         // Try scanning project uploads in SOMA's data folder
-        // SOMA stores uploads in C:\Users\YOUR_USER\Desktop\The Stack\SOMA\data\projects\ or similar
+        // SOMA stores uploads in C:\Users\owner\Desktop\The Stack\SOMA\data\projects\ or similar
         const possibleDirs = [
             path.resolve(process.cwd(), 'data', 'projects'),
             path.resolve(process.cwd(), 'data', 'uploads'),

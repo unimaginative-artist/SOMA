@@ -193,10 +193,11 @@ export class BlueskeyClient {
 
     /** Post to Bluesky. Returns { uri, cid } on success. */
     async post(text, options = {}) {
-        assertPublicPost(text, { platform: 'bluesky', type: options.type || 'post' });
+        assertPublicPost(text, { ...options, platform: 'bluesky', type: options.type || 'post' });
         assertPublicMediaMetadata(options.images || options.imagePath);
         await this._ensureSession();
         const postText = String(text || '').slice(0, 300);
+        assertPublicPost(postText, { ...options, platform: 'bluesky', type: options.type || 'post' });
         const facets = [...buildFacets(postText), ...buildLinkFacets(postText)];
         return await runWorker({
             type:   'post',

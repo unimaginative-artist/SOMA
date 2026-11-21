@@ -2648,7 +2648,7 @@ export default function createStudioRoutes(system = {}) {
                 profileContext(profile),
                 '',
                 historyText ? '[RECENT STUDIO CHAT]\n' + historyText + '\n' : '',
-                `[OWNER]\n${message}`,
+                `[Owner]\n${message}`,
             ].join('\n');
 
             const brain = system.quadBrain || system.somArbiter || system.brain || system.superintelligence;

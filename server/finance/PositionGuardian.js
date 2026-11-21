@@ -255,19 +255,49 @@ class PositionGuardian extends EventEmitter {
 
                         const registry = global.SOMA_AUTONOMOUS_REGISTRY;
                         if (registry && registry.size) {
-                            let paperEquity = 0;
+                            let paperCash = 0;
+                            let paperPositionValue = 0;
                             let paperPositions = 0;
                             let anyPaper = false;
                             for (const trader of registry.values()) {
                                 if (trader?.paperMode && trader._paperPortfolio) {
                                     anyPaper = true;
-                                    paperEquity += Number(trader._paperPortfolio.balance) || 0;
-                                    paperPositions += Object.keys(trader._paperPortfolio.positions || {}).length;
+                                    paperCash += Number(trader._paperPortfolio.balance) || 0;
+                                    const openList = Array.isArray(trader._openPositions) ? trader._openPositions : [];
+                                    const liveMarks = new Map(openList.map(p => [
+                                        String(p.symbol || trader.symbol || '').toUpperCase(),
+                                        Number(p.currentPrice) || Number(p.entryPrice) || 0
+                                    ]));
+                                    const portfolioPositions = trader._paperPortfolio.positions || {};
+                                    const entries = Object.entries(portfolioPositions);
+                                    if (entries.length > 0) {
+                                        for (const [sym, pos] of entries) {
+                                            const qty = Number(pos?.qty) || 0;
+                                            if (!(qty > 0)) continue;
+                                            const mark = liveMarks.get(String(sym).toUpperCase())
+                                                || Number(trader._lastStreamPrice)
+                                                || Number(pos?.currentPrice)
+                                                || Number(pos?.avgPrice)
+                                                || Number(pos?.entryPrice)
+                                                || 0;
+                                            paperPositionValue += qty * mark;
+                                            paperPositions++;
+                                        }
+                                    } else if (openList.length > 0) {
+                                        for (const pos of openList) {
+                                            const qty = Number(pos?.qty) || 0;
+                                            const mark = Number(pos?.currentPrice) || Number(trader._lastStreamPrice) || Number(pos?.entryPrice) || 0;
+                                            if (qty > 0 && mark > 0) {
+                                                paperPositionValue += qty * mark;
+                                                paperPositions++;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if (anyPaper) {
-                                snapEquity = Number(paperEquity.toFixed(2));
-                                snapCash = snapEquity;
+                                snapCash = Number(paperCash.toFixed(2));
+                                snapEquity = Number((paperCash + paperPositionValue).toFixed(2));
                                 snapPositions = paperPositions;
                                 const curve = this.tradeLogger.getEquityCurve?.(7) || [];
                                 const prevEquity = curve.length

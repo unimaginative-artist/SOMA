@@ -1,4 +1,4 @@
-import { AccessToken } from 'livekit-server-sdk';
+// Studio Live Transport: WebRTC P2P fallback with optional LiveKit server scale-out
 
 function liveKitConfigured() {
     return Boolean(
@@ -63,6 +63,18 @@ class StudioLiveTransport {
         const identity = String(actor?.userId || actor?.id || '').trim();
         if (!identity) throw new Error('Live transport requires an authenticated participant');
         const isHost = identity === room.authorId;
+        let AccessToken;
+        try {
+            const sdk = await import('livekit-server-sdk');
+            AccessToken = sdk.AccessToken;
+        } catch {
+            return {
+                provider: 'p2p',
+                rtcConfig: { iceServers: p2pIceServers() },
+                turnConfigured: Boolean(process.env.STUDIO_TURN_URL),
+                fallbackReason: 'livekit_sdk_not_installed',
+            };
+        }
         const token = new AccessToken(
             process.env.LIVEKIT_API_KEY,
             process.env.LIVEKIT_API_SECRET,

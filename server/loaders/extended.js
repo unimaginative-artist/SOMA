@@ -17,6 +17,8 @@ import { execFile } from 'child_process';
 import { OllamaAutoTrainer } from '../../core/OllamaAutoTrainer.js';
 import { TrainingCandidatePromoter } from '../../core/TrainingCandidatePromoter.js';
 import somaImageGeneration from '../social/SomaImageGenerationEngine.js';
+import { initializeDiscordInterface } from '../discord/DiscordStartup.js';
+import { initializeTrainingComponent, wireTrainingRuntime } from './training.js';
 
 const require = createRequire(import.meta.url);
 const rootPath = process.cwd();
@@ -138,45 +140,28 @@ export async function loadEssentialSystems(system) {
 
     if (!system.ollamaAutoTrainer && ext.conversationHistory && ext.trainingDataExporter) {
         try {
-            system.ollamaAutoTrainer = new OllamaAutoTrainer({
+            await initializeTrainingComponent(system, 'ollamaAutoTrainer', () => new OllamaAutoTrainer({
                 name: 'OllamaAutoTrainer',
                 enabled: process.env.SOMA_AUTO_LORA_TRAINING !== 'false',
                 conversationThreshold: Number(process.env.SOMA_CONVERSATION_TRAINING_THRESHOLD || 100),
                 candidateThreshold: Number(process.env.SOMA_APPROVED_CANDIDATE_TRAINING_THRESHOLD || 25),
                 checkInterval: Number(process.env.SOMA_TRAINING_CHECK_INTERVAL_MS || 3600000),
                 minTimeBetweenTraining: Number(process.env.SOMA_MIN_TRAINING_INTERVAL_MS || 86400000)
-            });
-            await system.ollamaAutoTrainer.initialize({
+            }), trainer => trainer.initialize({
                 conversationHistory: ext.conversationHistory,
                 personalityForge: ext.personalityForge,
                 trainingDataExporter: ext.trainingDataExporter,
                 quadBrain: system.quadBrain,
                 versionedArtifactRegistry: system.versionedArtifactRegistry
                 ,trainingCandidatePromoter: system.trainingCandidatePromoter
-            });
-            system.ollamaTrainer = system.ollamaAutoTrainer;
-            if (typeof system.ollamaAutoTrainer.wireKnowledgeCurator === 'function') {
-                system.ollamaAutoTrainer.wireKnowledgeCurator(system.messageBroker);
-            }
-            if (typeof system.ollamaAutoTrainer.wireNemesisAndBrain === 'function') {
-                system.ollamaAutoTrainer.wireNemesisAndBrain(system.nemesis, system.quadBrain);
-            }
+            }));
+            wireTrainingRuntime(system);
             console.log('    🔗 OllamaAutoTrainer → ConversationHistory + KnowledgeCurator thresholds');
-            system.trainingCandidatePromoter?.on?.('cycle_complete', ({ results = [] }) => {
-                if (results.some(item => item?.review?.approved)) {
-                    system.ollamaAutoTrainer.checkAndTrain().catch(error =>
-                        console.warn('    ⚠️  Candidate-triggered training check failed:', error.message)
-                    );
-                }
-            });
         } catch (e) {
             console.warn('    ⚠️  OllamaAutoTrainer init skipped:', e.message);
         }
     } else if (system.ollamaAutoTrainer) {
-        system.ollamaTrainer = system.ollamaAutoTrainer;
-        if (typeof system.ollamaAutoTrainer.wireKnowledgeCurator === 'function') {
-            system.ollamaAutoTrainer.wireKnowledgeCurator(system.messageBroker);
-        }
+        wireTrainingRuntime(system);
     }
 
     if (!system.trainingDatasetRebuildTimer && process.env.SOMA_SCHEDULE_DATASET_REBUILD !== 'false') {
@@ -276,7 +261,7 @@ export async function loadExtendedSystems(system) {
     // ═══════════════════════════════════════════
     // PHASE D: Trading Pipeline (Dynamic Loading)
     // ═══════════════════════════════════════════
-    if (process.env.SOMA_LOAD_TRADING === 'true') {
+    if (process.env.SOMA_LOAD_TRADING !== 'false') {
         console.log('\n[Phase D] Trading Pipeline (Dynamic)...');
         const tradingArbiters = [
             'MultiTimeframeAnalyzer.js',
@@ -312,9 +297,15 @@ export async function loadExtendedSystems(system) {
             if (ext.tradeLearning) global.SOMA_TRADING.tradeLearning = ext.tradeLearning;
             if (ext.backtestEngine) global.SOMA_TRADING.backtestEngine = ext.backtestEngine;
             if (ext.smartOrderRouter) global.SOMA_TRADING.smartOrderRouter = ext.smartOrderRouter;
+            if (ext.positionSizer) global.SOMA_TRADING.positionSizer = ext.positionSizer;
+            if (ext.adversarialDebate) global.SOMA_TRADING.adversarialDebate = ext.adversarialDebate;
+            if (ext.strategyOptimizer) global.SOMA_TRADING.strategyOptimizer = ext.strategyOptimizer;
+            if (ext.redditSignals) global.SOMA_TRADING.redditSignals = ext.redditSignals;
             if (ext.tradingBacktest) {
                 global.SOMA_TRADING.tradingBacktest = ext.tradingBacktest;
-                ext.tradingBacktest.initialize().catch(e => console.warn(`TradingBacktestArbiter init failed: ${e.message}`));
+                if (!ext.tradingBacktest.active) {
+                    ext.tradingBacktest.initialize().catch(e => console.warn(`TradingBacktestArbiter init failed: ${e.message}`));
+                }
             }
             console.log('    🔗 Trading Global State Synchronized');
         }
@@ -558,6 +549,7 @@ export async function loadExtendedSystems(system) {
         if (!system.maxApprovalShim) {
             const { default: maxBridge } = await import('../../core/MaxAgentBridge.js');
             system.maxBridge = system.maxBridge || maxBridge;
+            system.maxAgentBridge = system.maxBridge;
             const { MaxApprovalShim } = await import('../../arbiters/MaxApprovalShim.js');
             system.maxApprovalShim = new MaxApprovalShim({ name: 'MaxApprovalShim', logger: console });
             system.maxApprovalShim.system = system;
@@ -575,20 +567,46 @@ export async function loadExtendedSystems(system) {
         if (typeof system.nemesis.wireMessageBroker === 'function') {
             system.nemesis.wireMessageBroker(system.messageBroker);
         }
+        wireTrainingRuntime(system);
         console.log('    ⚔️  NEMESIS quality gate ARMED');
     } catch (e) {
         console.warn(`    ⚠️ NEMESIS skipped: ${e.message}`);
     }
 
+    // ── ReverseEngineeringArbiter: static & binary deconstruction via REA ──
+    try {
+        const { ReverseEngineeringArbiter } = await import('../../arbiters/ReverseEngineeringArbiter.js');
+        system.reverseEngineeringArbiter = new ReverseEngineeringArbiter({ system, logger: console });
+        await system.reverseEngineeringArbiter.initialize();
+        console.log(system.reverseEngineeringArbiter.ready
+            ? '    🔍 ReverseEngineeringArbiter ONLINE (local REA CLI ready)'
+            : '    ⚠️ ReverseEngineeringArbiter loaded without a REA CLI');
+    } catch (e) {
+        console.warn(`    ⚠️ ReverseEngineeringArbiter skipped: ${e.message}`);
+    }
+
+    // Read one public repository per day and retain a commit-pinned research receipt.
+    // This is independent of the optional SelfEvolvingGoalEngine and never installs code.
+    if (process.env.SOMA_REPOSITORY_SCOUT !== 'false') {
+        try {
+            const { RepositoryScout } = await import('../../core/RepositoryScout.js');
+            if (!system.repositoryScout) {
+                system.repositoryScout = await new RepositoryScout().initialize();
+                console.log('    🔎 RepositoryScout ONLINE — daily source-backed research');
+            }
+        } catch (e) {
+            console.warn(`    ⚠️ RepositoryScout skipped: ${e.message}`);
+        }
+    }
+
     // ── Distillation Loop (Nightly Training Insights / DPO Pairs Generator) ──
     try {
         const { default: DistillationArbiter } = await import('../../arbiters/DistillationArbiter.js');
-        system.ollamaTrainer = new DistillationArbiter({
+        await initializeTrainingComponent(system, 'distillationArbiter', () => new DistillationArbiter({
             messageBroker: system.messageBroker,
             quadBrain:     system.quadBrain,
             beliefSystem:  system.beliefs || system.beliefSystem || null
-        });
-        await system.ollamaTrainer.initialize();
+        }));
         console.log('    🧪 DistillationArbiter ONLINE — Nightly insights activated');
     } catch (e) {
         console.warn(`    ⚠️ DistillationArbiter skipped: ${e.message}`);
@@ -612,13 +630,12 @@ export async function loadExtendedSystems(system) {
     // ── Local Model Manager (Fine-Tuning Orchestration) ──
     try {
         const { LocalModelManager } = require('../../arbiters/LocalModelManager.cjs');
-        system.ollamaAutoTrainer = new LocalModelManager({
+        await initializeTrainingComponent(system, 'localModelManager', () => new LocalModelManager({
             messageBroker: system.messageBroker,
             datasetBuilder: null,
             metaLearning:   null,
             artifactRegistry: system.versionedArtifactRegistry || null
-        });
-        await system.ollamaAutoTrainer.initialize();
+        }));
         console.log('    🦙 LocalModelManager ONLINE — local model switching ready');
     } catch (e) {
         console.warn(`    ⚠️ LocalModelManager skipped: ${e.message}`);
@@ -749,7 +766,8 @@ export async function loadExtendedSystems(system) {
             await system.capabilityTrials.initialize(system);
         }
         if (!system.selfEvolutionResearch) {
-            system.selfEvolutionResearch = new SelfEvolutionResearch({ system });
+            system.selfEvolutionResearch = new SelfEvolutionResearch({ system,
+                proposalRoute: process.env.SOMA_RESEARCH_PROPOSAL_ROUTE || 'local' });
             await system.selfEvolutionResearch.initialize(system);
         }
         if (!system.selfEvolutionDirector) {
@@ -781,10 +799,10 @@ export async function loadExtendedSystems(system) {
         const asi = new ASIKernel({ system });
         await asi.initialize();
         system.asiKernel = asi;
-        const intervalMs = Math.max(60 * 60_000, Number(process.env.SOMA_ASI_CYCLE_INTERVAL_MS || 6 * 60 * 60_000));
+        const intervalMs = Math.max(60_000, Number(process.env.SOMA_ASI_CYCLE_INTERVAL_MS || 5 * 60_000));
         system._asiCycleTimer = setInterval(() => asi.runCycle().catch(error => console.warn(`    ⚠️ ASI cycle failed: ${error.message}`)), intervalMs);
         system._asiCycleTimer.unref?.();
-        const bootDelayMs = Math.max(30_000, Number(process.env.SOMA_ASI_BOOT_CYCLE_DELAY_MS || 2 * 60_000));
+        const bootDelayMs = Math.max(10_000, Number(process.env.SOMA_ASI_BOOT_CYCLE_DELAY_MS || 60_000));
         system._asiBootCycleTimer = setTimeout(() => asi.runCycle().catch(error => console.warn(`    ⚠️ ASI boot cycle failed: ${error.message}`)), bootDelayMs);
         system._asiBootCycleTimer.unref?.();
         console.log('    🧠 ASI Intelligence Loop ONLINE (experiment director + scoreboard + benchmark + rollback wired)');
@@ -793,33 +811,8 @@ export async function loadExtendedSystems(system) {
     }
 
     // ── Discord: SOMA's Orbital Interface ──
-    // Wraps brain.reason() in a processQuery()-compatible adapter so DiscordArbiter
-    // can call the same pipeline as the /chat route without duplicating the handler.
-    try {
-        const { DiscordArbiter } = await import('../../arbiters/DiscordArbiter.js');
-        const { buildSomaSelfContext } = await import('../context/SomaSelfContextProvider.js');
-        const { createDiscordConversationAdapter } = await import('../discord/DiscordConversationAdapter.js');
-        const { DiscordConversationTelemetry } = await import('../discord/DiscordConversationTelemetry.js');
-        const brain = system.quadBrain || system.somArbiter;
-        if (!brain) throw new Error('Brain not ready');
-
-        system.discordConversationTelemetry ||= new DiscordConversationTelemetry();
-        const discordBrain = createDiscordConversationAdapter({ system, brain, buildSomaSelfContext });
-
-        const discord = new DiscordArbiter({ 
-            brain: discordBrain, 
-            mnemonic: system.mnemonicArbiter,
-            vision: system.visionArbiter || system.visionProcessing || null,
-            system,
-            goalPlanner: system.goalPlanner
-        });
-        await discord.onInitialize();
-        system.discordArbiter = discord;
-        ext.discordArbiter = discord;
-        console.log('    🛰️  DiscordArbiter ONLINE — mentions, DMs, and monitored channels active');
-    } catch (e) {
-        console.warn(`    ⚠️ DiscordArbiter skipped: ${e.message}`);
-    }
+    const discord = await initializeDiscordInterface(system);
+    if (discord) ext.discordArbiter = discord;
 
     // ── Twitch: SOMA's Autonomous Stream Co-Host & Moderator ──
     try {

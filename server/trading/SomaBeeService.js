@@ -23,12 +23,22 @@ export class SomaBeeService {
         this.engine = options.engine || new SomaBeeTradingEngine({ feed: this.feed, ...options });
         this.reporter = options.reporter || new BeeDiscordReporter();
         this.intentPath = options.intentPath || path.join(process.cwd(), 'data', 'trading', 'trading-intent.json');
-        
+        this.researchDir = options.researchDir || path.join(process.cwd(), 'data', 'market-lab', 'beebots-research');
+        this.autoProofGated = options.autoProofGated === true;
+        this.proofPolicy = {
+            minHoldoutTrades: options.minHoldoutTrades ?? 10,
+            minProfitFactor: options.minProfitFactor ?? 1.10,
+            maxDrawdown: options.maxDrawdown ?? 0.15
+        };
+
         this.isRunning = false;
         this.tickTimer = null;
         this.digestTimer = null;
+        this.bootTimer = null;
         this.lastTickTime = null;
         this.lastSharedTuningVersion = null;
+        this._lastDigestState = null;
+        this._lastProofSummary = null;
 
         this._setupEventHooks();
     }
@@ -67,13 +77,135 @@ export class SomaBeeService {
 
         // Schedule recurring ticks
         this.tickTimer = setInterval(() => this.tick(), this.tickIntervalMs);
+        this.tickTimer.unref?.();
 
         // Schedule hourly digest
         this.digestTimer = setInterval(() => this.sendDigest(), this.digestIntervalMs);
+        this.digestTimer.unref?.();
 
         const regime = this.engine.regimeAdapter?.getCurrentRegime() || 'RANGING';
         console.log(`[SomaBeeService] 🐝 Neocortex Swarm active. CNS Broker: Connected | Regime: ${regime} | RiskGate: Active`);
         console.log(`[SomaBeeService] ✅ BeeBots active. Tick rate: ${this.tickIntervalMs / 1000}s, Digest rate: ${this.digestIntervalMs / 60000}m`);
+    }
+
+    /**
+     * Evaluate the newest OKX out-of-sample research artifact and return the bees
+     * that meet minimum holdout edge thresholds for autonomous paper entries.
+     */
+    _resolveProofQualifiedBees() {
+        const evaluatedAt = new Date().toISOString();
+        const evaluations = {};
+        const qualifiedBees = [];
+        try {
+            if (!fs.existsSync(this.researchDir)) {
+                this._lastProofSummary = {
+                    evaluatedAt,
+                    sourceFile: null,
+                    policy: { ...this.proofPolicy },
+                    qualifiedBees,
+                    evaluations,
+                    reason: 'research_dir_missing'
+                };
+                return this._lastProofSummary;
+            }
+            const candidates = fs.readdirSync(this.researchDir)
+                .filter(name => /^okx-research-.*\.json$/i.test(name) && !name.endsWith('-candles.json'))
+                .map(name => {
+                    const fullPath = path.join(this.researchDir, name);
+                    return { name, fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs };
+                })
+                .sort((a, b) => (a.mtimeMs - b.mtimeMs) || a.name.localeCompare(b.name));
+
+            if (candidates.length === 0) {
+                this._lastProofSummary = {
+                    evaluatedAt,
+                    sourceFile: null,
+                    policy: { ...this.proofPolicy },
+                    qualifiedBees,
+                    evaluations,
+                    reason: 'no_okx_research_found'
+                };
+                return this._lastProofSummary;
+            }
+
+            const newest = candidates[candidates.length - 1];
+            const parsed = JSON.parse(fs.readFileSync(newest.fullPath, 'utf8'));
+            for (const beeKey of ['bizzy', 'boozy', 'breezy']) {
+                const holdout = parsed?.bees?.[beeKey]?.holdout?.metrics || parsed?.bees?.[beeKey]?.holdout || null;
+                const trades = Number(holdout?.trades ?? 0);
+                const totalPnl = Number(holdout?.totalPnl ?? NaN);
+                const profitFactor = Number(holdout?.profitFactor ?? NaN);
+                const maxDrawdown = Number(holdout?.maxDrawdown ?? NaN);
+                const passed = Boolean(
+                    holdout &&
+                    Number.isFinite(trades) && trades >= this.proofPolicy.minHoldoutTrades &&
+                    Number.isFinite(totalPnl) && totalPnl > 0 &&
+                    Number.isFinite(profitFactor) && profitFactor >= this.proofPolicy.minProfitFactor &&
+                    Number.isFinite(maxDrawdown) && maxDrawdown <= this.proofPolicy.maxDrawdown
+                );
+                evaluations[beeKey] = { passed, trades, totalPnl, profitFactor, maxDrawdown };
+                if (passed) qualifiedBees.push(beeKey);
+            }
+
+            this._lastProofSummary = {
+                evaluatedAt,
+                sourceFile: newest.name,
+                policy: { ...this.proofPolicy },
+                qualifiedBees,
+                evaluations,
+                reason: qualifiedBees.length > 0 ? 'qualified_by_holdout_proof' : 'no_bee_passed_holdout_proof'
+            };
+            return this._lastProofSummary;
+        } catch (error) {
+            this._lastProofSummary = {
+                evaluatedAt,
+                sourceFile: null,
+                policy: { ...this.proofPolicy },
+                qualifiedBees: [],
+                evaluations: {},
+                reason: `proof_evaluation_error:${error.message}`
+            };
+            return this._lastProofSummary;
+        }
+    }
+
+    /**
+     * Start BeeBots automatically in proof-gated mode: runs on tick cadence when
+     * trading-intent allows mission paper entries, admitting only bees that pass OKX holdout proof.
+     */
+    async startAutoProofGated({ bootDelayMs = 60_000 } = {}) {
+        if (this.isRunning) return;
+        this.autoProofGated = true;
+        this.isRunning = true;
+
+        try {
+            await this.reporter.connect();
+        } catch (err) {
+            console.warn('[SomaBeeService] Discord reporter connect warning:', err.message);
+        }
+
+        if (this.tickTimer) clearInterval(this.tickTimer);
+        if (this.digestTimer) clearInterval(this.digestTimer);
+        if (this.bootTimer) clearTimeout(this.bootTimer);
+
+        this.tickTimer = setInterval(() => this.tick(), this.tickIntervalMs);
+        this.tickTimer.unref?.();
+
+        this.digestTimer = setInterval(() => this.sendDigest(), this.digestIntervalMs);
+        this.digestTimer.unref?.();
+
+        if (bootDelayMs <= 0) {
+            await this.tick();
+        } else {
+            this.bootTimer = setTimeout(() => {
+                this.bootTimer = null;
+                if (this.isRunning) this.tick();
+            }, bootDelayMs);
+            this.bootTimer.unref?.();
+        }
+
+        const proof = this._resolveProofQualifiedBees();
+        console.log(`[SomaBeeService] 🐝 Proof-gated auto mode armed. Qualified bees: [${proof.qualifiedBees.join(', ') || 'none yet — holding entries until OKX holdout proof passes'}]`);
     }
 
     /**
@@ -83,11 +215,20 @@ export class SomaBeeService {
         try {
             this.lastTickTime = new Date().toISOString();
             const allowEntries = this._entriesAllowed();
-            if (!allowEntries && !Object.values(this.engine.state.bees || {}).some(bee => bee.position)) {
+            const hasOpenPosition = Object.values(this.engine.state.bees || {}).some(bee => bee.position);
+            if (!allowEntries && !hasOpenPosition) {
                 return { skipped: true, reason: 'trading_intent_stopped' };
             }
+            let tickOptions = { allowEntries };
+            if (this.autoProofGated) {
+                const proof = this._resolveProofQualifiedBees();
+                if (allowEntries && proof.qualifiedBees.length === 0 && !hasOpenPosition) {
+                    return { skipped: true, reason: 'awaiting_okx_holdout_proof', autoProofGating: proof };
+                }
+                tickOptions = { allowEntries, allowedBees: proof.qualifiedBees };
+            }
             this._refreshSharedTuning();
-            const report = await this.engine.tick({ allowEntries });
+            const report = await this.engine.tick(tickOptions);
             return report;
         } catch (err) {
             console.error('[SomaBeeService] Tick execution failed:', err.message);
@@ -111,21 +252,42 @@ export class SomaBeeService {
 
     _entriesAllowed() {
         try {
-            const intent = JSON.parse(fs.readFileSync(this.intentPath, 'utf8'));
-            return allowsAutonomousEntries(normalizeTradingIntent(intent));
+            const intent = normalizeTradingIntent(JSON.parse(fs.readFileSync(this.intentPath, 'utf8')));
+            return allowsAutonomousEntries(intent) || (this.autoProofGated && intent.paperMissionEnabled === true);
         } catch {
             return false;
         }
     }
 
     /**
-     * Send portfolio digest to Discord
+     * Send portfolio digest to Discord (only when state changes or forced)
      */
-    async sendDigest() {
+    async sendDigest(force = false) {
         try {
             const summary = this.engine.getPortfolioSummary();
+            const currentTrades = summary.totalTrades ?? 0;
+            const currentEquity = Number(summary.totalEquity || 0).toFixed(2);
+            const currentOpen = summary.openPositions ?? 0;
+
+            if (!force && this._lastDigestState) {
+                const tradesChanged = currentTrades !== this._lastDigestState.totalTrades;
+                const equityChanged = Math.abs(currentEquity - this._lastDigestState.totalEquity) >= 0.05;
+                const positionsChanged = currentOpen !== this._lastDigestState.openPositions;
+
+                if (!tradesChanged && !equityChanged && !positionsChanged) {
+                    console.log(`[SomaBeeService] 💤 Trading state unchanged (Trades: ${currentTrades}, Equity: $${currentEquity}, Open: ${currentOpen}). Suppressing redundant Discord digest.`);
+                    return;
+                }
+            }
+
+            this._lastDigestState = {
+                totalTrades: currentTrades,
+                totalEquity: currentEquity,
+                openPositions: currentOpen
+            };
+
             await this.reporter.postDigest(summary);
-            console.log('[SomaBeeService] 📊 Posted hourly portfolio digest to Discord.');
+            console.log('[SomaBeeService] 📊 Posted portfolio digest to Discord.');
         } catch (err) {
             console.error('[SomaBeeService] Failed to post digest:', err.message);
         }
@@ -145,13 +307,16 @@ export class SomaBeeService {
     }
 
     getStatus() {
+        const proof = this._lastProofSummary || this._resolveProofQualifiedBees();
         return {
             isRunning: this.isRunning,
+            autoProofGated: this.autoProofGated,
             lastTickTime: this.lastTickTime,
             tickIntervalMs: this.tickIntervalMs,
             regime: this.engine.regimeAdapter?.getCurrentRegime() || 'RANGING',
             riskSummary: this.engine.riskGate?.getRiskSummary(),
-            portfolio: this.engine.getPortfolioSummary()
+            portfolio: this.engine.getPortfolioSummary(),
+            autoProofGating: proof
         };
     }
 }

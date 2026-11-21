@@ -1,37 +1,71 @@
 import os from 'os';
 import path from 'path';
 import { isDiscordFeedbackOrCritique } from './DiscordTurnPolicy.js';
+import comparison from '../../core/DiscordComparisonReport.cjs';
 
 const clean = value => String(value || '').replace(/^\s*(?:hey\s+)?soma[,\s:]*/i, '').trim();
 
-const WORK_VERB = '(?:build|create|develop|implement|consolidate|compile|combine|merge|synthesi[sz]e|organize|formulate|research|investigate|study|search|find|fix|repair|diagnose|optimi[sz]e|refactor|write|prepare|generate|run|execute|backtest|simulate|test)';
+const WORK_VERB = '(?:build|create|develop|implement|consolidate|compile|combine|merge|synthesi[sz]e|organize|formulate|research|investigate|study|search|find|fix|repair|patch|edit|update|apply|make|change|diagnose|optimi[sz]e|refactor|write|prepare|generate|run|execute|backtest|simulate|test)';
+const COMPARISON_REPORT = /^(?:(?:please|(?:can|could|would) you)\s+)?(?:\/(?:queue|goal)\s+(?:to\s+)?|queue\s+(?:a\s+)?(?:background\s+)?(?:job|task|goal)\s+to\s+)?(?:save|write)\b[^\r\n]{0,200}\b(?:comparison|overlap|supplied (?:reference )?lists)\b[^\r\n]{0,100}\breport\b/i;
+const NO_REPORT = /\b(?:don't|do not|never)\s+(?:save|write)\b/i;
+const NUMBERED_COMPARISON = /^1[.)]\s+((?:study|list)\s+[ab]\b[^\r\n]+)\r?\n\s*2[.)]\s+([^\r\n]+)$/i;
+const ARCHITECTURE_SWEEP = /^(?:no[, ]+it(?:'|’)?s\s+ok(?:ay)?[, ]+)?(?:(?:just|please)\s+)?(?:(?:scrub|scrape|search|browse)\s+(?:the\s+)?(?:internet|web)\s+(?:and\s+(?:try to\s+)?find|for)\s+(?:(?:some|good)\s+)*(?:(?:soma|software|ai|agent)\s+)?architecture|research\s+(?:soma(?:'s)?\s+architecture|(?:software|ai agent)\s+architecture\s+for\s+soma))[.!]*$/i;
+
+export function suppliedComparisonQuestion(input = '') {
+    const text = clean(input);
+    const question = /(?:^|[.!?;]\s+)(?:which|what)\s+(?:references?|citations?|ids?)\b[^?\r\n]{0,140}\b(?:overlap|share[ds]?|common|unique)\b[^?\r\n]*\?\s*(?:Count each ID once[.!]?\s*)?$/i;
+    return /^(?:study|list)\s+[ab]\b/i.test(text) && question.test(text) ? comparison.parseLists(text) : null;
+}
+
+function comparisonReportRequest(text) {
+    if (NO_REPORT.test(text)) return null;
+    if (COMPARISON_REPORT.test(text)) return { combined: false };
+    const steps = NUMBERED_COMPARISON.exec(text);
+    if (steps && suppliedComparisonQuestion(steps[1]) && COMPARISON_REPORT.test(steps[2])) return { combined: true };
+    return null;
+}
 
 export function isExplicitGoalAuthorization(input = '') {
     const text = clean(input);
     if (!text || isDiscordFeedbackOrCritique(text) || /\b(?:no goal|don'?t que(?:ue)?|do not que(?:ue)?|without (?:setting up |creating )?(?:a )?(?:queued |background )?(?:goal|task|job)|no background|just (?:answer|tell me|chat)|chat only)\b/i.test(text)) {
         return false;
     }
+    if (comparisonReportRequest(text)) return true;
+    if (ARCHITECTURE_SWEEP.test(text)) return true;
+    // A bare work verb names no task. In chat, "test" is commonly a probe.
+    if (new RegExp(`^${WORK_VERB}$`, 'i').test(text)) return false;
 
-    // Status, explanation, and brainstorming questions are conversation. They
-    // may contain words such as "research", "fix", or "goal", but they do not
-    // authorize a durable executor job.
-    if (/^(?:how(?:'s|s| is| has| have| did| do| would| could| should)?|what(?:'s| is| are| was| were| did| do| would| could| should)?|why|who|where|when|is|are|am|do|does|did|have|has|can we|could we|should we)\b/i.test(text)) {
-        return false;
+    // Direct action commands or explicit requests to make edits/fixes override conversational inquiry checks
+    const isDirectActionOverride = /\b(?:can|could|would|will)\s+(?:you\s+)?(?:make\s+(?:those|the|these)\s+(?:edits|fixes|changes)|apply\s+(?:those|the|these)\s+(?:edits|fixes|changes)|do\s+(?:the\s+work|it))\b/i.test(text)
+        || /\b(?:implement|apply|make)\s+(?:the|those|these)\s+(?:fixes|edits|changes)\b/i.test(text)
+        || /\b(?:stop\s+(?:talking|speaking)\s+about\s+it\s+and\s+)?(?:just\s+)?do\s+the\s+work\b/i.test(text)
+        || /\b(?:act\s+and\s+do\s+(?:shit|work|it))\b/i.test(text);
+
+    if (!isDirectActionOverride) {
+        // Status, explanation, and brainstorming questions are conversation. They
+        // may contain words such as "research", "fix", or "goal", but they do not
+        // authorize a durable executor job.
+        if (/^(?:how(?:'s|s| is| has| have| did| do| would| could| should)?|what(?:'s| is| are| was| were| did| do| would| could| should)?|why|who|where|when|is|are|am|do|does|did|have|has|can we|could we|should we)\b/i.test(text)) {
+            return false;
+        }
+
+        // Vague conversational questions about "fixing it" or persona restoration
+        if (/^(?:yeah|yea|well|ok|okay|so|oh|i see)[, ]+.*can you fix it\??$/i.test(text)) {
+            return false;
+        }
+        if (/\b(?:fix\s+her|shes\s+back\s+to\s+her\s*self|back\s+to\s+her\s*self)\b/i.test(text)) {
+            return false;
+        }
     }
 
-    // Vague conversational questions about "fixing it" or persona restoration
-    if (/^(?:yeah|yea|well|ok|okay|so|oh|i see)[, ]+.*can you fix it\??$/i.test(text)) {
-        return false;
-    }
-    if (/\b(?:fix\s+her|shes\s+back\s+to\s+her\s*self|back\s+to\s+her\s*self)\b/i.test(text)) {
-        return false;
-    }
-
-    return new RegExp(`\\b(?:can|could|would|will)\\s+you\\s+(?:please\\s+)?${WORK_VERB}\\b`, 'i').test(text)
-        || new RegExp(`^(?:ok(?:ay)?[,! ]+|yeah[,! ]+|please\\s+)?${WORK_VERB}\\b`, 'i').test(text)
+    return isDirectActionOverride
+        || new RegExp(`\\b(?:can|could|would|will)\\s+you\\s+(?:please\\s+)?${WORK_VERB}\\b`, 'i').test(text)
+        || (!/^(?:(?:ok(?:ay)?|yeah)[,! ]+)?study\s+(?:[a-z0-9-]+|[a-z]+\s+study)\s+(?:cites?|lists?|includes?|uses?|reports?|found|shows?|references?|has|had)\b/i.test(text)
+            && new RegExp(`^(?:ok(?:ay)?[,! ]+|yeah[,! ]+|please\\s+)?${WORK_VERB}\\b`, 'i').test(text))
         || new RegExp(`^(?:ok(?:ay)?[,! ]+|yeah[,! ]+)?(?:let['’]?s|lets)\\s+${WORK_VERB}\\b`, 'i').test(text)
         || /^(?:\/goal|\/queue|queue\s+(?:a\s+|an\s+)?(?:background\s+|autonomous\s+)*(?:goal|task|job|research|diagnostic)|start\s+(?:a\s+|an\s+)?(?:background\s+|autonomous\s+)*(?:goal|task|job|research|diagnostic|paper\s+trading))\b/i.test(text)
-        || /\b(?:go ahead(?: and)?|please do|do it|make it happen)\b/i.test(text);
+        || /\b(?:go ahead(?: and)?|please do|do it|make it happen)\b/i.test(text)
+        || /^(?:yes(?: proceed)?|proceed|make it happen|do it|just do it|stop asking(?: to proceed)? and just do it[!.]*|(?:let['’]?s|lets) do it(?:\s+if you can)?)$/i.test(text);
 }
 
 export function extractFileSearchRequest(input = '', workspace = process.cwd()) {
@@ -62,6 +96,14 @@ export function extractFileSearchRequest(input = '', workspace = process.cwd()) 
 export function classifyPersistentTask(input = '') {
     const text = clean(input);
     if (text.length < 12 || isDiscordFeedbackOrCritique(text)) return null;
+    if (ARCHITECTURE_SWEEP.test(text) && isExplicitGoalAuthorization(text)) {
+        return { kind: 'research', category: 'research', domain: 'soma_architecture', request: text };
+    }
+    const comparisonReport = comparisonReportRequest(text);
+    if (comparisonReport && isExplicitGoalAuthorization(text)) {
+        return { kind: 'comparison_report', category: 'operational', domain: 'supplied_lists', request: text, ...comparisonReport };
+    }
+    if (COMPARISON_REPORT.test(text) || NUMBERED_COMPARISON.test(text)) return null;
     if (/\b(make|generate|draw|create|render|turn|convert|transform|redraw|edit)\b.{0,80}\b(image|picture|photo|art|illustration|visual|this)\b/i.test(text)
         && !/\b(app|application|website|tool|program|code|api)\b/i.test(text)) return null;
 

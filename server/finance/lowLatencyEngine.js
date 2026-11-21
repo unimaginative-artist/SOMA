@@ -189,16 +189,30 @@ class LowLatencyTradingEngine extends EventEmitter {
                         ws.send(JSON.stringify({ action: 'subscribe', trades: pairs, quotes: pairs }));
                         this.emit('alpaca_crypto_connected');
                     } else if (msg.T === 'q') {
-                        this.handleTick({ symbol: msg.S, price: (Number(msg.bp) + Number(msg.ap)) / 2,
-                            bid: Number(msg.bp), ask: Number(msg.ap), timestamp: Date.parse(msg.t),
+                        const bid = Number(msg.bp);
+                        const ask = Number(msg.ap);
+                        const ts = Date.parse(msg.t) || Date.now();
+                        if (!this._latestQuotes) this._latestQuotes = new Map();
+                        if (bid > 0 && ask >= bid) {
+                            this._latestQuotes.set(msg.S, { bid, ask, timestamp: ts });
+                        }
+                        this.handleTick({ symbol: msg.S, price: (bid + ask) / 2,
+                            bid, ask, timestamp: ts,
                             source: 'alpaca_crypto_us', exchange: 'alpaca_crypto', executionEligible: true,
                             receiveTime: Number(receiveTime / 1000n) });
                     } else if (msg.T === 't') {
+                        const ts = new Date(msg.t).getTime() || Date.now();
+                        const cachedQuote = this._latestQuotes?.get(msg.S) || null;
+                        const freshQuote = cachedQuote && Math.abs(ts - cachedQuote.timestamp) <= 15_000;
                         this.handleTick({
                             symbol: msg.S,                       // 'BTC/USD' — normalizeSymbol maps to BTC-USD
                             price: parseFloat(msg.p),
                             size: parseFloat(msg.s),
-                            timestamp: new Date(msg.t).getTime(),
+                            bid: freshQuote ? cachedQuote.bid : undefined,
+                            ask: freshQuote ? cachedQuote.ask : undefined,
+                            source: 'alpaca_crypto_us',
+                            executionEligible: Boolean(freshQuote),
+                            timestamp: ts,
                             receiveTime: Number(receiveTime / 1000n),
                             exchange: 'alpaca_crypto'
                         });
@@ -322,12 +336,19 @@ class LowLatencyTradingEngine extends EventEmitter {
             if (!this._lastBroadcast) this._lastBroadcast = {};
             if (now - (this._lastBroadcast[tick.symbol] || 0) >= 250) {
                 this._lastBroadcast[tick.symbol] = now;
-                messageBroker.emit('market.price_tick', {
+                const tickPayload = {
                     symbol: this.normalizeSymbol(tick.symbol),
                     price: tick.price,
+                    bid: tick.bid,
+                    ask: tick.ask,
                     volume: tick.size || 0,
                     timestamp: tick.timestamp || now
-                });
+                };
+                if (typeof messageBroker.publish === 'function') {
+                    messageBroker.publish('market.price_tick', tickPayload);
+                } else {
+                    messageBroker.emit?.('market.price_tick', tickPayload);
+                }
             }
         } catch { /* non-fatal */ }
 
@@ -353,11 +374,22 @@ class LowLatencyTradingEngine extends EventEmitter {
         return map[symbol] || symbol;
     }
 
+    _assertDirectOrderAllowed(symbol) {
+        if (global.SOMA_TRADING_MISSION?.state?.controlled) {
+            throw new Error(`Direct LowLatency broker order rejected for ${symbol}: Paper Mission Autopilot owns execution (live trading disabled)`);
+        }
+        const registryTrader = global.SOMA_AUTONOMOUS_REGISTRY?.get?.(this.normalizeSymbol(symbol));
+        if (registryTrader?.paperMode) {
+            throw new Error(`Direct LowLatency broker order rejected for ${symbol}: active session is in paper mode`);
+        }
+    }
+
     /**
      * Execute order with minimal latency
      * Pre-positioned orders fire immediately without HTTP round-trip
      */
     async executeOrderFast(symbol, side, qty, orderType = 'market') {
+        this._assertDirectOrderAllowed(symbol);
         const startTime = process.hrtime.bigint();
 
         try {
@@ -412,6 +444,7 @@ class LowLatencyTradingEngine extends EventEmitter {
      * This eliminates order submission latency
      */
     async prePositionOrder(symbol, side, qty, limitPrice = null) {
+        this._assertDirectOrderAllowed(symbol);
         try {
             console.log(`[LowLatency] Pre-positioning ${side} order for ${symbol} @ ${limitPrice || 'market'}`);
 
@@ -421,7 +454,8 @@ class LowLatencyTradingEngine extends EventEmitter {
                 side,
                 qty,
                 limitPrice ? 'limit' : 'market',
-                'gtc' // Good Till Cancel - stays active
+                'gtc', // Good Till Cancel - stays active
+                limitPrice
             );
 
             const key = `${symbol}_${side}_${limitPrice ? 'limit' : 'market'}`;

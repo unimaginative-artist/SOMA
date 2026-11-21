@@ -418,14 +418,16 @@ export class SomaServiceBridge {
               yield { updateId: streamMsgId, historyItems: [{ id: streamMsgId, type: 'response', content: fullText, streaming: true }] };
             } else if (evt.timeout || evt.error) {
               completed = true;
-              const errText = evt.response || evt.error || 'Taking too long. Try again.';
+              const errText = evt.response || evt.message || evt.error || 'Taking too long. Try again.';
               if (progressVisible) yield { replaceId: progressId, historyItems: [] };
-              yield { updateId: streamMsgId, historyItems: [{ id: streamMsgId, type: 'error', content: errText, streaming: false, retryable: true, errorCode: evt.errorCode }] };
+              yield { updateId: streamMsgId, historyItems: [{ id: streamMsgId, type: 'error', content: errText, streaming: false,
+                metadata: evt.metadata, retryable: evt.retryable ?? true, errorCode: evt.errorCode }] };
             } else if (evt.done) {
               completed = true;
               if (progressVisible) yield { replaceId: progressId, historyItems: [] };
-              const finalText = (evt.response || fullText).trim();
-              yield { updateId: streamMsgId, historyItems: [{ id: streamMsgId, type: 'response', content: finalText, streaming: false, metadata: evt.metadata }] };
+              const finalText = String(evt.response || evt.message || fullText).trim();
+              const failed = evt.success === false && ['blocked', 'failed', 'cancelled'].includes(evt.metadata?.execution?.state);
+              yield { updateId: streamMsgId, historyItems: [{ id: streamMsgId, type: failed ? 'error' : 'response', content: finalText, streaming: false, metadata: evt.metadata }] };
             }
           }
         if (progressVisible) yield { replaceId: progressId, historyItems: [] };
@@ -437,18 +439,19 @@ export class SomaServiceBridge {
 
       // Non-streaming path (deep thinking or SSE not supported)
       const data = await response.json();
-
-      if (data.success) {
+      const responseText = String(data.response || data.message || data.error || '').trim();
+      const failed = data.success === false && (!data.metadata?.execution || ['blocked', 'failed', 'cancelled'].includes(data.metadata.execution.state));
+      if (data.success || responseText) {
         // Enhanced response with metadata from new endpoint
-        const responseText = data.message || data.response;
 
         // Check for directive (e.g., open_pulse)
-        if (data.metadata?.directive === 'open_pulse') {
+        if (data.success && data.metadata?.directive === 'open_pulse') {
           yield {
             historyItems: [{
               id: Date.now(),
               type: 'response',
-              content: responseText
+              content: responseText,
+              metadata: data.metadata
             }],
             directive: { type: 'request_pulse_confirmation' }
           };
@@ -458,12 +461,14 @@ export class SomaServiceBridge {
         // Parse for task markers: [WORKING:task description] and [COMPLETE:task description]
         const historyItems = [];
         let cleanResponse = responseText;
+        const verifiedComplete = data.metadata?.execution?.done === true && data.metadata.execution.verification?.passed === true;
+        const hasObservedWork = data.metadata?.execution?.state === 'executing' && data.metadata.execution.toolsUsed?.length > 0;
 
         // Check for working markers
         const workingRegex = /\[WORKING:([^\]]+)\]/g;
         const workingMatches = [...responseText.matchAll(workingRegex)];
         for (const match of workingMatches) {
-          historyItems.push({
+          if (hasObservedWork) historyItems.push({
             id: Date.now() + Math.random(),
             type: 'working',
             content: match[1],
@@ -476,7 +481,7 @@ export class SomaServiceBridge {
         const completeRegex = /\[COMPLETE:([^\]]+)\]/g;
         const completeMatches = [...responseText.matchAll(completeRegex)];
         for (const match of completeMatches) {
-          historyItems.push({
+          if (verifiedComplete) historyItems.push({
             id: Date.now() + Math.random(),
             type: 'complete',
             content: `✓ ${match[1]}`
@@ -486,7 +491,8 @@ export class SomaServiceBridge {
 
         // For deep thinking mode, show full ThinkingBox with reasoning details
         // For regular queries, just show clean response
-        const finalText = cleanResponse.trim();
+        if (historyItems.length) yield { historyItems };
+        const finalText = cleanResponse.trim() || responseText.replace(/\[(?:WORKING|COMPLETE):([^\]]+)\]/g, '$1').trim();
         if (deepThinking) {
           yield {
             updateId: thinkingId,
@@ -497,8 +503,10 @@ export class SomaServiceBridge {
               isThinking: false,
               streamedText: finalText,
               confidence: data.metadata?.confidence,
+              metadata: data.metadata,
+              error: failed,
               uncertainty: data.metadata?.uncertainty,
-              toolsUsed: data.metadata?.toolsUsed || [],
+              toolsUsed: data.metadata?.execution?.toolsUsed || data.metadata?.toolsUsed || [],
               debate: data.metadata?.debate,
               ideas: data.metadata?.ideas,
             }]
@@ -509,13 +517,14 @@ export class SomaServiceBridge {
             replaceId: thinkingId,
             historyItems: [{
               id: Date.now(),
-              type: 'response',
-              content: finalText
+              type: failed ? 'error' : 'response',
+              content: finalText,
+              metadata: data.metadata
             }]
           };
         }
       } else {
-        yield { historyItems: [{ id: Date.now(), type: 'error', content: data.error || 'Reasoning failed' }] };
+        yield { replaceId: thinkingId, historyItems: [{ id: Date.now(), type: 'error', content: 'No reply was returned.', metadata: data.metadata }] };
       }
     } catch (error) {
       const message = error.name === 'AbortError' ? 'Request stopped.' : `Error: ${error.message}`;

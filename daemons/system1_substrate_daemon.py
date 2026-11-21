@@ -20,6 +20,10 @@ import json
 import asyncio
 from typing import Any, Dict, List, Optional
 from aiohttp import web
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from model_resource_lease import ModelResourceLease
 
 # Ensure stdout handles unicode cleanly on Windows
 try:
@@ -40,6 +44,11 @@ PREDICT_LOCK = asyncio.Lock()
 
 
 def load_laya_agent():
+    with ModelResourceLease(owner="SOMA System 1 startup", kind="inference"):
+        _load_laya_agent_unlocked()
+
+
+def _load_laya_agent_unlocked():
     """Load Laya System 1 decision agent onto CUDA or CPU."""
     global AGENT, MODEL_NAME
     import torch
@@ -50,7 +59,7 @@ def load_laya_agent():
 
     # Priority: Local fine-tuned checkpoint -> Cached snapshot -> HuggingFace repo
     custom_model_dir = os.path.join(os.getcwd(), "models", "laya-soma-v1")
-    snapshot_dir = r"C:\Users\YOUR_USER\.cache\huggingface\hub\models--convaiinnovations--laya\snapshots\1c5edc17a7acd8701df6fc341c0d179f1c62c982"
+    snapshot_dir = r"C:\Users\owner\.cache\huggingface\hub\models--convaiinnovations--laya\snapshots\1c5edc17a7acd8701df6fc341c0d179f1c62c982"
 
     if os.path.exists(os.path.join(custom_model_dir, "model.safetensors")):
         model_target = custom_model_dir
@@ -97,6 +106,20 @@ def load_laya_agent():
 
 
 async def run_predict_safe(loop, state, questions):
+    async with PREDICT_LOCK:
+        with ModelResourceLease(owner="SOMA System 1", kind="inference"):
+            task = asyncio.create_task(_run_predict_admitted(loop, state, questions))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # Executor cancellation cannot stop GPU work; retain ownership until it finishes.
+                try:
+                    await task
+                finally:
+                    raise
+
+
+async def _run_predict_admitted(loop, state, questions):
     """Executes non-autoregressive forward pass with automatic self-healing on CUDA WDDM context reset."""
     global AGENT
     try:

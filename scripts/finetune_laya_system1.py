@@ -53,7 +53,7 @@ from laya.common import (
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_DATA_PATH = os.path.join(BASE_DIR, "data", "distillation", "system1_train_dataset.jsonl")
-DEFAULT_SNAPSHOT_DIR = r"C:\Users\YOUR_USER\.cache\huggingface\hub\models--convaiinnovations--laya\snapshots\1c5edc17a7acd8701df6fc341c0d179f1c62c982"
+DEFAULT_SNAPSHOT_DIR = r"C:\Users\owner\.cache\huggingface\hub\models--convaiinnovations--laya\snapshots\1c5edc17a7acd8701df6fc341c0d179f1c62c982"
 DEFAULT_OUTPUT_DIR = os.path.join(BASE_DIR, "models", "laya-soma-v1")
 
 

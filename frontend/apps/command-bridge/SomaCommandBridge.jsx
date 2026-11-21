@@ -18,6 +18,7 @@ import { ToastContainer, toast } from 'react-toastify';
 import 'react-toastify/dist/ReactToastify.css';
 
 import somaBackend from './somaBackend';
+import { cleanProactiveText, isDisplayableProactiveMessage } from './proactiveChatPolicy';
 import { getSharedSessionId } from './utils/sharedSession';
 import Orb from './panels/Orb';
 import SynthWave from './components/SynthWave';
@@ -38,6 +39,7 @@ import SkillProficiencyRadar from './components/SkillProficiencyRadar';
 import MindsEye from './components/MindsEye';
 import BeliefNetworkViewer from './components/BeliefNetworkViewer';
 import DreamInsights from './components/DreamInsights';
+import StoryEditorialPanel from './components/StoryEditorialPanel';
 import TheoryOfMindPanel from './components/TheoryOfMindPanel';
 import SystemDiagnosticsApp from './components/SystemDiagnosticsApp';
 import SomaStatusStrip from './components/SomaStatusStrip';
@@ -883,6 +885,9 @@ const SomaCommandBridge = () => {
   const firstConnect = useRef(true);       // suppress repeated "established" toasts
   const lastConnectToast = useRef(0);      // debounce: min 60s between toasts
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  useEffect(() => {
+    if (activeModule === 'kevin' && window.matchMedia('(max-width: 639px)').matches) setSidebarCollapsed(true);
+  }, [activeModule]);
   const [showOnboarding, setShowOnboarding] = useState(() => !localStorage.getItem('soma_onboarded'));
 
   // SOMA Status Strip State
@@ -1240,7 +1245,8 @@ const SomaCommandBridge = () => {
 
   useEffect(() => {
     const onProactiveSpeak = (payload) => {
-      const text = payload.message || payload.text;
+      if (!isDisplayableProactiveMessage(payload)) return;
+      const text = cleanProactiveText(payload.message || payload.text);
       if (!text) return;
       if (!isOrbConnectedRef.current || isTalkingRef.current || isListeningRef.current) {
         // Orb not ready — hold the greeting until Neural Link connects
@@ -1836,7 +1842,8 @@ const SomaCommandBridge = () => {
     });
 
     somaBackend.on('soma_proactive', (payload) => {
-      const text = payload.message || payload.text || String(payload);
+      if (!isDisplayableProactiveMessage(payload)) return;
+      const text = cleanProactiveText(payload.message || payload.text || '');
       if (!text) return;
       toast.info(`ðŸ’œ SOMA: ${text.substring(0, 100)}${text.length > 100 ? 'â€¦' : ''}`, { theme: 'dark', autoClose: 8000 });
       setActivityStream(prev => [
@@ -2563,6 +2570,9 @@ const SomaCommandBridge = () => {
               <BeliefNetworkViewer isConnected={isConnected} />
               <DreamInsights isConnected={isConnected} />
             </div>
+
+            {/* SOMA Creative & Saga Restoration Workspace */}
+            <StoryEditorialPanel />
 
             <div className="grid grid-cols-3 gap-6">
               <TheoryOfMindPanel isConnected={isConnected} />
@@ -3949,9 +3959,6 @@ const SomaCommandBridge = () => {
             </div>
           </div>
         )}
-
-        {/* FORECASTER MODULE */}
-        {activeModule === 'forecaster' && <ForecasterApp />}
 
         {/* MISSION CONTROL MODULE */}
         {activeModule === 'mission_control' && <MissionControlApp somaBackend={somaBackend} isConnected={isConnected} />}

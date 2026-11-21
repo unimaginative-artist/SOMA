@@ -35,10 +35,14 @@ class BraveSearchAdapter {
 
     // Load API key from environment
     const envLoader = getEnvLoader();
-    this.apiKey = config.apiKey || envLoader.get('BRAVE_SEARCH_API_KEY');
+    const envKey = envLoader.get('BRAVE_SEARCH_API_KEY');
+    this.apiKey = (config.apiKey !== undefined && config.apiKey !== null) ? config.apiKey : envKey;
 
     if (!this.apiKey) {
-      throw new Error('Brave Search API key required. Set BRAVE_SEARCH_API_KEY in .env');
+      logger.warn(`[${this.name}] BRAVE_SEARCH_API_KEY not configured — activating zero-cost DuckDuckGo & Google News RSS fallback`);
+      this.fallbackMode = true;
+    } else {
+      this.fallbackMode = false;
     }
 
     // Metrics
@@ -98,6 +102,7 @@ class BraveSearchAdapter {
             success: true,
             query,
             results,
+            warnings: this.lastSearchWarning ? [this.lastSearchWarning] : [],
             count: results.length,
             elapsed,
             timestamp: new Date().toISOString()
@@ -134,6 +139,11 @@ class BraveSearchAdapter {
    * @private
    */
   async _searchBrave(query, options = {}) {
+    this.lastSearchWarning = null;
+    if (this.fallbackMode || !this.apiKey) {
+      return await this._searchDuckDuckGoFallback(query, options);
+    }
+
     const count = options.maxResults || this.maxResults;
 
     // Brave Search Web Search API
@@ -148,14 +158,18 @@ class BraveSearchAdapter {
       }
     });
 
-    const data = JSON.parse(response.body);
-
     // Check for rate limit
     if (response.statusCode === 429) {
       this.metrics.rateLimitHits++;
       const retryAfter = response.headers['retry-after'] || '60';
       throw new RateLimitError('Brave Search rate limit exceeded', parseInt(retryAfter, 10));
     }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      this.lastSearchWarning = `Brave returned HTTP ${response.statusCode}; results came from the public-search fallback.`;
+      return await this._searchDuckDuckGoFallback(query, options);
+    }
+    const data = JSON.parse(response.body);
 
     // Parse Brave Search response
     const results = [];
@@ -175,6 +189,93 @@ class BraveSearchAdapter {
   }
 
   /**
+   * Zero-cost fallback search using DuckDuckGo HTML scraping
+   * @private
+   */
+  async _searchDuckDuckGoFallback(query, options = {}) {
+    const count = options.maxResults || this.maxResults;
+    const fetch = require('node-fetch');
+    const cheerio = require('cheerio');
+    const searchUrl = `https://duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+
+    const res = await fetch(searchUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+      },
+      timeout: this.timeout
+    });
+
+    if (!res.ok) {
+      throw new Error(`DuckDuckGo fallback search failed with status: ${res.status}`);
+    }
+
+    const html = await res.text();
+    const $ = cheerio.load(html);
+    const results = [];
+
+    $('.result').each((_, el) => {
+      if (results.length >= count) return false;
+      const titleEl = $(el).find('a.result__a');
+      const snippetEl = $(el).find('.result__snippet');
+      let href = titleEl.attr('href') || '';
+
+      if (href.includes('uddg=')) {
+        try {
+          const match = href.match(/uddg=([^&]+)/);
+          if (match) href = decodeURIComponent(match[1]);
+        } catch {}
+      }
+
+      const title = titleEl.text().trim();
+      const snippet = snippetEl.text().trim();
+      if (title && href.startsWith('http')) {
+        results.push({
+          title,
+          url: href,
+          snippet,
+          source: 'DuckDuckGo (Free Scrape)'
+        });
+      }
+    });
+
+    if (!results.length && /captcha|anomaly-modal|verify.{0,20}human/i.test(html)) {
+      throw new Error('DuckDuckGo returned a browser challenge; search coverage is unavailable.');
+    }
+    return results;
+  }
+
+  /**
+   * Zero-cost news fallback using Google News RSS feed
+   * @private
+   */
+  async _searchGoogleNewsRSS(query, options = {}) {
+    const count = options.maxResults || this.maxResults;
+    const fetch = require('node-fetch');
+    const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      timeout: this.timeout
+    });
+    const xml = await res.text();
+    const results = [];
+    const regex = /<item>[\s\S]*?<title>(.*?)<\/title>[\s\S]*?<link>(.*?)<\/link>/g;
+    let match;
+    while ((match = regex.exec(xml)) !== null && results.length < count) {
+      let title = match[1].replace(/<!\[CDATA\[(.*?)\]\]>/g, '$1')
+        .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+      let link = match[2];
+      results.push({
+        title,
+        url: link,
+        snippet: title,
+        source: 'Google News RSS'
+      });
+    }
+    return results;
+  }
+
+  /**
    * News search - Enhanced
    */
   async searchNews(query, options = {}) {
@@ -185,6 +286,10 @@ class BraveSearchAdapter {
       withRetry(
         async () => {
           logger.info(`[${this.name}:News] Searching: "${query}"`);
+
+          if (this.fallbackMode || !this.apiKey) {
+            return await this._searchGoogleNewsRSS(query, options);
+          }
 
           const count = options.maxResults || this.maxResults;
           const endpoint = `https://api.search.brave.com/res/v1/news/search?q=${encodeURIComponent(query)}&count=${count}`;

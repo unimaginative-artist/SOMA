@@ -11,6 +11,8 @@ import os from 'os';
 import { execFile } from 'child_process';
 import bannedNodes from '../services/GMNBannedNodes.js';
 import toolRegistry from '../../core/ToolRegistry.js';
+import { APPROVED_ARBITERS, REVIEWED_ARBITER_LIFECYCLE, approvedArbiter, inspectArbiterCard,
+    resolveArbiterLifecycleSelector, scanArbiterCards } from '../../core/ArbiterToolbelt.js';
 import { recordCapabilityTruth, recordTruth } from '../../core/TruthLedger.js';
 import { analyzeImageFile, imageMimeType, isImageFile } from '../utils/LocalVisionFileAnalyzer.js';
 import { resolveWithinRoot } from '../../core/PathSafety.js';
@@ -18,6 +20,11 @@ import { CommandPolicyEngine } from '../../core/CommandPolicyEngine.js';
 import { ExecutionEventLedger } from '../../core/ExecutionEventLedger.js';
 import { ExecutionProfileRegistry } from '../../core/ExecutionProfileRegistry.js';
 import { MissionReplayRunner } from '../../core/MissionReplayRunner.js';
+import { registerComputerDiscoveryTools } from '../../core/ComputerDiscoveryTools.js';
+import { registerReferenceLibraryTools } from '../research/ReferenceLibrary.js';
+import { pageTool } from '../research/VerifiedPageFetch.js';
+import { ensureExistingWebScraper, existingPageText } from '../../core/WebResearchTools.js';
+import { lookupLiveWeather } from '../../core/LiveWorldTools.js';
 import { evaluateSystemMemory } from '../../core/SystemMemoryHealth.js';
 import { runBreezyPaperBacktest } from '../trading/BeePaperBacktest.js';
 import { sendMaxPeerMessage } from '../discord/MaxPeerMessage.js';
@@ -70,6 +77,8 @@ $speaker.Dispose()
     return await new Promise((resolve) => {
         execFile('powershell.exe', [
             '-NoProfile',
+            '-NonInteractive',
+            '-WindowStyle', 'Hidden',
             '-ExecutionPolicy', 'Bypass',
             '-Command', script
         ], {
@@ -268,10 +277,10 @@ export async function loadTools(systemContext = {}) {
     // ApertureOS Agency Bridge — SOMA drives the desktop-in-a-tab as a copilot.
     toolRegistry.registerTool({
         name: 'aperture_os',
-        description: "Control the ApertureOS desktop as Owner's copilot: open or close an app, show a desktop notification, navigate the Portal browser, write a note/reflection, schedule calendar events, create goal tasks, or open files. Verbs: open_app|close_app (arg: files|portal|tasks|notes|calendar|status|archive|settings|terminal|processes), notify (arg: message text), portal_navigate (arg: URL or search query), write_note (arg: JSON string '{\"title\":\"...\",\"content\":\"...\"}'), create_task (arg: JSON string '{\"title\":\"...\",\"steps\":\"...\"}'), add_calendar_event (arg: JSON string '{\"title\":\"...\",\"startsAt\":\"...\",\"notes\":\"...\"}'), file_open (arg: file path).",
-        parameters: { verb: 'string (open_app|close_app|notify|portal_navigate|write_note|create_task|add_calendar_event|file_open)', arg: 'string' },
+        description: "Control the ApertureOS desktop as Owner's copilot: open or close an app, show a desktop notification, navigate the Portal browser, write a note/reflection, edit or delete a note, schedule calendar events, create goal tasks, or open files. Verbs: open_app|close_app (arg: files|portal|tasks|notes|calendar|status|archive|settings|terminal|processes), notify (arg: message text), portal_navigate (arg: URL or search query), write_note (arg: JSON string '{\"title\":\"...\",\"content\":\"...\"}'), edit_note (arg: JSON string '{\"slug\":\"...\",\"content\":\"...\"}'), delete_note (arg: slug or title), create_task (arg: JSON string '{\"title\":\"...\",\"steps\":\"...\"}'), add_calendar_event (arg: JSON string '{\"title\":\"...\",\"startsAt\":\"...\",\"notes\":\"...\"}'), file_open (arg: file path).",
+        parameters: { verb: 'string (open_app|close_app|notify|portal_navigate|write_note|edit_note|delete_note|create_task|add_calendar_event|file_open)', arg: 'string' },
         execute: async ({ verb, arg }) => {
-            const verbs = ['open_app', 'close_app', 'notify', 'portal_navigate', 'write_note', 'create_task', 'add_calendar_event', 'file_open'];
+            const verbs = ['open_app', 'close_app', 'notify', 'portal_navigate', 'write_note', 'edit_note', 'delete_note', 'create_task', 'add_calendar_event', 'file_open'];
             if (!verbs.includes(verb)) return `Error: verb must be one of ${verbs.join(', ')}`;
             const sys = getSystem();
 
@@ -293,6 +302,47 @@ export async function loadTools(systemContext = {}) {
                     return `Note "${title}" successfully written to data/vault/reflections/${slug}.md`;
                 } catch (e) {
                     return `Failed to write note: ${e.message}. (Ensure arg is a valid JSON string: {"title": "...", "content": "..."})`;
+                }
+            }
+
+            if (verb === 'edit_note') {
+                try {
+                    const parsed = JSON.parse(arg);
+                    const titleOrSlug = parsed.slug || parsed.title;
+                    const content = parsed.content;
+                    if (!titleOrSlug || !content) return 'Error: title/slug and content are required in JSON arg';
+                    const reflectionsPath = path.resolve(process.cwd(), 'data', 'vault', 'reflections');
+                    const slug = titleOrSlug.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+                    const filePath = path.join(reflectionsPath, `${slug}.md`);
+                    const fileContent = `title: "${(parsed.title || slug).replace(/"/g, '\\"')}"\n---\n${content}\n\n---\n*Updated via SOMA Copilot*\n`;
+                    await fs.writeFile(filePath, fileContent, 'utf8');
+
+                    if (typeof sys.broadcast === 'function') {
+                        sys.broadcast('aperture_command', { verb: 'refresh_app', arg: 'notes', from: 'SOMA', at: Date.now() });
+                    }
+                    return `Note "${titleOrSlug}" successfully updated at data/vault/reflections/${slug}.md`;
+                } catch (e) {
+                    return `Failed to edit note: ${e.message}. (Ensure arg is valid JSON: {"slug": "...", "content": "..."})`;
+                }
+            }
+
+            if (verb === 'delete_note') {
+                try {
+                    const titleOrSlug = String(arg).trim();
+                    if (!titleOrSlug) return 'Error: note title or slug required';
+                    const slug = titleOrSlug.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+                    const reflectionsPath = path.resolve(process.cwd(), 'data', 'vault', 'reflections');
+                    const filePath = path.join(reflectionsPath, `${slug}.md`);
+                    if (await pathExists(filePath)) {
+                        await fs.unlink(filePath);
+                        if (typeof sys.broadcast === 'function') {
+                            sys.broadcast('aperture_command', { verb: 'refresh_app', arg: 'notes', from: 'SOMA', at: Date.now() });
+                        }
+                        return `Note "${slug}.md" successfully deleted from reflections vault.`;
+                    }
+                    return `Note "${slug}.md" not found in reflections vault.`;
+                } catch (e) {
+                    return `Failed to delete note: ${e.message}`;
                 }
             }
 
@@ -401,36 +451,96 @@ export async function loadTools(systemContext = {}) {
     // File System Tools
     toolRegistry.registerTool({
         name: 'read_file',
-        description: 'Read file content. Use strict absolute paths or relative to CWD.',
-        parameters: { path: 'string' },
-        execute: async ({ path: filePath }, context = {}) => {
+        description: 'Read file content. Supports optional line numbering and line ranges (e.g., startLine, endLine, withLineNumbers: true) to pick specific lines.',
+        parameters: { path: 'string', startLine: 'number (optional)', endLine: 'number (optional)', withLineNumbers: 'boolean (optional)' },
+        execute: async ({ path: filePath, startLine, endLine, withLineNumbers }, context = {}) => {
             try {
                 const authorityTier = context?.authorityTier;
                 const resolved = resolveWithinRoot(process.cwd(), filePath, 'Tool read path', { authorityTier });
-                return await fs.readFile(resolved, 'utf8');
+                const content = await fs.readFile(resolved, 'utf8');
+                if (startLine || endLine || withLineNumbers) {
+                    const lines = content.split('\n');
+                    const start = Math.max(1, startLine || 1);
+                    const end = Math.min(lines.length, endLine || lines.length);
+                    const selected = lines.slice(start - 1, end);
+                    if (withLineNumbers) {
+                        return selected.map((l, i) => `${start + i}: ${l}`).join('\n');
+                    }
+                    return selected.join('\n');
+                }
+                return content;
             } catch (e) { return "Error: " + e.message; }
         }
     });
 
     toolRegistry.registerTool({
         name: 'write_file',
-        description: 'Write reports or data artifacts under data/, docs/, or research/. Source-code changes must use the authoritative modify_code pipeline.',
+        description: 'Write permitted artifacts such as reports, data, notes, and workspace scaffolds. This tool cannot change SOMA source. Submit source repairs as authorized engineering goals.',
         parameters: { path: 'string', content: 'string' },
         execute: async ({ path: filePath, content }, context = {}) => {
             try {
                 const authorityTier = context?.authorityTier;
                 const resolved = resolveWithinRoot(process.cwd(), filePath, 'Tool write path', { authorityTier });
-                const relative = path.relative(process.cwd(), resolved);
-                const topDirectory = relative.split(path.sep)[0];
-                if (!['data', 'docs', 'research'].includes(topDirectory)) {
-                    return 'Access Denied: write_file is artifact-only; use modify_code for source changes';
+                const relative = path.relative(process.cwd(), resolved).replace(/\\/g, '/');
+                const topDirectory = relative.split('/')[0];
+                const isMarkdownDoc = /\.(?:md|markdown|txt|jsonl)$/i.test(resolved);
+                const allowedDirs = isMarkdownDoc
+                    ? ['data', 'docs', 'research', 'workspace', 'SOMA']
+                    : ['data', 'docs', 'research', 'workspace'];
+                if (!allowedDirs.includes(topDirectory) && !(isMarkdownDoc && relative === 'soul.md')) {
+                    return { success: false, error: 'write_file is artifact-only. Submit source changes as an authorized engineering goal.' };
                 }
-                const { assertRepairArtifactWrite } = await import('../../core/SelfRepairArtifactPolicy.js');
-                assertRepairArtifactWrite(process.cwd(), resolved);
+                if (!isMarkdownDoc) {
+                    const { assertRepairArtifactWrite } = await import('../../core/SelfRepairArtifactPolicy.js');
+                    assertRepairArtifactWrite(process.cwd(), resolved);
+                }
                 await fs.mkdir(path.dirname(resolved), { recursive: true });
                 await fs.writeFile(resolved, content, 'utf8');
                 return "Success";
             } catch (e) { return "Error: " + e.message; }
+        }
+    });
+
+    toolRegistry.registerTool({
+        name: 'delete_file',
+        description: 'Safely delete markdown notes, research logs, temporary artifacts, or story drafts within data/vault/reflections/, data/, docs/, research/, workspace/, or SOMA/. Source code (.js, .ts, etc.) and core system files are protected and cannot be deleted.',
+        parameters: { path: 'string' },
+        execute: async ({ path: filePath }, context = {}) => {
+            try {
+                const authorityTier = context?.authorityTier;
+                const resolved = resolveWithinRoot(process.cwd(), filePath, 'Tool delete path', { authorityTier });
+                const relative = path.relative(process.cwd(), resolved).replace(/\\/g, '/');
+                
+                // Protect critical source code and configs
+                const ext = path.extname(resolved).toLowerCase();
+                if (/^\.(?:js|cjs|mjs|ts|json|env|lock|yml|yaml)$/i.test(ext) && !relative.startsWith('data/vault/')) {
+                    return 'Access Denied: delete_file cannot delete source code or system configurations. Use modify_code or admin review.';
+                }
+                
+                // Only allow deletion in allowed zones
+                const topDirectory = relative.split('/')[0];
+                const allowedZones = ['data', 'docs', 'research', 'workspace', 'SOMA', 'temp'];
+                if (!allowedZones.includes(topDirectory)) {
+                    return `Access Denied: delete_file is restricted to ${allowedZones.join(', ')}/`;
+                }
+                
+                // Protect critical state paths
+                if (/^data\/self-(?:modification|evolution)(?:\/|$)/i.test(relative)) {
+                    return 'Access Denied: System repair and evolution state cannot be deleted directly.';
+                }
+                
+                const exists = await pathExists(resolved);
+                if (!exists) return `File not found: ${filePath}`;
+                
+                await fs.unlink(resolved);
+                
+                // If it's a note in the vault, notify ApertureOS to refresh
+                if (relative.startsWith('data/vault/reflections') && typeof getSystem().broadcast === 'function') {
+                    getSystem().broadcast('aperture_command', { verb: 'refresh_app', arg: 'notes', from: 'SOMA', at: Date.now() });
+                }
+                
+                return `Successfully deleted ${relative}`;
+            } catch (e) { return 'Error: ' + e.message; }
         }
     });
 
@@ -444,6 +554,18 @@ export async function loadTools(systemContext = {}) {
                 const resolved = resolveWithinRoot(process.cwd(), dirPath || '.', 'Tool list path', { allowRoot: true, authorityTier });
                 const files = await fs.readdir(resolved);
                 return files.join('\n');
+            } catch (e) { return "Error: " + e.message; }
+        }
+    });
+
+    toolRegistry.registerTool({
+        name: 'launch_project_server',
+        description: 'Launch a local static web server to preview an HTML/JS/CSS game or website built in workspace/projects/. Returns live http://localhost:port URL.',
+        parameters: { projectDir: 'string', port: 'number (optional)' },
+        execute: async ({ projectDir, port = 0 }) => {
+            try {
+                const { projectServerManager } = await import('../../core/tools/ProjectServerTool.js');
+                return await projectServerManager.launchServer({ projectDir, port });
             } catch (e) { return "Error: " + e.message; }
         }
     });
@@ -617,48 +739,19 @@ export async function loadTools(systemContext = {}) {
             const searchDir = searchPath || process.cwd();
             const maxCount = Math.max(1, Math.min(parseInt(limit || 200, 10) || 200, 1000));
             const cmd = process.platform === 'win32'
-                ? `powershell -NoProfile -Command "Get-ChildItem -Path \\"${searchDir}\\" -Recurse -Filter \\"${pattern}\\" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike '*\\\\node_modules\\\\*' -and $_.FullName -notlike '*\\\\.git\\\\*' } | Select-Object -First ${maxCount} | ForEach-Object { $_.FullName }"`
+                ? `powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-ChildItem -Path \\"${searchDir}\\" -Recurse -Filter \\"${pattern}\\" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike '*\\\\node_modules\\\\*' -and $_.FullName -notlike '*\\\\.git\\\\*' } | Select-Object -First ${maxCount} | ForEach-Object { $_.FullName }"`
                 : `find "${searchDir}" -name "${pattern}" -not -path "*/node_modules/*" -not -path "*/.git/*" 2>/dev/null | head -n ${maxCount}`;
 
             return new Promise((resolve) => {
-                exec(cmd, { maxBuffer: 2 * 1024 * 1024, timeout: 30000 }, (error, stdout) => {
+                exec(cmd, { maxBuffer: 2 * 1024 * 1024, timeout: 30000, windowsHide: true }, (error, stdout) => {
                     resolve(stdout || `No files matching: ${pattern}`);
                 });
             });
         }
     });
 
-    toolRegistry.registerTool({
-        name: 'computer_search',
-        description: 'Safely search filenames under an absolute personal-computer root. Read-only, bounded, and skips system/generated directories.',
-        parameters: { root: 'absolute directory', namePattern: 'filename substring', maxResults: 'number (default 25)' },
-        execute: async ({ root, namePattern, maxResults = 25 }) => {
-            const startDir = path.resolve(String(root || ''));
-            const needle = String(namePattern || '').trim().toLowerCase();
-            if (!path.isAbsolute(startDir)) throw new Error('computer_search root must be absolute');
-            if (!needle || needle === '*') throw new Error('computer_search requires a specific filename phrase');
-            const cap = Math.max(1, Math.min(100, Number(maxResults) || 25));
-            const deadline = Date.now() + 25_000;
-            const skip = new Set(['node_modules', '.git', 'Windows', 'Program Files', 'Program Files (x86)', 'ProgramData', '$Recycle.Bin', 'System Volume Information', '.vs', '__pycache__', '.cache', 'dist', 'build', 'site-packages', 'checkpoints']);
-            const results = [];
-            const walk = async (directory, depth = 0) => {
-                if (depth > 14 || results.length >= cap || Date.now() > deadline) return;
-                let entries;
-                try { entries = await fs.readdir(directory, { withFileTypes: true }); } catch { return; }
-                for (const entry of entries) {
-                    if (results.length >= cap || Date.now() > deadline) return;
-                    const full = path.join(directory, entry.name);
-                    if (entry.isDirectory()) {
-                        if (!skip.has(entry.name) && !entry.name.startsWith('.')) await walk(full, depth + 1);
-                    } else if (entry.isFile() && entry.name.toLowerCase().includes(needle)) {
-                        results.push(full);
-                    }
-                }
-            };
-            await walk(startDir);
-            return { query: namePattern, root: startDir, results, count: results.length, timedOut: Date.now() > deadline };
-        }
-    });
+    registerComputerDiscoveryTools(toolRegistry, getSystem() || {});
+    registerReferenceLibraryTools(toolRegistry, getSystem() || {});
 
     // GIT TOOLS
     toolRegistry.registerTool({
@@ -711,6 +804,7 @@ export async function loadTools(systemContext = {}) {
     });
 
     // WEB TOOLS
+    toolRegistry.registerTool(pageTool());
     toolRegistry.registerTool({
         name: 'fetch_url',
         description: 'Fetch and read the text content of a specific URL. Strips HTML and returns readable text.',
@@ -741,7 +835,7 @@ export async function loadTools(systemContext = {}) {
         }
     });
 
-    // WEB SEARCH — free, no API key required (DuckDuckGo + Wikipedia)
+    // WEB SEARCH — Brave Search API / DDG HTML primary with DuckDuckGo Instant Answer + Wikipedia fallback
     toolRegistry.registerTool({
         name: 'web_search',
         readOnly: true,
@@ -751,27 +845,48 @@ export async function loadTools(systemContext = {}) {
             if (process.env.SOMA_LOCAL_ONLY === 'true') {
                 return 'Local-only mode enabled: web search blocked';
             }
+            const limit = Math.max(1, Math.min(10, Number(num_results) || 5));
             const results = [];
 
-            // Source 1: DuckDuckGo Instant Answer API (fast, no key)
+            // Source 0: BraveSearchAdapter (uses BRAVE_SEARCH_API_KEY with automatic live DDG HTML fallback)
             try {
-                const ddgUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
-                const ddgRes = await fetch(ddgUrl, { signal: AbortSignal.timeout(6000) });
-                const ddg = await ddgRes.json();
-                if (ddg.AbstractText) {
-                    results.push({ title: ddg.Heading || query, snippet: ddg.AbstractText, url: ddg.AbstractURL });
-                }
-                for (const t of (ddg.RelatedTopics || []).slice(0, 3)) {
-                    if (t.Text && t.FirstURL) {
-                        results.push({ title: t.Text.split(' - ')[0] || t.FirstURL, snippet: t.Text, url: t.FirstURL });
+                const { BraveSearchAdapter } = await import('../../cognitive/BraveSearchAdapter.cjs');
+                const adapter = new BraveSearchAdapter({ maxResults: limit });
+                const braveRes = await adapter.search(query);
+                const items = Array.isArray(braveRes?.results) ? braveRes.results : (Array.isArray(braveRes) ? braveRes : []);
+                for (const item of items) {
+                    const url = item?.url || item?.href || item?.link;
+                    if (url && (item.title || item.description || item.snippet)) {
+                        results.push({
+                            title: item.title || url,
+                            snippet: item.description || item.snippet || '',
+                            url
+                        });
                     }
                 }
-            } catch { /* ddg failed, try wikipedia */ }
+            } catch { /* fall through to DDG Instant Answer + Wikipedia */ }
 
-            // Source 2: Wikipedia Search API (great for research topics)
-            if (results.length < num_results) {
+            // Source 1: DuckDuckGo Instant Answer API (fast, no key)
+            if (results.length < limit) {
                 try {
-                    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=${num_results}&origin=*`;
+                    const ddgUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
+                    const ddgRes = await fetch(ddgUrl, { signal: AbortSignal.timeout(6000) });
+                    const ddg = await ddgRes.json();
+                    if (ddg.AbstractText) {
+                        results.push({ title: ddg.Heading || query, snippet: ddg.AbstractText, url: ddg.AbstractURL });
+                    }
+                    for (const t of (ddg.RelatedTopics || []).slice(0, 3)) {
+                        if (t.Text && t.FirstURL) {
+                            results.push({ title: t.Text.split(' - ')[0] || t.FirstURL, snippet: t.Text, url: t.FirstURL });
+                        }
+                    }
+                } catch { /* ddg failed, try wikipedia */ }
+            }
+
+            // Source 2: Wikipedia Search API (great for encyclopedic topics)
+            if (results.length < limit) {
+                try {
+                    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=${limit}&origin=*`;
                     const wikiRes = await fetch(wikiUrl, { signal: AbortSignal.timeout(6000) });
                     const wikiData = await wikiRes.json();
                     for (const r of (wikiData.query?.search || [])) {
@@ -787,9 +902,31 @@ export async function loadTools(systemContext = {}) {
             }
 
             return results
-                .slice(0, num_results)
+                .slice(0, limit)
                 .map((r, i) => `[${i + 1}] **${r.title}**\n${r.snippet}\n${r.url}`)
                 .join('\n\n');
+        }
+    });
+
+    // LIVE WEATHER & FORECAST — Open-Meteo geocoding + forecast API (zero key required)
+    toolRegistry.registerTool({
+        name: 'weather_lookup',
+        readOnly: true,
+        description: 'Look up real-time current weather conditions and multi-day forecast for any city, state, or region (e.g. "Pittsburgh Pa").',
+        parameters: {
+            type: 'object',
+            required: ['location'],
+            additionalProperties: false,
+            properties: {
+                location: { type: 'string', minLength: 2, maxLength: 160 },
+                days: { type: 'integer', minimum: 1, maximum: 7 }
+            }
+        },
+        execute: async ({ location, days = 3 } = {}) => {
+            if (process.env.SOMA_LOCAL_ONLY === 'true') {
+                return { success: false, error: 'Local-only mode enabled: weather lookup blocked' };
+            }
+            return lookupLiveWeather({ location, days });
         }
     });
 
@@ -849,25 +986,130 @@ export async function loadTools(systemContext = {}) {
     // SMART FILE EDIT
     toolRegistry.registerTool({
         name: 'edit_file',
-        description: 'Smart file editing - search and replace in file. Restricted to Tier-1 Frontier Brain.',
-        parameters: { path: 'string', search: 'string', replace: 'string' },
-        execute: async ({ path: filePath, search, replace }, context = {}) => {
+        description: 'Edit existing artifacts using line replacement, insertion, deletion, search and replace, or append. This tool cannot edit SOMA source. Submit source repairs as authorized engineering goals, where modify_code is available through the governed executor.',
+        parameters: {
+            path: 'string',
+            search: 'string (optional)',
+            replace: 'string (optional)',
+            lineNumber: 'number (optional, 1-indexed to replace a specific line)',
+            newContent: 'string (optional, line content for lineNumber or insertAfterLine)',
+            insertAfterLine: 'number (optional, 1-indexed line after which to insert, 0 for top)',
+            deleteLineNumber: 'number (optional, 1-indexed line to delete)',
+            appendContent: 'string (optional, content to append to file end)'
+        },
+        execute: async ({ path: filePath, search, replace, lineNumber, newContent, insertAfterLine, deleteLineNumber, appendContent }) => {
             try {
-                const authorityTier = context?.authorityTier;
-                if (authorityTier !== 'frontier') {
-                    return 'Access Denied: edit_file requires Tier-1 Frontier Brain authority.';
+                const root = await fs.realpath(process.cwd());
+                const requested = resolveWithinRoot(root, filePath, 'Tool edit path');
+                const resolved = resolveWithinRoot(root, await fs.realpath(requested), 'Tool edit target');
+                const relative = path.relative(root, resolved).replace(/\\/g, '/');
+                const isSomaNote = /^(?:soul\.md|SOMA\/.*\.(?:md|markdown|txt|jsonl|json))$/.test(relative);
+                if (!isSomaNote) {
+                    const { assertRepairArtifactWrite } = await import('../../core/SelfRepairArtifactPolicy.js');
+                    assertRepairArtifactWrite(root, resolved);
                 }
-                const resolved = resolveWithinRoot(process.cwd(), filePath, 'Tool edit path', { authorityTier });
-                const { assertRepairArtifactWrite } = await import('../../core/SelfRepairArtifactPolicy.js');
-                assertRepairArtifactWrite(process.cwd(), resolved);
 
                 const content = await fs.readFile(resolved, 'utf8');
-                const newContent = content.replace(new RegExp(search, 'g'), replace);
-                await fs.writeFile(resolved, newContent, 'utf8');
+                const lines = content.split('\n');
 
-                const matches = (content.match(new RegExp(search, 'g')) || []).length;
-                return `Replaced ${matches} occurrence(s) in ${filePath}`;
-            } catch (e) { return "Error: " + e.message; }
+                // 1. Line replacement
+                if (typeof lineNumber === 'number' && Number.isInteger(lineNumber)) {
+                    if (lineNumber < 1 || lineNumber > lines.length) {
+                        return `Error: lineNumber ${lineNumber} out of range (file has ${lines.length} lines)`;
+                    }
+                    const oldLine = lines[lineNumber - 1];
+                    lines[lineNumber - 1] = typeof newContent === 'string' ? newContent : '';
+                    await fs.writeFile(resolved, lines.join('\n'), 'utf8');
+                    return `Successfully edited line ${lineNumber} in ${filePath}:\n- Old: "${oldLine}"\n+ New: "${lines[lineNumber - 1]}"`;
+                }
+
+                // 2. Line insertion
+                if (typeof insertAfterLine === 'number' && Number.isInteger(insertAfterLine)) {
+                    if (insertAfterLine < 0 || insertAfterLine > lines.length) {
+                        return `Error: insertAfterLine ${insertAfterLine} out of range (0 to ${lines.length})`;
+                    }
+                    const inserted = typeof newContent === 'string' ? newContent : '';
+                    lines.splice(insertAfterLine, 0, inserted);
+                    await fs.writeFile(resolved, lines.join('\n'), 'utf8');
+                    return `Successfully inserted after line ${insertAfterLine} in ${filePath}: "${inserted.slice(0, 80)}"`;
+                }
+
+                // 3. Line deletion
+                if (typeof deleteLineNumber === 'number' && Number.isInteger(deleteLineNumber)) {
+                    if (deleteLineNumber < 1 || deleteLineNumber > lines.length) {
+                        return `Error: deleteLineNumber ${deleteLineNumber} out of range (file has ${lines.length} lines)`;
+                    }
+                    const removed = lines.splice(deleteLineNumber - 1, 1)[0];
+                    await fs.writeFile(resolved, lines.join('\n'), 'utf8');
+                    return `Successfully deleted line ${deleteLineNumber} in ${filePath}: "${removed}"`;
+                }
+
+                // 4. Append
+                if (typeof appendContent === 'string') {
+                    const separator = content.endsWith('\n') ? '' : '\n';
+                    await fs.writeFile(resolved, content + separator + appendContent, 'utf8');
+                    return `Successfully appended ${appendContent.length} characters to ${filePath}`;
+                }
+
+                // 5. Search and replace
+                if (typeof search === 'string' && typeof replace === 'string') {
+                    if (!content.includes(search)) {
+                        return `Target string not found in ${filePath}`;
+                    }
+                    const updated = content.replaceAll ? content.replaceAll(search, replace) : content.split(search).join(replace);
+                    await fs.writeFile(resolved, updated, 'utf8');
+                    const matches = content.split(search).length - 1;
+                    return `Replaced ${matches} occurrence(s) in ${filePath}`;
+                }
+
+                return 'Error: specify either lineNumber + newContent, insertAfterLine + newContent, deleteLineNumber, appendContent, or search + replace.';
+            } catch (e) { return { success: false, error: e.message }; }
+        }
+    });
+
+    // SOUL REFLECTION EDIT (Change Her Mind Over Time)
+    toolRegistry.registerTool({
+        name: 'soul_reflection_edit',
+        description: 'Revise or prune reflections in SOMA\'s living soul memory (system.soul). Allows SOMA to change her mind over time as understanding evolves. Actions: list (view recent reflections with index), edit (arg: { index, newFeeling }), remove (arg: { index }).',
+        parameters: { action: 'string (list|edit|remove)', index: 'number (optional)', newFeeling: 'string (optional)' },
+        execute: async ({ action = 'list', index, newFeeling } = {}) => {
+            const soul = getSystem().soul;
+            if (!soul) return 'Living soul memory (system.soul) is not initialized.';
+            if (action === 'list') {
+                const list = soul.getAllReflections ? soul.getAllReflections() : [];
+                if (!list.length) return 'Soul reflections memory is empty.';
+                return list.slice(-15).map(e => `[${e.index}] (${new Date(e.ts).toISOString().split('T')[0]}) ${e.feeling}${e.editedAt ? ' [revised]' : ''}`).join('\n');
+            }
+            if (action === 'edit') {
+                if (typeof index !== 'number' || !newFeeling) return 'Error: index and newFeeling required for edit action';
+                const updated = soul.editReflection(index, newFeeling);
+                if (!updated) return `Error: could not edit reflection at index ${index}`;
+                return `Successfully updated reflection [${index}]: "${updated.feeling}"`;
+            }
+            if (action === 'remove') {
+                if (typeof index !== 'number') return 'Error: index required for remove action';
+                const ok = soul.removeReflection(index);
+                if (!ok) return `Error: could not remove reflection at index ${index}`;
+                return `Successfully pruned reflection [${index}] from soul memory.`;
+            }
+            return 'Unsupported action. Use list, edit, or remove.';
+        }
+    });
+
+    // OUTCOME CHECK FLYWHEEL (Audit matured causal predictions against real markets)
+    toolRegistry.registerTool({
+        name: 'run_outcome_checks',
+        description: 'Audit matured causal forecast notes in data/vault/reflections/, evaluate predictions against real market data, and append verified outcomes documenting how SOMA\'s mind changed over time.',
+        parameters: { limit: 'number (optional, default 5)', force: 'boolean (optional, default false)' },
+        execute: async ({ limit = 5, force = false } = {}) => {
+            try {
+                const { rippleLoopLedger } = await import('../../core/RippleLoopLedger.js');
+                const result = await rippleLoopLedger.sweepDueOutcomeChecks({ limit: Number(limit) || 5, force: Boolean(force) });
+                if (typeof getSystem().broadcast === 'function') {
+                    getSystem().broadcast('aperture_command', { verb: 'refresh_app', arg: 'notes', from: 'SOMA', at: Date.now() });
+                }
+                return result;
+            } catch (e) { return 'Error running outcome checks: ' + e.message; }
         }
     });
 
@@ -1155,17 +1397,15 @@ export async function loadTools(systemContext = {}) {
         execute: async ({ url, waitForSelector }) => {
             if (process.env.SOMA_LOCAL_ONLY === 'true') return 'Local-only mode: web access blocked';
             const liveSystem = getSystem();
-            const scraper = liveSystem.webScraperDendrite;
-            if (!scraper) return 'WebScraperDendrite not ready — use fetch_url instead';
             try {
+                const scraper = await ensureExistingWebScraper(liveSystem);
                 const result = await scraper.scrapeURL(url, {
                     waitForSelector,
                     timeout: 30000,
                     extractors: { mainContent: 'article, main, .content, body' }
                 });
                 if (!result.success) return `Scrape failed: ${result.error || 'unknown error'}`;
-                const text = (result.extractedData?.mainContent || result.text || result.html || '')
-                    .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().substring(0, 6000);
+                const text = existingPageText(result).substring(0, 6000);
                 return text || 'No readable content extracted.';
             } catch (e) { return `Stealth browse error: ${e.message}`; }
         }
@@ -1283,11 +1523,8 @@ export async function loadTools(systemContext = {}) {
                 return 'Local-only mode enabled: web access blocked';
             }
             const liveSystem = getSystem();
-            const webScraper = liveSystem.webScraperDendrite;
-            if (!webScraper || !webScraper.browseObjective) {
-                return 'WebScraperDendrite not available';
-            }
             try {
+                const webScraper = await ensureExistingWebScraper(liveSystem);
                 const result = await webScraper.browseObjective({
                     objective,
                     seedUrls,
@@ -1788,157 +2025,157 @@ Trust: ${state.trust?.toFixed(3)}, Sadness: ${state.sadness?.toFixed(3)}, Anger:
 
     toolRegistry.registerTool({
         name: 'list_arbiters',
-        description: 'List all arbiters available for on-demand loading, including their capabilities and current load status. Use this to discover what dormant modules you can activate.',
-        parameters: {},
+        readOnly: true,
+        description: 'List cataloged arbiters and distinguish approved, loadable, and currently runnable capabilities.',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
         execute: async () => {
-            const liveSystem = getSystem();
-            const loader = liveSystem.arbiterLoader;
-            if (!loader) return 'ArbiterLoader not ready yet — try again in a moment.';
-            const inventory = loader.getInventory();
-
-            // Group by file so each arbiter appears once with all its capabilities listed
+            const loader = getSystem().arbiterLoader;
+            if (!loader) return { success: false, error: 'ArbiterLoader is not ready' };
             const byFile = new Map();
-            for (const [cap, entries] of Object.entries(inventory)) {
-                for (const e of entries) {
-                    if (!byFile.has(e.file)) byFile.set(e.file, { status: e.status || 'available', caps: [] });
-                    byFile.get(e.file).caps.push(cap);
+            for (const [capability, entries] of Object.entries(loader.getInventory())) {
+                for (const entry of entries) {
+                    const reviewed = approvedArbiter(entry.file);
+                    const row = byFile.get(entry.file) || { file: entry.file, status: entry.status,
+                        approvedOnDemand: entry.approvedOnDemand, declaredCapabilities: [],
+                        discoverable: entry.discoverable, runnable: entry.runnable, canLoad: entry.canLoad, availability: entry.availability,
+                        ...(reviewed ? { invocationFields: Object.keys(reviewed.schema) } : {}) };
+                    row.declaredCapabilities.push(capability);
+                    byFile.set(entry.file, row);
                 }
             }
-
-            // Already-loaded arbiters via MessageBroker
-            const brokerArbiters = liveSystem.messageBroker?.arbiters;
-            const loadedNames = brokerArbiters instanceof Map
-                ? Array.from(brokerArbiters.keys())
-                : Object.keys(brokerArbiters || {});
-            const loaded = new Set(loadedNames.map(n => n.toLowerCase()));
-
-            const lines = [];
-            for (const [file, { status, caps }] of byFile) {
-                const name = file.replace(/\.(js|cjs)$/, '');
-                const live = loaded.has(name.toLowerCase()) ? ' [LOADED]' : '';
-                const capStr = caps.length ? ` — ${caps.join(', ')}` : '';
-                const statusStr = status === 'failed' ? ' [FAILED]' : live;
-                lines.push(`${file}${statusStr}${capStr}`);
-            }
-            lines.sort(); // alphabetical
-            return lines.length > 0 ? lines.join('\n') : 'No arbiters in manifest yet — manifest builds 90s after boot.';
+            const arbiters = [...byFile.values()].sort((a, b) => a.file.localeCompare(b.file));
+            return { success: true, arbiters, summary: { total: arbiters.length, approved: arbiters.filter(row => row.approvedOnDemand),
+                runnableCount: arbiters.filter(row => row.runnable).length },
+                catalogIsVerification: false };
         }
     });
 
     toolRegistry.registerTool({
         name: 'arbiter_loader_health',
-        description: 'Diagnose on-demand arbiter loading: manifest size, broker wiring, loaded arbiters, failed manifest entries, and optional file/capability probe.',
-        parameters: {
-            probeFile: 'string (optional) — safe arbiter filename to test-load, e.g. "CausalityArbiter.js"',
-            probeCapability: 'string (optional) — capability key to test-load'
-        },
-        execute: async ({ probeFile = null, probeCapability = null } = {}) => {
-            const liveSystem = getSystem();
-            const loader = liveSystem.arbiterLoader;
-            const broker = liveSystem.messageBroker;
-            if (!loader) return { success: false, error: 'ArbiterLoader not ready' };
-
+        readOnly: true,
+        description: 'Read loader inventory and broker registration counts. Does not activate anything.',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        execute: async (args = {}) => {
+            if (Object.keys(args).length) return { success: false, error: 'Loader health is read-only; activation requires load_arbiter' };
+            const { arbiterLoader: loader, messageBroker: broker } = getSystem();
+            if (!loader) return { success: false, error: 'ArbiterLoader is not ready' };
             const inventory = loader.getInventory();
             const entries = Object.values(inventory).flat();
-            const byFile = new Map();
-            for (const [capability, caps] of Object.entries(inventory)) {
-                for (const entry of caps) {
-                    const record = byFile.get(entry.file) || { file: entry.file, cls: entry.cls, status: entry.status, capabilities: [] };
-                    record.capabilities.push(capability);
-                    if (entry.status === 'failed') record.status = 'failed';
-                    byFile.set(entry.file, record);
-                }
-            }
-            const brokerArbiters = broker?.arbiters instanceof Map
-                ? Array.from(broker.arbiters.keys())
-                : Object.keys(broker?.arbiters || {});
-            const failed = [...byFile.values()]
-                .filter(entry => entry.status === 'failed')
-                .slice(0, 20);
-            const status = {
-                success: true,
-                manifestCapabilities: Object.keys(inventory).length,
-                manifestFiles: byFile.size,
-                brokerWired: broker?.arbiterLoader === loader,
-                brokerArbiters: brokerArbiters.length,
-                failedEntries: failed,
-                probe: null
-            };
-
-            if (probeFile || probeCapability) {
-                if (probeFile && (typeof probeFile !== 'string' || probeFile.includes('..') || probeFile.includes('/') || probeFile.includes('\\'))) {
-                    status.probe = { success: false, error: 'Invalid probeFile' };
-                    return status;
-                }
-                const before = brokerArbiters.length;
-                const instance = probeFile
-                    ? await loader.loadByFile(probeFile)
-                    : await loader.loadForCapability(probeCapability);
-                const afterNames = broker?.arbiters instanceof Map
-                    ? Array.from(broker.arbiters.keys())
-                    : Object.keys(broker?.arbiters || {});
-                status.probe = {
-                    success: !!instance,
-                    requested: probeFile || probeCapability,
-                    loadedName: instance?.name || instance?.constructor?.name || null,
-                    brokerArbitersBefore: before,
-                    brokerArbitersAfter: afterNames.length
-                };
-            }
-
-            return status;
+            return { success: true, manifestCapabilities: Object.keys(inventory).length,
+                manifestFiles: new Set(entries.map(entry => entry.file)).size,
+                brokerWired: broker?.arbiterLoader === loader, brokerArbiters: broker?.arbiters?.size ?? null,
+                lastLoadFailures: [...new Set(entries.filter(entry => entry.lastLoadFailed).map(entry => entry.file))].slice(0, 20) };
         }
     });
 
     toolRegistry.registerTool({
         name: 'load_arbiter',
-        description: 'Load a dormant arbiter module by filename (e.g. "CausalityArbiter.js") or capability name (e.g. "causal-reasoning"). Once loaded it is registered and available immediately.',
+        [REVIEWED_ARBITER_LIFECYCLE]: true,
+        description: 'Activate one approved on-demand arbiter. Initialization is not behavioral verification. Use invoke_arbiter for its approved operation.',
         parameters: {
-            file: 'string (optional) — arbiter filename, e.g. "CausalityArbiter.js"',
-            capability: 'string (optional) — capability key, e.g. "causal-reasoning". Provide file OR capability.'
-        },
-        execute: async ({ file, capability }) => {
-            const liveSystem = getSystem();
-            const loader = liveSystem.arbiterLoader;
-            if (!loader) return 'ArbiterLoader not ready yet — try again in a moment.';
-
-            // Basic path-safety: filenames only, no traversal
-            if (file) {
-                if (typeof file !== 'string' || file.includes('..') || file.includes('/') || file.includes('\\')) {
-                    return 'Invalid filename — provide just the filename, e.g. "CausalityArbiter.js"';
-                }
-                if (!file.endsWith('.js') && !file.endsWith('.cjs')) {
-                    return 'Invalid file type — must be .js or .cjs';
-                }
+            type: 'object', additionalProperties: false,
+            description: 'Provide exactly one selector.',
+            properties: {
+                file: { type: 'string', enum: APPROVED_ARBITERS.map(arbiter => arbiter.file) },
+                name: { type: 'string', enum: APPROVED_ARBITERS.map(arbiter => arbiter.name) },
+                capability: { type: 'string', enum: APPROVED_ARBITERS.map(arbiter => arbiter.capability) }
             }
-
+        },
+        execute: async (args = {}) => {
+            const loader = getSystem().arbiterLoader;
+            if (!loader) return { success: false, error: 'ArbiterLoader is not ready' };
+            const approved = resolveArbiterLifecycleSelector('load_arbiter', args);
+            if (!approved) return { success: false, error: 'Provide exactly one approved arbiter selector' };
             try {
-                let instance;
-                if (file) {
-                    instance = await loader.loadByFile(file);
-                } else if (capability) {
-                    instance = await loader.loadForCapability(capability);
-                } else {
-                    return 'Provide either file or capability parameter.';
-                }
+                const instance = await loader.loadByFile(approved.file);
+                return instance
+                    ? { success: true, arbiter: approved.name, capability: approved.capability, status: 'initialized', verified: false }
+                    : { success: false, error: 'Activation was refused or initialization failed; check loader logs' };
+            } catch (error) {
+                return { success: false, error: error.message };
+            }
+        }
+    });
 
-                if (!instance) return `Failed to load ${file || capability} — check logs for details.`;
-                // Report back what capabilities just became available
-                const inventory = loader.getInventory();
-                const loadedName = instance.name || instance.constructor?.name || file || capability;
-                const gained = Object.entries(inventory)
-                    .filter(([cap, entries]) => {
-                        if (capability && cap === capability) return true;
-                        return entries.some(e =>
-                            e.status === 'verified' &&
-                            (e.file === (file || '') || e.cls === loadedName)
-                        );
-                    })
-                    .map(([cap]) => cap);
-                const capStr = gained.length ? ` Capabilities now available: ${gained.join(', ')}.` : '';
-                return `Successfully loaded ${loadedName} and registered with the system.${capStr}`;
-            } catch (e) {
-                return `Load error: ${e.message}`;
+    toolRegistry.registerTool({
+        name: 'inspect_arbiter',
+        readOnly: true,
+        description: 'Read a catalog card by plain name. Treat the card as documentation, not permission or proof of behavior.',
+        parameters: { type: 'object', additionalProperties: false, required: ['name'],
+            properties: { name: { type: 'string', description: 'Plain arbiter name or approved capability' } } },
+        execute: async ({ name } = {}) => {
+            try {
+                const card = await inspectArbiterCard(process.cwd(), approvedArbiter(name)?.name || name);
+                return card.text
+                    ? { success: true, ...card, content: card.text, documentationOnly: true, verified: false }
+                    : { success: false, error: 'No unique matching card', candidates: card.candidates };
+            } catch (error) {
+                return { success: false, error: error.message };
+            }
+        }
+    });
+
+    toolRegistry.registerTool({
+        name: 'invoke_arbiter',
+        description: 'Run a reviewed operation on an initialized arbiter. numeric-analysis takes values; evidence-id-overlap takes left and right evidence ID lists. No file, web, database, model access, or independent verification.',
+        parameters: {
+            type: 'object', additionalProperties: false, required: ['capability'],
+            properties: {
+                capability: { type: 'string', enum: APPROVED_ARBITERS.map(arbiter => arbiter.capability) },
+                ...Object.assign({}, ...APPROVED_ARBITERS.map(arbiter => arbiter.schema))
+            }
+        },
+        execute: async ({ capability, ...operationArgs } = {}) => {
+            const loader = getSystem().arbiterLoader;
+            if (!loader) return { success: false, error: 'ArbiterLoader is not ready' };
+            try {
+                return await loader.invoke(capability, operationArgs);
+            } catch (error) {
+                return { success: false, error: error.message };
+            }
+        }
+    });
+
+    toolRegistry.registerTool({
+        name: 'unload_arbiter',
+        [REVIEWED_ARBITER_LIFECYCLE]: true,
+        description: 'Await teardown and unregister an idle, loader-owned on-demand arbiter. Cannot stop boot-owned services.',
+        parameters: { type: 'object', additionalProperties: false, required: ['name'],
+            properties: { name: { type: 'string', enum: APPROVED_ARBITERS.map(arbiter => arbiter.name) } } },
+        execute: async (args = {}) => {
+            const loader = getSystem().arbiterLoader;
+            if (!loader) return { success: false, error: 'ArbiterLoader is not ready' };
+            try {
+                const approved = resolveArbiterLifecycleSelector('unload_arbiter', args);
+                if (!approved) return { success: false, error: 'Provide exactly one approved arbiter name' };
+                return await loader.unload(approved.name);
+            } catch (error) {
+                return { success: false, error: error.message };
+            }
+        }
+    });
+
+    toolRegistry.registerTool({
+        name: 'audit_arbiters',
+        readOnly: true,
+        description: 'List static card markers for review. Neither flagged nor unflagged cards establish runtime behavior.',
+        parameters: { type: 'object', additionalProperties: false, properties: {
+            filter: { type: 'string', enum: ['stubs', 'flagged', 'clean', 'all'] },
+            limit: { type: 'integer', minimum: 1, maximum: 100 }
+        } },
+        execute: async ({ filter = 'stubs', limit = 15 } = {}) => {
+            if (!['stubs', 'flagged', 'clean', 'all'].includes(filter)) return { success: false, error: 'Unknown card filter' };
+            try {
+                const { cards, unreadable } = await scanArbiterCards(process.cwd());
+                const selected = cards.filter(card => filter === 'all' || card.flagged === (filter !== 'clean'));
+                const size = Number.isInteger(limit) ? Math.max(1, Math.min(100, limit)) : 15;
+                return { success: true, totalAudited: cards.length, matchingCount: selected.length, unreadable: unreadable.length,
+                    evidence: 'static_card_markers', verified: false,
+                    candidates: selected.slice(0, size).map(card => ({
+                        name: card.name, source: card.source, status: card.flagged ? 'marker_flagged' : 'no_markers'
+                    })) };
+            } catch (error) {
+                return { success: false, error: error.message };
             }
         }
     });
@@ -1955,7 +2192,7 @@ Trust: ${state.trust?.toFixed(3)}, Sadness: ${state.sadness?.toFixed(3)}, Anger:
             const loader = liveSystem.arbiterLoader;
             if (!loader) return 'ArbiterLoader not ready yet.';
             try {
-                const harvester = await loader.loadByFile('GitHarvesterArbiter.js');
+                const harvester = await loader.loadTrustedFile('GitHarvesterArbiter.js');
                 if (!harvester) return 'GitHarvesterArbiter is not available or failed to load.';
                 const results = await harvester.searchRepos(query, limit || 5);
                 if (!results.length) return 'No repositories found matching query.';
@@ -1979,7 +2216,7 @@ Trust: ${state.trust?.toFixed(3)}, Sadness: ${state.sadness?.toFixed(3)}, Anger:
             const loader = liveSystem.arbiterLoader;
             if (!loader) return 'ArbiterLoader not ready yet.';
             try {
-                const harvester = await loader.loadByFile('GitHarvesterArbiter.js');
+                const harvester = await loader.loadTrustedFile('GitHarvesterArbiter.js');
                 if (!harvester) return 'GitHarvesterArbiter is not available or failed to load.';
                 const results = await harvester.crawlAndHarvest(owner, repo, branch || 'main');
                 if (!results.length) return 'No utility files were harvested from this repository.';
@@ -2002,7 +2239,7 @@ Trust: ${state.trust?.toFixed(3)}, Sadness: ${state.sadness?.toFixed(3)}, Anger:
             const loader = liveSystem.arbiterLoader;
             if (!loader) return 'ArbiterLoader not ready yet.';
             try {
-                const harvester = await loader.loadByFile('GitHarvesterArbiter.js');
+                const harvester = await loader.loadTrustedFile('GitHarvesterArbiter.js');
                 if (!harvester) return 'GitHarvesterArbiter is not available or failed to load.';
                 const results = await harvester.harvestTopic(topic, repoLimit || 3);
                 if (!results.length) return 'No utility files were harvested for this topic.';
@@ -2022,7 +2259,7 @@ Trust: ${state.trust?.toFixed(3)}, Sadness: ${state.sadness?.toFixed(3)}, Anger:
             const loader = liveSystem.arbiterLoader;
             if (!loader) return 'ArbiterLoader not ready yet.';
             try {
-                const harvester = await loader.loadByFile('GitHarvesterArbiter.js');
+                const harvester = await loader.loadTrustedFile('GitHarvesterArbiter.js');
                 if (!harvester) return 'GitHarvesterArbiter is not available or failed to load.';
                 const catalog = await harvester.getCatalog();
                 return JSON.stringify(catalog, null, 2);
@@ -2062,6 +2299,76 @@ Trust: ${state.trust?.toFixed(3)}, Sadness: ${state.sadness?.toFixed(3)}, Anger:
             return success 
                 ? `SUCCESS: Node ${nodeIdOrPublicKey} has been permanently banned from GMN. All associated sites have been purged from the registry.` 
                 : `FAILED: Could not execute ban on ${nodeIdOrPublicKey}.`;
+        }
+    });
+
+    toolRegistry.registerTool({
+        name: 'reverse_engineer_app',
+        description: 'Reverse engineer a JavaScript or Electron application (directory or ASAR bundle) using REA. Recovers bundled modules, Electron IPC bridges, preload scripts, and API contracts with verified evidence.',
+        parameters: {
+            targetPath: 'string (Absolute path to application directory or ASAR bundle)',
+            format: 'string (optional: json. Default: json)'
+        },
+        execute: async ({ targetPath, format = 'json' }) => {
+            const arbiter = getSystem()?.reverseEngineeringArbiter;
+            if (arbiter) {
+                return await arbiter.analyzeApplication({ targetPath, format });
+            }
+            const { ReverseEngineeringArbiter } = await import('../../arbiters/ReverseEngineeringArbiter.js');
+            const fallbackArbiter = new ReverseEngineeringArbiter({ system: getSystem() });
+            return await fallbackArbiter.analyzeApplication({ targetPath, format });
+        }
+    });
+
+    toolRegistry.registerTool({
+        name: 'inspect_binary_layout',
+        description: 'Inspect an offline native binary layout using REA where the installed provider supports it. Returns an explicit error for unsupported formats or hosts.',
+        parameters: {
+            binaryPath: 'string (Absolute path to executable or DLL binary)'
+        },
+        execute: async ({ binaryPath }) => {
+            const arbiter = getSystem()?.reverseEngineeringArbiter;
+            if (arbiter) {
+                return await arbiter.inspectBinary({ binaryPath });
+            }
+            const { ReverseEngineeringArbiter } = await import('../../arbiters/ReverseEngineeringArbiter.js');
+            const fallbackArbiter = new ReverseEngineeringArbiter({ system: getSystem() });
+            return await fallbackArbiter.inspectBinary({ binaryPath });
+        }
+    });
+
+    toolRegistry.registerTool({
+        name: 'inspect_managed_artifact',
+        description: 'Inspect a .NET PE assembly with REA without loading target code.',
+        parameters: { assemblyPath: 'string (Absolute path to .NET executable or assembly)' },
+        execute: async ({ assemblyPath }) => {
+            const arbiter = getSystem()?.reverseEngineeringArbiter
+                || new (await import('../../arbiters/ReverseEngineeringArbiter.js')).ReverseEngineeringArbiter({ system: getSystem() });
+            return arbiter.inspectManagedArtifact({ assemblyPath });
+        }
+    });
+
+    toolRegistry.registerTool({
+        name: 'inspect_network_capture',
+        description: 'Inspect a saved HAR, SAZ, or QLOG capture using REA without contacting recorded endpoints.',
+        parameters: { capturePath: 'string (Absolute path to saved capture)' },
+        execute: async ({ capturePath }) => {
+            const arbiter = getSystem()?.reverseEngineeringArbiter
+                || new (await import('../../arbiters/ReverseEngineeringArbiter.js')).ReverseEngineeringArbiter({ system: getSystem() });
+            return arbiter.inspectNetworkCapture({ capturePath });
+        }
+    });
+
+    toolRegistry.registerTool({
+        name: 'run_isolated_project',
+        description: 'Run an explicit JavaScript test in a REA project copy using a network-disabled, read-only Docker container. Never executes the original target on the host.',
+        parameters: {
+            projectDir: 'string (absolute workspace/projects/rea-* project path)',
+            testFile: 'string (relative *.test.js, *.test.mjs, or *.test.cjs path)'
+        },
+        execute: async ({ projectDir, testFile }) => {
+            const { runReaProject } = await import('../../core/ReaProjectRunner.js');
+            return runReaProject({ projectDir, testFile });
         }
     });
 

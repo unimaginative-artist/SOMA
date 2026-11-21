@@ -58,7 +58,7 @@ arbiter._isAdminUser = () => true;
 const handled = await arbiter._handleDiscordCommand({
     reply: async text => replies.push(text),
     channelId: 'test-channel',
-    author: { username: 'owner_', id: 'owner' },
+    author: { username: 'undeca_', id: 'owner' },
     channel: { name: 'dm' },
 }, 'Yeah i asked how were your trades doing today?');
 

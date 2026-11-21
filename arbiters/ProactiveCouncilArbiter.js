@@ -68,7 +68,6 @@ export class ProactiveCouncilArbiter extends BaseArbiterV4 {
         this.councilStats = {
             cycles:          0,
             goalsProposed:   0,
-            goalsDelegated:  0,
             signalsProcessed: 0,
             lastCycleAt:     null,
             lastGoalTitle:   null,
@@ -332,6 +331,7 @@ Each goal must be:
 2. Different from existing active goals.
 3. Genuinely valuable for system improvement OR humanity-scale progress.
 4. NOT about designing/building a physical robot body or hardware embodiment for SOMA — Owner owns all physical-embodiment work personally (his standing directive, 2026-07-11). Never propose goals in that domain.
+5. Any 'engineering' or 'optimization' goal MUST name a concrete source file path (e.g. core/..., server/..., arbiters/..., daemons/...). If you have not yet identified the exact file, use category 'research' and start the title with 'Diagnose:'.
 
 Respond in this exact JSON format (no markdown, no commentary):
 [
@@ -364,13 +364,26 @@ Respond in this exact JSON format (no markdown, no commentary):
                     return false;
                 }
                 return true;
-            }).map(p => ({
-                title:       p.title.slice(0, 120),
-                description: p.description || p.title,
-                category:    p.category || 'research',
-                priority:    Math.min(100, Math.max(10, parseInt(p.priority) || 50)), // Moonshots can hit 100
-                delegate:    p.delegate || 'any',
-            }));
+            }).map(p => {
+                const rawTitle = String(p.title).slice(0, 120);
+                const rawDesc = p.description || p.title;
+                let cat = String(p.category || 'research').toLowerCase();
+                let title = rawTitle;
+                const hasConcretePath = /\b(?:core|server|arbiters|daemons|cognitive|scripts|tests)[\\/][\w./-]+\.(?:js|cjs|mjs|ts)\b/i.test(`${rawTitle} ${rawDesc}`);
+                if (['engineering', 'optimization', 'self_repair'].includes(cat) && !hasConcretePath) {
+                    cat = 'research';
+                    if (!/^diagnose\b/i.test(title)) {
+                        title = `Diagnose: ${title}`.slice(0, 120);
+                    }
+                }
+                return {
+                    title,
+                    description: rawDesc,
+                    category:    cat,
+                    priority:    Math.min(100, Math.max(10, parseInt(p.priority) || 50)), // Moonshots can hit 100
+                    delegate:    p.delegate || 'any',
+                };
+            });
         } catch {
             return this._fallbackGoals(context);
         }
@@ -383,9 +396,9 @@ Respond in this exact JSON format (no markdown, no commentary):
 
         if (heapMB > 500) {
             goals.push({
-                title:       'Reduce memory pressure',
-                description: `Heap at ${heapMB}MB — prune low-value arbiter caches`,
-                category:    'optimization',
+                title:       'Diagnose high heap allocation hotspots in arbiters/MnemonicArbiter.js',
+                description: `Heap at ${heapMB}MB — inspect arbiters/MnemonicArbiter.js and server/loaders/ for unbounded caches and write an evidence-backed diagnostic report.`,
+                category:    'research',
                 priority:    75,
                 delegate:    'steve',
             });
@@ -442,7 +455,7 @@ Respond in this exact JSON format (no markdown, no commentary):
             this.councilStats.goalsProposed++;
             this.councilStats.lastGoalTitle = proposal.title;
 
-            console.log(`[ProactiveCouncil] 🎯 Proposed: "${proposal.title}" → delegate: ${proposal.delegate}`);
+            console.log(`[ProactiveCouncil] Proposed "${proposal.title}" for Work Governor review`);
 
             // Work Governor proposals are deliberately not delegated. Promotion
             // into the one authoritative execution loop is a separate decision.
@@ -450,70 +463,6 @@ Respond in this exact JSON format (no markdown, no commentary):
         } catch (err) {
             console.warn(`[ProactiveCouncil] Failed to propose goal "${proposal.title}": ${err.message}`);
         }
-    }
-
-    async _delegateGoal(goal, delegateTo) {
-        // Auto-route if 'any' or unknown
-        if (!delegateTo || delegateTo === 'any') {
-            if (goal.category === 'engineering')    delegateTo = 'steve';
-            else if (goal.category === 'security')  delegateTo = 'kevin';
-            else                                    delegateTo = 'pulse';
-        }
-
-        // Map delegate hint → direct arbiter reference (council already holds these)
-        const arbiterRef = {
-            steve: this.steveArbiter || this.engineeringSwarm,
-            kevin: this.kevinArbiter,
-            pulse: this.autonomousHeartbeat,
-        }[delegateTo];
-
-        const envelope = {
-            from:    this.name,
-            to:      delegateTo,
-            type:    'assigned_goal',
-            payload: { goal, source: 'ProactiveCouncil' },
-        };
-
-        // Resolve arbiter — direct reference first, then lazy-load via ArbiterLoader
-        let resolvedArbiter = arbiterRef;
-        if (!resolvedArbiter) {
-            const loader = this.system?.arbiterLoader;
-            if (loader) {
-                const capMap = {
-                    steve: 'modify-code',
-                    kevin: 'security-audit',
-                    pulse: 'execute-task',
-                };
-                const cap = capMap[delegateTo];
-                if (cap) {
-                    console.log(`[ProactiveCouncil] 🔍 "${delegateTo}" not live — requesting lazy load (capability: ${cap})`);
-                    resolvedArbiter = await loader.loadForCapability(cap).catch(() => null);
-                }
-            }
-        }
-
-        // Deliver directly
-        if (resolvedArbiter && typeof resolvedArbiter.handleMessage === 'function') {
-            try {
-                await resolvedArbiter.handleMessage(envelope);
-                this.councilStats.goalsDelegated++;
-                console.log(`[ProactiveCouncil] 📬 Delegated "${goal.title}" → ${delegateTo}`);
-            } catch (err) {
-                console.warn(`[ProactiveCouncil] Direct delegation to ${delegateTo} failed: ${err.message}`);
-            }
-        } else {
-            console.warn(`[ProactiveCouncil] No arbiter available for delegate "${delegateTo}" — goal logged but not dispatched`);
-        }
-
-        // Also broadcast so any subscriber (dashboard, logs) can observe
-        try {
-            messageBroker.publish('goal_assigned', {
-                from:       this.name,
-                goalId:     goal.id,
-                goalTitle:  goal.title,
-                assignedTo: delegateTo,
-            });
-        } catch { /* optional */ }
     }
 
     // ── Signal Reactions (immediate) ───────────────────────────────────────

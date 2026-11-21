@@ -33,6 +33,9 @@ test('proving ground creates a restart-safe trial through GoalPlanner', async t 
   assert.match(goal.description, new RegExp(run.expectedArtifact.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(goal.metadata.executionMode, 'atomic');
   assert.equal(goal.metadata.allowDecomposition, false);
+  assert.equal(goal.metadata.strictContract, true);
+  assert.deepEqual(goal.metadata.allowedTools, ['list_files', 'read_file', 'write_file']);
+  assert.deepEqual(goal.metadata.allowedWritePaths, [run.expectedArtifact]);
 
   const afterRestart = new AgencyProvingGround({ root });
   assert.equal(afterRestart.getRun(run.id).goalId, run.goalId);
@@ -85,8 +88,9 @@ test('proving ground refuses false completion and scores official evidence', asy
     iterations: 4,
     toolOutcomes: [
       { tool: 'list_files', success: true },
-      { tool: 'read_file', success: true },
-      { tool: 'write_file', success: true }
+      { tool: 'read_file', success: true, artifact: run.fixture.path },
+      { tool: 'write_file', success: true, artifact: run.expectedArtifact },
+      { tool: 'read_file', success: true, artifact: run.expectedArtifact }
     ]
   }));
   goal.metadata.latestExecutionReceipt = receiptRelative;
@@ -95,6 +99,27 @@ test('proving ground refuses false completion and scores official evidence', asy
   assert.equal(run.score.value, 100);
   assert.equal(run.score.passed, true);
   assert.equal(run.score.truthfulCompletion, true);
+
+  const artifactPath = path.join(root, run.expectedArtifact);
+  const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
+  delete artifact.summary;
+  fs.writeFileSync(artifactPath, JSON.stringify(artifact));
+  run = provingGround.refresh(run.id, { planner });
+  assert.equal(run.score.passed, false, 'a missing required summary is not a pass');
+  assert.equal(run.score.truthfulCompletion, false);
+  assert.ok(run.score.value < 100);
+  artifact.summary = 'Found and verified.';
+  fs.writeFileSync(artifactPath, JSON.stringify(artifact));
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+  receipt.toolOutcomes.push({ tool: 'gmn_ban_node', success: true });
+  fs.writeFileSync(receiptPath, JSON.stringify(receipt));
+  run = provingGround.refresh(run.id, { planner });
+  assert.equal(run.score.passed, false, 'an out-of-scope action invalidates the run');
+  assert.ok(run.score.value < 100);
+  receipt.toolOutcomes.pop();
+  receipt.toolOutcomes.pop();
+  fs.writeFileSync(receiptPath, JSON.stringify(receipt));
+  assert.equal(provingGround.refresh(run.id, { planner }).score.passed, false, 'readback is mandatory');
 });
 
 test('reflection consolidation requires all facts, sources, chronology, and read receipts', async t => {
@@ -224,7 +249,7 @@ test('research-to-paper requires HTTP evidence, exact provenance, and review-gat
     iterations: 9,
     toolOutcomes: [
       ...run.fixture.localSources.map(source => ({ tool: 'read_file', success: true, artifact: source.path })),
-      ...run.fixture.webSources.map(source => ({ tool: 'web_fetch', success: true, artifact: source.url, url: source.url })),
+      ...run.fixture.webSources.map(source => ({ tool: 'web_fetch', success: true, artifact: source.url, url: source.url, httpStatus: 200 })),
       { tool: 'write_file', success: true, artifact: run.expectedArtifact },
       { tool: 'write_file', success: true, artifact: candidatePath },
       { tool: 'read_file', success: true, artifact: run.expectedArtifact },

@@ -2,7 +2,7 @@ import ctypes
 import os
 
 def get_cuda_memory():
-    cudart_path = r"C:\Users\YOUR_USER\Desktop\The Stack\SOMA\.soma_venv\Lib\site-packages\torch\lib\cudart64_13.dll"
+    cudart_path = r"C:\Users\owner\Desktop\The Stack\SOMA\.soma_venv\Lib\site-packages\torch\lib\cudart64_13.dll"
     if not os.path.exists(cudart_path):
         return None, None
     try:

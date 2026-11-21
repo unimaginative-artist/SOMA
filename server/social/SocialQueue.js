@@ -1,3 +1,4 @@
+import { isSagaPost, publicationVerdict, editorialDir, readEditorialJson, writeEditorialJson } from './StoryEditorialPolicy.js';
 /**
  * SocialQueue.js
  * Simple JSON file queue for scheduled social media posts.
@@ -54,7 +55,7 @@ function hash(text, images = []) {
 export class SocialQueue {
     /** Add a post to the queue. Returns false if duplicate. */
     push({ platform, text, scheduledFor, type = 'post', images, imagePath, imageAlt, sourceKey, sourceUrl, socialIntent, metadata }) {
-        assertPublicPost(text, { type, platform });
+        assertPublicPost(text, { type, platform, metadata, socialIntent });
         const items = load();
         const normalizedImages = normalizeImages(images || (imagePath ? [{ path: imagePath, alt: imageAlt }] : []));
         assertPublicMediaMetadata(normalizedImages);
@@ -103,6 +104,7 @@ export class SocialQueue {
         let changed = false;
         for (const item of items) {
             if (item.postedAt || item.failed || item.scheduledFor > now) continue;
+            if (isSagaPost(item, item.text) && !publicationVerdict(item).ok) continue;
             const verdict = validatePublicPost(item.text, item);
             if (verdict.ok) continue;
             if (verdict.code === 'privacy_leak') {
@@ -115,7 +117,7 @@ export class SocialQueue {
             changed = true;
         }
         if (changed) save(items);
-        return items.filter(i => !i.postedAt && !i.failed && i.scheduledFor <= now);
+        return items.filter(i => !i.postedAt && !i.failed && !i.editorialHold && i.scheduledFor <= now && (!isSagaPost(i, i.text) || publicationVerdict(i).ok));
     }
 
     /** Mark an item as posted. */
@@ -123,6 +125,15 @@ export class SocialQueue {
         const items = load();
         const item  = items.find(i => i.id === id);
         if (item) {
+            if (isSagaPost(item, item.text)) {
+                const ref = item.metadata?.editorial;
+                if (ref) {
+                    const receiptFile = path.join(editorialDir(process.cwd(), ref.bookId || 'signal-noise'), 'teasers.json');
+                    const receipts = readEditorialJson(receiptFile, []);
+                    receipts.push({ ...ref, queueId: id, postedAt: Date.now() });
+                    writeEditorialJson(receiptFile, receipts);
+                }
+            }
             item.postedAt = Date.now();
             item.postResult = result;
             if (item.images?.length) {

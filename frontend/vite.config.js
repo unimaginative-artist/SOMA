@@ -57,8 +57,9 @@ export default defineConfig({
   base: './',
   build: {
     outDir: 'dist',
-    emptyOutDir: true,
-    chunkSizeWarningLimit: 4096,
+    // Keep hashed assets used by Command Bridge tabs that remain open during a rebuild.
+    emptyOutDir: false,
+    chunkSizeWarningLimit: 1200,
     rollupOptions: {
       input: {
         main:  path.resolve(__dirname, 'index.html'),
@@ -67,7 +68,21 @@ export default defineConfig({
       },
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules')) return 'vendor';
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('react/') || id.includes('react-dom/') || id.includes('scheduler')) return 'vendor-react';
+          if (id.includes('@reduxjs/toolkit') || id.includes('react-redux')) return 'vendor-state';
+          if (
+            id.includes('recharts') ||
+            id.includes('victory-vendor') ||
+            id.includes('d3') ||
+            id.includes('internmap') ||
+            id.includes('decimal.js-light') ||
+            id.includes('reselect') ||
+            id.includes('es-toolkit')
+          ) return 'vendor-charts';
+          if (id.includes('reactflow') || id.includes('@reactflow/')) return 'vendor-flow';
+          if (id.includes('lucide-react') || id.includes('react-toastify')) return 'vendor-ui';
+          if (id.includes('socket.io-client') || id.includes('engine.io-client')) return 'vendor-io';
           return undefined;
         }
       }

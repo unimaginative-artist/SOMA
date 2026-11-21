@@ -4,34 +4,23 @@ import Terminal from './components/Terminal';
 import { SomaServiceBridge } from './services/SomaServiceBridge';
 import { ApprovalQueue } from './components/ApprovalQueue';
 import { AnimatedBrain } from './components/AnimatedBrain';
-import { GoalJobCards } from './components/GoalJobCards';
-import { useGoalJobs } from './hooks/useGoalJobs';
-import { useSomaCtConnection } from './hooks/useSomaCtConnection';
-import { ctConversations } from './services/CtConversationClient';
-import { ConversationSidebar } from './components/ConversationSidebar';
+import io from 'socket.io-client';
 import './styles/terminal.css';
 
-const ConnectionPill = ({ label, state }) => {
-  const online = state === 'online';
-  const checking = state === 'checking' || state === 'connecting';
-  return (
-    <div className={`flex items-center space-x-1.5 rounded-full border px-2 py-1 ${online ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-400' : checking ? 'border-amber-500/20 bg-amber-500/10 text-amber-300' : 'border-rose-500/20 bg-rose-500/10 text-rose-300'}`} title={`${label}: ${state}`}>
-      <div className={`h-1.5 w-1.5 rounded-full ${online ? 'bg-emerald-400' : checking ? 'bg-amber-300 animate-pulse' : 'bg-rose-400'}`} />
-      <span className="text-[9px] font-medium uppercase tracking-wide">{label}</span>
-    </div>
-  );
-};
-
-const Header = ({ isProcessing, connection }) => (
+const Header = ({ isProcessing }) => (
   <header className="w-full p-6 flex items-center justify-between relative z-10 select-none">
     <div className="flex items-center space-x-3">
       <AnimatedBrain isActive={isProcessing} showText={true} />
     </div>
 
     <div className="flex items-center space-x-3">
-      <ConnectionPill label="Chat" state={connection.http} />
-      <ConnectionPill label="Live" state={connection.realtime} />
-      <ConnectionPill label="Approval" state={connection.approvals} />
+      {/* Neural Link Indicator */}
+      <div className="flex items-center space-x-2 px-3 py-1 rounded-full border transition-all duration-500 bg-emerald-500/10 border-emerald-500/20">
+        <div className="h-1.5 w-1.5 rounded-full transition-colors duration-500 bg-emerald-400"></div>
+        <span className="text-[10px] font-medium tracking-wide uppercase text-emerald-400">
+          Neural Link
+        </span>
+      </div>
     </div>
   </header>
 );
@@ -69,39 +58,41 @@ const IconPickerModal = ({ isOpen, onClose, onSelect, currentIcon }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
 
-  useEffect(() => {
-    if (!isOpen) return undefined;
-    const handleKeyDown = event => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
-
   const searchEmojiGG = async () => {
     if (!searchQuery) return;
     try {
-      // emoji.gg API search
-      const res = await fetch(`https://emoji.gg/api/`);
+      // emoji.gg API search with strict timeout
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(`https://emoji.gg/api/`, { signal: controller.signal });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error('Network error');
       const allEmojis = await res.json();
-      const filtered = allEmojis.filter(e => e.title.toLowerCase().includes(searchQuery.toLowerCase())).slice(0, 20);
+      const filtered = Array.isArray(allEmojis)
+        ? allEmojis.filter(e => e?.title?.toLowerCase().includes(searchQuery.toLowerCase())).slice(0, 20)
+        : [];
       setSearchResults(filtered);
     } catch (e) {
-      console.error("Search failed", e);
+      console.warn("Emoji external search unavailable; using local cache", e?.message || e);
+      // Resilient local fallback from SOMA_EMOJIS
+      const fallback = (SOMA_EMOJIS || [])
+        .filter(e => typeof e === 'string' && e.toLowerCase().includes(searchQuery.toLowerCase()))
+        .map(e => ({ title: e, image: `/emoji/${e}.png` }));
+      setSearchResults(fallback);
     }
   };
 
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-300" onMouseDown={event => event.target === event.currentTarget && onClose()}>
-      <div role="dialog" aria-modal="true" aria-labelledby="ct-avatar-dialog-title" className="bg-[#151518] border border-white/10 rounded-3xl p-6 max-w-2xl w-full shadow-2xl flex flex-col max-h-[80vh]">
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-300">
+      <div className="bg-[#151518] border border-white/10 rounded-3xl p-6 max-w-2xl w-full shadow-2xl flex flex-col max-h-[80vh]">
         <div className="flex items-center justify-between mb-6">
-          <h3 id="ct-avatar-dialog-title" className="text-xl font-bold text-white flex items-center gap-2">
+          <h3 className="text-xl font-bold text-white flex items-center gap-2">
             <Bot className="w-6 h-6 text-cyan-400" />
             Customize Chat Avatar
           </h3>
-          <button onClick={onClose} aria-label="Close avatar picker" className="p-2 hover:bg-white/5 rounded-full text-zinc-500 hover:text-white transition-colors">
+          <button onClick={onClose} className="p-2 hover:bg-white/5 rounded-full text-zinc-500 hover:text-white transition-colors">
             <X className="w-6 h-6" />
           </button>
         </div>
@@ -115,7 +106,6 @@ const IconPickerModal = ({ isOpen, onClose, onSelect, currentIcon }) => {
                 <button
                   key={i}
                   onClick={() => onSelect(emoji)}
-                  aria-label={`Use SOMA avatar ${i + 1}`}
                   className={`relative p-2 rounded-2xl border-2 transition-all duration-300 ${currentIcon === emoji ? 'border-cyan-500 bg-cyan-500/10' : 'border-transparent bg-white/5 hover:bg-white/10 hover:scale-105'}`}
                 >
                   <img src={emoji} alt="emoji" className="w-full h-auto aspect-square object-contain" />
@@ -137,7 +127,6 @@ const IconPickerModal = ({ isOpen, onClose, onSelect, currentIcon }) => {
             <div className="flex gap-2 mb-4">
               <input 
                 type="text" 
-                aria-label="Search Emoji.gg"
                 placeholder="Search emoji.gg (e.g. 'coding', 'cat')..." 
                 className="flex-1 bg-white/5 border border-white/10 rounded-xl px-4 py-2 text-sm focus:outline-none focus:border-cyan-500/50"
                 value={searchQuery}
@@ -171,7 +160,6 @@ const IconPickerModal = ({ isOpen, onClose, onSelect, currentIcon }) => {
             <div className="flex gap-2">
               <input 
                 type="text" 
-                aria-label="Custom avatar URL"
                 placeholder="Paste image/gif URL here..." 
                 className="flex-1 bg-white/5 border border-white/10 rounded-xl px-4 py-2 text-sm focus:outline-none focus:border-cyan-500/50"
                 value={customUrl}
@@ -193,46 +181,32 @@ const IconPickerModal = ({ isOpen, onClose, onSelect, currentIcon }) => {
 
 const SomaCT = () => {
   const somaService = useRef(null);
+  const socketRef = useRef(null);
 
   // Conversation Management
   const [conversations, setConversations] = useState(() => {
-    try {
-      const stored = localStorage.getItem('soma_conversations');
-      return stored ? JSON.parse(stored) : [];
-    } catch {
-      localStorage.removeItem('soma_conversations');
-      return [];
-    }
+    const stored = localStorage.getItem('soma_conversations');
+    return stored ? JSON.parse(stored) : [];
   });
   
   const [activeConversationId, setActiveConversationId] = useState(() => {
     return localStorage.getItem('soma_active_conversation');
   });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [conversationSearch, setConversationSearch] = useState('');
   const [isIconModalOpen, setIsIconModalOpen] = useState(false);
   const [iconTargetId, setIconTargetId] = useState(null);
 
   const [history, setHistory] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [currentPath, setCurrentPath] = useState('~');
+  const [isAgentConnected, setIsAgentConnected] = useState(false);
   const [awaitingConfirmation, setAwaitingConfirmation] = useState(null);
   const [suggestions, setSuggestions] = useState([]);
 
   const [inputValue, setInputValue] = useState('');
   const [isInitialized, setIsInitialized] = useState(false);
   const [somaResponseText, setSomaResponseText] = useState('');
-  const { jobs, ingestGoalEvent, cancel: cancelGoal, retry: retryGoal } = useGoalJobs();
-  const handleTrace = useCallback((payload) => {
-    if (!payload) return;
-    const phase = payload.phase || 'trace';
-    const tool = payload.tool ? ` ${payload.tool}` : '';
-    const count = payload.count != null ? ` (${payload.count})` : '';
-    const message = payload.preview ? ` — ${payload.preview}` : '';
-    setHistory(previous => [...previous, { id: Date.now() + Math.random(), type: 'search', content: `[${phase}]${tool}${count}${message}` }]);
-  }, []);
-  const { socket, connection } = useSomaCtConnection({ onTrace: handleTrace, onGoalEvent: ingestGoalEvent });
-  const isAgentConnected = connection.http === 'online';
+  const [approvalQueue, setApprovalQueue] = useState([]);
 
   // Save conversation when history changes
   useEffect(() => {
@@ -271,8 +245,6 @@ const SomaCT = () => {
 
     setConversations(updatedConversations);
     localStorage.setItem('soma_conversations', JSON.stringify(updatedConversations));
-    const saved = updatedConversations.find(conv => conv.id === activeConversationId);
-    if (saved) ctConversations.save(saved).catch(() => {});
   };
 
   const handleNewChat = (shouldSave = true) => {
@@ -288,9 +260,8 @@ const SomaCT = () => {
     setHistory([]);
     localStorage.setItem('soma_active_conversation', newId);
     if (somaService.current) {
-      somaService.current.setConversationId(newId);
+      somaService.current.conversationHistory = [];
     }
-    ctConversations.save({ id: newId, title: 'New Chat', messages: [] }).catch(() => {});
   };
 
   const handleSelectChat = (id) => {
@@ -304,10 +275,14 @@ const SomaCT = () => {
       setHistory(conv.messages || []);
       localStorage.setItem('soma_active_conversation', id);
       if (somaService.current) {
-        somaService.current.setConversationId(id);
-        ctConversations.get(id)
-          .then(serverConversation => setHistory(serverConversation.messages || []))
-          .catch(() => somaService.current.loadBackendHistory(50).then(setHistory).catch(() => {}));
+        somaService.current.conversationHistory = [];
+        (conv.messages || []).forEach(msg => {
+          if (msg.type === 'command') {
+            somaService.current.conversationHistory.push({ role: 'user', content: msg.content });
+          } else if (msg.type === 'response') {
+            somaService.current.conversationHistory.push({ role: 'assistant', content: msg.content });
+          }
+        });
       }
     }
   };
@@ -317,8 +292,6 @@ const SomaCT = () => {
     const updated = conversations.map(c => c.id === iconTargetId ? { ...c, icon: iconUrl } : c);
     setConversations(updated);
     localStorage.setItem('soma_conversations', JSON.stringify(updated));
-    const saved = updated.find(conversation => conversation.id === iconTargetId);
-    if (saved) ctConversations.save(saved).catch(() => {});
     setIsIconModalOpen(false);
     setIconTargetId(null);
   };
@@ -399,7 +372,6 @@ const SomaCT = () => {
     const updated = conversations.filter(c => c.id !== id);
     setConversations(updated);
     localStorage.setItem('soma_conversations', JSON.stringify(updated));
-    ctConversations.delete(id).catch(() => {});
 
     if (id === activeConversationId) {
       handleNewChat(false);
@@ -438,23 +410,31 @@ const SomaCT = () => {
         localStorage.setItem('soma_active_conversation', targetConv.id);
         const msgs = targetConv.messages || [];
         setHistory(msgs);
-        service.setConversationId(targetConv.id);
-        // Local storage paints immediately, then the server replaces it as source of truth.
-        service.loadBackendHistory(50).then(backendMessages => {
-          setHistory(backendMessages);
-          const synced = conversations.map(conv =>
-            conv.id === targetConv.id
-              ? { ...conv, messages: backendMessages, updatedAt: Date.now(), title: conv.title || 'SOMA Continuity' }
-              : conv
-          );
-          setConversations(synced);
-          localStorage.setItem('soma_conversations', JSON.stringify(synced));
-        }).catch(() => {});
+        service.conversationHistory = [];
+        msgs.forEach(msg => {
+          if (msg.type === 'command' && typeof msg.content === 'string')
+            service.conversationHistory.push({ role: 'user', content: msg.content });
+          else if (msg.type === 'response' && typeof msg.content === 'string')
+            service.conversationHistory.push({ role: 'assistant', content: msg.content });
+        });
+
+        if (msgs.length === 0) {
+          service.loadBackendHistory(30).then(backendMessages => {
+            if (!backendMessages.length) return;
+            setHistory(backendMessages);
+            const synced = conversations.map(conv =>
+              conv.id === targetConv.id
+                ? { ...conv, messages: backendMessages, updatedAt: Date.now(), title: conv.title || 'SOMA Continuity' }
+                : conv
+            );
+            setConversations(synced);
+            localStorage.setItem('soma_conversations', JSON.stringify(synced));
+          });
+        }
       } else {
         const newId = 'conv_' + Date.now();
         setActiveConversationId(newId);
         localStorage.setItem('soma_active_conversation', newId);
-        service.setConversationId(newId);
         service.loadBackendHistory(30).then(backendMessages => {
           const newConv = {
             id: newId,
@@ -467,29 +447,70 @@ const SomaCT = () => {
           setHistory(backendMessages);
           setConversations([newConv]);
           localStorage.setItem('soma_conversations', JSON.stringify([newConv]));
-        }).catch(() => setHistory([]));
+        });
       }
+
+      // Initialize Socket.IO connection for approval system
+      // In dev mode, use relative URL to go through Vite proxy; in prod, connect directly
+      const socketUrl = import.meta.env?.DEV
+        ? undefined  // Socket.IO defaults to window.location when undefined
+        : `${window.location.protocol}//${window.location.hostname}:${import.meta.env?.VITE_BACKEND_PORT || '3001'}`;
+      console.log('[SomaCT] Connecting Socket.IO to:', socketUrl || '(relative - via Vite proxy)');
+
+      const socket = io(socketUrl, {
+        reconnection: true,
+        reconnectionAttempts: 10,
+        reconnectionDelay: 5000,
+        timeout: 20000
+      });
+      socketRef.current = socket;
+
+      socket.on('connect', () => {
+        console.log('[SomaCT] Socket.IO connected to server');
+        setIsAgentConnected(true);
+      });
+
+      socket.on('disconnect', (reason) => {
+        // Approval socket disconnected — doesn't affect HTTP chat
+      });
+
+      socket.on('connect_error', (error) => {
+        // Suppress non-critical socket errors to keep console clean
+      });
+
+      // Handle approval requests from server
+      socket.on('approval_required', (request) => {
+        console.log('[WebSocket] Approval required:', request);
+        setApprovalQueue(prev => [...prev, request]);
+      });
+
+      socket.on('trace', (payload) => {
+        if (!payload) return;
+        const phase = payload.phase || 'trace';
+        const tool = payload.tool ? ` ${payload.tool}` : '';
+        const count = payload.count != null ? ` (${payload.count})` : '';
+        const msg = payload.preview ? ` — ${payload.preview}` : '';
+        addHistory([{ id: Date.now() + Math.random(), type: 'search', content: `[${phase}]${tool}${count}${msg}` }]);
+      });
 
       setIsInitialized(true);
 
-      // SQLite is authoritative across devices; localStorage remains an instant
-      // paint cache and migration source for pre-modernization conversations.
-      ctConversations.list().then(async serverConversations => {
-        if (serverConversations.length === 0 && conversations.length > 0) {
-          await Promise.allSettled(conversations.map(conversation => ctConversations.save(conversation)));
-          return;
+      // Verify actual HTTP connectivity to backend — this is the real "SOMA online" check
+      const checkBackend = async () => {
+        try {
+          const r = await fetch('/api/health', { signal: AbortSignal.timeout(5000) });
+          setIsAgentConnected(r.ok);
+        } catch {
+          setIsAgentConnected(false);
         }
-        if (serverConversations.length > 0) {
-          const localById = new Map(conversations.map(conversation => [conversation.id, conversation]));
-          const merged = serverConversations.map(conversation => ({
-            ...localById.get(conversation.id),
-            ...conversation,
-            messages: localById.get(conversation.id)?.messages || []
-          }));
-          setConversations(merged);
-          localStorage.setItem('soma_conversations', JSON.stringify(merged));
-        }
-      }).catch(() => {});
+      };
+      checkBackend();
+      // Re-check every 30s so the status dot stays accurate
+      const healthInterval = setInterval(checkBackend, 30000);
+      return () => {
+        socket.disconnect();
+        clearInterval(healthInterval);
+      };
     } catch (error) {
       console.error("Initialization Error:", error);
       setHistory(prev => [...prev, { id: Date.now(), type: 'error', content: `Initialization Failed: ${error.message || 'Unknown error'}` }]);
@@ -519,7 +540,7 @@ const SomaCT = () => {
     }
 
     if (isString && (commandText.trim().toLowerCase() === 'pulse' || commandText.trim().toLowerCase() === 'ide')) {
-      window.dispatchEvent(new CustomEvent('soma:navigate', { detail: { module: 'pulse' } }));
+      setShowPulseConfirm(true);
       setInputValue('');
       return;
     }
@@ -532,10 +553,11 @@ const SomaCT = () => {
     if (awaitingConfirmation) {
       const confirmationCommand = commandText.toLowerCase() === 'y' || commandText.toLowerCase() === 'yes' ? 'y' : 'n';
       addHistory([{ id: Date.now(), type: 'command', content: confirmationCommand }]);
+      somaService.current?.confirmRun(confirmationCommand === 'y');
       setAwaitingConfirmation(null);
     } else {
       // Display in history
-      if (!isString && commandOrPayload.file) {
+      if (!isString && commandOrPayload.type === 'vision') {
         addHistory([{
           id: Date.now(),
           type: 'command',
@@ -612,6 +634,8 @@ const SomaCT = () => {
       }
 
       setInputValue(finalSuggestion);
+      setIsAgentConnected(somaService.current.isAgentConnected());
+
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred.';
       addHistory([{ id: Date.now() + 1, type: 'error', content: `Error: ${errorMessage}` }]);
@@ -619,41 +643,6 @@ const SomaCT = () => {
 
     setIsLoading(false);
   }, [awaitingConfirmation]);
-
-  const handleEditMessage = useCallback((id, content) => {
-    setHistory(previous => previous.map(item => item.id === id
-      ? { ...item, content, editedAt: Date.now() }
-      : item));
-  }, []);
-
-  const handlePinMessage = useCallback(id => {
-    setHistory(previous => previous.map(item => item.id === id ? { ...item, pinned: !item.pinned } : item));
-  }, []);
-
-  const handleRetryMessage = useCallback(index => {
-    const source = [...history.slice(0, index + 1)].reverse().find(item => item.type === 'command' && typeof item.content === 'string');
-    if (source?.content) executeCommand(source.content);
-  }, [history, executeCommand]);
-
-  const handleBranchMessage = useCallback(async index => {
-    if (!activeConversationId) return;
-    saveCurrentConversation();
-    try {
-      const branch = await ctConversations.branch(activeConversationId, {
-        id: `conv_${Date.now()}`,
-        throughIndex: index
-      });
-      const updated = [branch, ...conversations.filter(conversation => conversation.id !== branch.id)];
-      setConversations(updated);
-      localStorage.setItem('soma_conversations', JSON.stringify(updated));
-      setActiveConversationId(branch.id);
-      setHistory(branch.messages || history.slice(0, index + 1));
-      localStorage.setItem('soma_active_conversation', branch.id);
-      somaService.current?.setConversationId(branch.id);
-    } catch (error) {
-      addHistory([{ id: Date.now(), type: 'error', content: `Could not branch conversation: ${error.message}` }]);
-    }
-  }, [activeConversationId, conversations, history]);
 
   const onSuggestionClick = useCallback((suggestion) => {
     setInputValue(suggestion);
@@ -674,7 +663,7 @@ const SomaCT = () => {
     <div className="h-screen ct-background text-zinc-200 flex flex-col items-center relative overflow-hidden font-sans selection:bg-white/20">
       {/* Approval Queue (floats on top) */}
       <ApprovalQueue
-        socket={socket}
+        socket={socketRef.current}
       />
 
       {/* Icon Picker Modal */}
@@ -686,33 +675,159 @@ const SomaCT = () => {
       />
 
       <div className="w-full mx-auto flex flex-col h-full relative z-10">
-        <Header isProcessing={isLoading} connection={connection} />
+        <Header isProcessing={isLoading} />
         {isInitialized && (
           <div className="flex flex-1 overflow-hidden h-full">
-            <ConversationSidebar
-              collapsed={sidebarCollapsed}
-              onToggle={() => setSidebarCollapsed(value => !value)}
-              conversations={conversations}
-              activeId={activeConversationId}
-              historyCount={history.length}
-              search={conversationSearch}
-              onSearch={setConversationSearch}
-              onNew={() => handleNewChat(true)}
-              onSelect={handleSelectChat}
-              onDelete={handleDeleteChat}
-              onEditIcon={id => { setIconTargetId(id); setIsIconModalOpen(true); }}
-              onExport={handleExportChat}
-              getIcon={getChatIcon}
-            />
+            {/* Chat History Sidebar */}
+            <div className={`${sidebarCollapsed ? 'w-16' : 'w-64'} bg-[#151518]/80 backdrop-blur-xl border-r border-white/5 flex flex-col transition-all duration-300 overflow-hidden`}>
+              <div className="p-4 border-b border-white/5 flex items-center justify-between">
+                {!sidebarCollapsed && <h2 className="text-sm font-bold text-white uppercase tracking-wider">Chats</h2>}
+                <button
+                  onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+                  className="text-zinc-500 hover:text-white transition-colors p-1 hover:bg-white/5 rounded"
+                >
+                  {sidebarCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+                </button>
+              </div>
+
+              <div className="flex flex-col flex-1 overflow-hidden p-2">
+                {/* New Chat Button */}
+                <button
+                  onClick={() => handleNewChat(true)}
+                  className="btn mb-4 w-full"
+                  title="New Chat"
+                >
+                  {sidebarCollapsed ? (
+                    <Plus className="w-5 h-5" />
+                  ) : (
+                    "New Chat"
+                  )}
+                </button>
+
+                {/* Export Buttons */}
+                {!sidebarCollapsed && history.length > 0 && (
+                  <div className="flex space-x-2 mb-3">
+                    <button
+                      onClick={() => handleExportChat('json')}
+                      className="flex-1 flex items-center justify-center space-x-1 px-2 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 hover:border-emerald-400/40 rounded-lg transition-all duration-200"
+                      title="Export as JSON"
+                    >
+                      <Download className="w-3 h-3 text-emerald-400" />
+                      <span className="text-[10px] font-semibold text-emerald-400">JSON</span>
+                    </button>
+                    <button
+                      onClick={() => handleExportChat('markdown')}
+                      className="flex-1 flex items-center justify-center space-x-1 px-2 py-1.5 bg-purple-500/10 hover:bg-purple-500/20 border border-purple-500/20 hover:border-purple-400/40 rounded-lg transition-all duration-200"
+                      title="Export as Markdown"
+                    >
+                      <Download className="w-3 h-3 text-purple-400" />
+                      <span className="text-[10px] font-semibold text-purple-400">MD</span>
+                    </button>
+                  </div>
+                )}
+                {sidebarCollapsed && history.length > 0 && (
+                  <button
+                    onClick={() => handleExportChat('json')}
+                    className="w-10 h-10 flex items-center justify-center mx-auto mb-3 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 rounded-lg transition-all duration-200"
+                    title="Export Chat"
+                  >
+                    <Download className="w-4 h-4 text-emerald-400" />
+                  </button>
+                )}
+
+                {/* Conversations List */}
+                <div className="flex-1 overflow-y-auto custom-scrollbar space-y-1">
+                  {conversations.length === 0 ? (
+                    <div className="text-center text-zinc-600 text-xs py-8">
+                      <MessageSquare className="w-8 h-8 mx-auto mb-2 opacity-30" />
+                      {!sidebarCollapsed && <p>No conversations yet</p>}
+                    </div>
+                  ) : (
+                    [...conversations].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).map(conv => {
+                      const chatIconUrl = getChatIcon(conv);
+                      return (
+                        <div
+                          key={conv.id}
+                          onClick={() => handleSelectChat(conv.id)}
+                          className={`group relative ${sidebarCollapsed ? 'p-2 flex justify-center' : 'p-3'} rounded-lg cursor-pointer transition-all duration-200 ${conv.id === activeConversationId
+                            ? 'bg-white/10 border border-white/10 shadow-lg'
+                            : 'hover:bg-white/5 border border-transparent'
+                            }`}
+                          title={conv.title}
+                        >
+                          {sidebarCollapsed ? (
+                            <div className="relative group/icon">
+                              <img
+                                src={chatIconUrl}
+                                alt="icon"
+                                className={`w-10 h-10 object-contain transition-all duration-300 ${conv.id === activeConversationId ? 'brightness-110 drop-shadow-[0_0_8px_rgba(34,211,238,0.6)] scale-110' : 'opacity-90 hover:opacity-100 hover:scale-105'
+                                  }`}
+                              />
+                              <button 
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setIconTargetId(conv.id);
+                                  setIsIconModalOpen(true);
+                                }}
+                                className="absolute inset-0 flex items-center justify-center bg-black/60 opacity-0 group-hover/icon:opacity-100 rounded-lg transition-opacity"
+                              >
+                                <Edit3 className="w-3 h-3 text-white" />
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="flex items-start justify-between mb-1">
+                                <div className="flex items-center space-x-2 overflow-hidden">
+                                  <div className="relative group/icon">
+                                    <img
+                                      src={chatIconUrl}
+                                      alt="icon"
+                                      className={`w-8 h-8 object-contain flex-shrink-0 transition-all ${conv.id === activeConversationId ? 'drop-shadow-[0_0_5px_rgba(34,211,238,0.4)]' : 'opacity-90 hover:opacity-100'
+                                        }`}
+                                    />
+                                    <button 
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setIconTargetId(conv.id);
+                                        setIsIconModalOpen(true);
+                                      }}
+                                      className="absolute inset-0 flex items-center justify-center bg-black/60 opacity-0 group-hover/icon:opacity-100 rounded-lg transition-opacity"
+                                    >
+                                      <Edit3 className="w-3 h-3 text-white" />
+                                    </button>
+                                  </div>
+                                  <h4 className={`text-sm font-medium line-clamp-1 ${conv.id === activeConversationId ? 'text-white' : 'text-zinc-300'
+                                    }`}>
+                                    {conv.title || 'Untitled Chat'}
+                                  </h4>
+                                </div>
+                                <button
+                                  onClick={(e) => handleDeleteChat(conv.id, e)}
+                                  className="Btn opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0 scale-75 origin-right"
+                                  title="Delete"
+                                >
+                                  <div className="sign">
+                                    <Trash2 className="w-4 h-4" />
+                                  </div>
+                                  <div className="text">Delete</div>
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
 
             {/* Terminal Content */}
-            <div className="flex min-w-0 flex-1 flex-col">
-              <GoalJobCards jobs={jobs} onCancel={cancelGoal} onRetry={retryGoal} />
+            <div className="flex-1">
               <Terminal
                 history={history}
                 isLoading={isLoading}
                 onCommand={executeCommand}
-                onCancel={() => somaService.current?.cancelActiveRequest()}
                 inputValue={inputValue}
                 onInputChange={setInputValue}
                 currentPath={currentPath}
@@ -725,10 +840,6 @@ const SomaCT = () => {
                 somaResponseText={somaResponseText}
                 activeDirective={directive}
                 onPulseClick={undefined}
-                onEditMessage={handleEditMessage}
-                onRetryMessage={handleRetryMessage}
-                onBranchMessage={handleBranchMessage}
-                onPinMessage={handlePinMessage}
               />
             </div>
           </div>

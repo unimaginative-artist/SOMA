@@ -11,7 +11,7 @@ import {
 } from 'recharts';
 
 import Marketplace from '../Marketplace';
-import FileBrowser from './FileBrowser';
+import BacktestSummary from './BacktestSummary.jsx';
 import PulseInterface from './PulseInterface';
 import MissionControl from './finance/MissionControl';
 import somaBackend from '../../../somaBackend';
@@ -738,57 +738,9 @@ const FinanceModule = () => {
               <div className="grid grid-cols-2 gap-6">
                 <div className="bg-[#151518]/60 backdrop-blur-md border border-white/5 rounded-xl p-6 shadow-lg">
                   <h4 className="text-sm font-bold text-zinc-400 uppercase mb-4 flex items-center">
-                    <BarChart3 className="w-4 h-4 mr-2" /> Python Backtest Results
+                    <BarChart3 className="w-4 h-4 mr-2" /> Reported Backtest Metrics
                   </h4>
-                  {analysisResult.quant?.backtest_results ? (
-                    <div className="space-y-4">
-                      <div className="space-y-3">
-                        <div className="flex justify-between border-b border-white/5 pb-2">
-                          <span className="text-zinc-500 text-xs">Strategy</span>
-                          <span className="text-purple-400 text-xs font-mono">{analysisResult.quant.strategy}</span>
-                        </div>
-                        <div className="flex justify-between border-b border-white/5 pb-2">
-                          <span className="text-zinc-500 text-xs">Sharpe Ratio</span>
-                          <span className="text-zinc-200 text-xs font-mono">{analysisResult.quant.backtest_results.sharpe_ratio}</span>
-                        </div>
-                        <div className="flex justify-between border-b border-white/5 pb-2">
-                          <span className="text-zinc-500 text-xs">Annual Return</span>
-                          <span className="text-emerald-400 text-xs font-mono">{analysisResult.quant.backtest_results.annual_return}</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-zinc-500 text-xs">Max Drawdown</span>
-                          <span className="text-rose-400 text-xs font-mono">{analysisResult.quant.backtest_results.max_drawdown}</span>
-                        </div>
-                      </div>
-
-                      {/* Equity Curve Visualization */}
-                      <div className="h-32 w-full mt-4">
-                        <ResponsiveContainer width="100%" height="100%">
-                          <AreaChart data={Array.from({ length: 20 }, (_, i) => ({
-                            step: i,
-                            equity: 10000 * Math.pow(1 + (parseFloat(analysisResult.quant.backtest_results.annual_return) / 100) / 252, i * 10) * (1 + (Math.random() * 0.05 - 0.02))
-                          }))}>
-                            <defs>
-                              <linearGradient id="colorEquity" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="5%" stopColor="#10b981" stopOpacity={0.3} />
-                                <stop offset="95%" stopColor="#10b981" stopOpacity={0} />
-                              </linearGradient>
-                            </defs>
-                            <Tooltip
-                              contentStyle={{ backgroundColor: '#09090b', border: '1px solid #27272a', borderRadius: '8px', fontSize: '10px' }}
-                              itemStyle={{ color: '#10b981' }}
-                              formatter={(value) => [`$${value.toFixed(0)}`, 'Equity']}
-                              labelFormatter={() => ''}
-                            />
-                            <Area type="monotone" dataKey="equity" stroke="#10b981" fillOpacity={1} fill="url(#colorEquity)" strokeWidth={2} />
-                          </AreaChart>
-                        </ResponsiveContainer>
-                        <div className="text-center text-[10px] text-zinc-500 mt-1">Projected Equity Curve</div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="text-zinc-500 text-xs italic">Backtest data unavailable</div>
-                  )}
+                  <BacktestSummary results={analysisResult.quant?.backtest_results} />
                 </div>
 
                 <div className="bg-[#151518]/60 backdrop-blur-md border border-white/5 rounded-xl p-6 shadow-lg">

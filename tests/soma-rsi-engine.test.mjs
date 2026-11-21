@@ -12,7 +12,7 @@ import { SelfEvolutionDirector } from '../core/SelfEvolutionDirector.js';
 import { MaxApprovalShim } from '../arbiters/MaxApprovalShim.js';
 import { SelfModificationDecision } from '../core/SelfModificationProtocol.js';
 import { GOVERNED_RSI_REPAIR_INTERNAL } from '../core/SelfModificationProtocol.js';
-import { governedRsiRepairAuthorization, SomaAgenticExecutor } from '../core/SomaAgenticExecutor.js';
+import { governedRsiRepairAuthorization, requiredSelfEvolutionDiagnostic, SomaAgenticExecutor } from '../core/SomaAgenticExecutor.js';
 import { ToolRegistry } from '../core/ToolRegistry.js';
 import createRsiRoutes from '../server/routes/rsiRoutes.js';
 
@@ -70,11 +70,30 @@ describe('RSI evidence and safety contract', () => {
 
     it('MAX approval is only preflight, never a fabricated benchmark promotion', async () => {
         const shim = new MaxApprovalShim({ rootPath: await scratch() });
-        await shim.initialize({ maxAgentBridge: { chat: async () => ({ response: '[APPROVED] Review only.' }), getLastHealth: () => ({ provider: 'test', model: 'local' }) } });
+        await shim.initialize({ maxAgentBridge: { isAvailable: async () => true,
+            chat: async () => ({ response: '[APPROVED] Review only.' }), getLastHealth: () => ({ provider: 'test', model: 'local' }) } });
         const verdict = await shim.requestApproval({ filepath: 'core/SearchPolicy.js', request: 'Improve search', candidateHarness: { checkSafety: () => true }, empiricalCheck: true });
         assert.equal(verdict.decision, SelfModificationDecision.APPROVE);
         assert.equal(verdict.empiricalReport, undefined);
         assert.equal(shim.rsiBenchmark, undefined);
+    });
+
+    it('MAX absence, rejection, ambiguous review and transport errors cannot approve a repair', async () => {
+        const shim = new MaxApprovalShim({ logger: { log() {}, warn() {} } });
+        assert.equal((await shim.requestApproval({ filepath: 'core/SearchPolicy.js', request: 'fix' })).decision,
+            SelfModificationDecision.UNAVAILABLE);
+        const bridge = { isAvailable: async () => false, chat: async () => ({ response: '[APPROVED]' }) };
+        await shim.initialize({ maxAgentBridge: bridge });
+        assert.equal((await shim.requestApproval({ filepath: 'core/SearchPolicy.js', request: 'fix' })).approved, false);
+        bridge.isAvailable = async () => true;
+        for (const response of ['[REJECTED] Unsafe change', 'Looks good to me', '[APPROVED] but [REJECTED] unsafe']) {
+            bridge.chat = async () => ({ response });
+            const verdict = await shim.requestApproval({ filepath: 'core/SearchPolicy.js', request: 'fix' });
+            assert.equal(verdict.approved, false, response);
+        }
+        bridge.chat = async () => { throw new Error('fetch failed'); };
+        assert.equal((await shim.requestApproval({ filepath: 'core/SearchPolicy.js', request: 'fix' })).decision,
+            SelfModificationDecision.ERROR);
     });
 
     it('only an exact, mission-approved, revalidated RSI plan bypasses the redundant Qwen preflight', async () => {
@@ -97,6 +116,33 @@ describe('RSI evidence and safety contract', () => {
         assert.equal(await governedRsiRepairAuthorization({ metadata: { ...goal.metadata, missionDirectorApproved: false } }, call, research), null);
         await assert.rejects(registry.executeDefinition('modify_code', tool, call.args,
             { source: 'SomaAgenticExecutor', modelProvider: 'local', rsiRepairToken: true, record: false }), /Qwen/);
+        assert.equal(audits, 1);
+    });
+
+    it('only the executor-generated pinned diagnosis artifact uses the governed handoff', async () => {
+        const dir = await scratch();
+        const target = path.join(dir, 'diagnosis.md');
+        const goal = { title: 'Pinned research', metadata: { source: 'ASIKernel', selfEvolution: true,
+            missionDirectorApproved: true, asiCycleId: 'cycle-1', researchPlanId: 'plan-1',
+            expectedArtifact: target, baselineScore: 0.4 } };
+        const observations = [{ tool: 'run_tests', args: { testFile: 'tests/research.test.mjs' },
+            result: { passed: false, output: 'specific fixed failure' } }];
+        const call = requiredSelfEvolutionDiagnostic(goal, observations);
+        const research = { validatePlan: async () => ({ file: 'core/ResearchSourcePolicy.js', request: 'Pinned repair' }) };
+        const token = await governedRsiRepairAuthorization(goal, call, research, observations);
+        assert.equal(token, GOVERNED_RSI_REPAIR_INTERNAL);
+        let audits = 0;
+        const registry = new ToolRegistry({ logger: { log() {} }, qwenAuditGate: { auditProposedChange: async () => {
+            audits++; return { approved: false, reason: 'offline' };
+        } } });
+        await registry.executeDefinition('write_file', { execute: async () => ({ written: true }) }, call.args,
+            { source: 'SomaAgenticExecutor', modelProvider: 'local', rsiRepairToken: token, record: false });
+        assert.equal(audits, 0);
+        assert.equal(await governedRsiRepairAuthorization(goal, { ...call, args: { ...call.args, content: 'different' } }, research, observations), null);
+        assert.equal(await governedRsiRepairAuthorization(goal, { ...call, args: { ...call.args, path: path.join(dir, 'other.md') } }, research, observations), null);
+        await assert.rejects(registry.executeDefinition('write_file', { execute: async () => ({ written: true }) },
+            { ...call.args, content: 'different' },
+            { source: 'SomaAgenticExecutor', modelProvider: 'local', rsiRepairToken: null, record: false }), /Qwen/);
         assert.equal(audits, 1);
     });
 

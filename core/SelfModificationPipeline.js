@@ -229,6 +229,7 @@ export class SelfModificationPipeline {
             shelved:        false
         };
         entry.externalEvidence = options.externalEvidence || null;
+        entry.origin = options.origin === 'operator_assisted' ? 'operator_assisted' : 'unclassified';
         entry.goalId = options.goalId || null;
         entry.asiCycleId = options.asiCycleId || null;
         entry.capabilityContract = normalizeCapabilityContract(options.capabilityContract, {

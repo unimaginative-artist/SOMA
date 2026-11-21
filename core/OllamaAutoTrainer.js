@@ -15,10 +15,12 @@ import path from 'path';
 import os from 'os';
 import { SOMA_VALUES_PROMPT } from './SomaValues.js';
 import { trainingExampleFingerprint, validateTrainingExample } from './TrainingDataPolicy.js';
+import learningEvidence from './LearningEvidenceLedger.cjs';
+import learningSpine from './LearningSpine.cjs';
+import { acquireLargeModelLease, releaseLargeModelLease, withLargeModelLeaseAccess, registerModelResourceChild } from './LargeModelResourceGate.js';
 
 // Persisted state — survives restarts
 const TRAINER_STATE_FILE = path.join(process.cwd(), 'server', '.soma', 'trainer-state.json');
-const TRAINER_LOCK_FILE = path.join(process.cwd(), 'server', '.soma', 'trainer.lock');
 const TRAINER_JOB_LEDGER = path.join(process.cwd(), 'server', '.soma', 'training-jobs.jsonl');
 
 export class OllamaAutoTrainer extends EventEmitter {
@@ -118,15 +120,16 @@ export class OllamaAutoTrainer extends EventEmitter {
   }
 
   startMonitoring() {
+    if (this.monitoringInterval) return;
     console.log(`[${this.name}]    🔄 Starting monitoring (check every hour)`);
 
-    this.monitoringInterval = setInterval(async () => {
-      await this.checkAndTrain();
-    }, this.checkInterval);
+    const check = () => this.checkAndTrain().catch(error =>
+      console.warn(`[${this.name}] Monitoring check failed: ${error.message}`));
+    this.monitoringInterval = setInterval(check, this.checkInterval);
     this.monitoringInterval.unref(); // don't keep process alive just for training checks
 
     // Check after 5 minutes — unref'd so it doesn't block clean process exit
-    this._initialCheckTimeout = setTimeout(() => this.checkAndTrain(), 300000);
+    this._initialCheckTimeout = setTimeout(check, 300000);
     this._initialCheckTimeout.unref();
   }
 
@@ -659,15 +662,20 @@ Make the questions specific and the answers rich, drawing on your actual knowled
     if (syntheticPath) {
       try {
         const data = await fs.readFile(syntheticPath, 'utf8');
-        if (data.trim()) parts.push(data.trim());
+        const eligible = learningEvidence.filterLegacyLearningRows(data);
+        if (eligible) parts.push(eligible);
       } catch (e) {}
     }
+
+    const verifiedLessons = learningSpine.defaultLearningSpine.approvedTrainingRows();
+    if (verifiedLessons.length) parts.push(verifiedLessons.map(row => JSON.stringify(row)).join('\n'));
 
     // Knowledge synthesis second — distilled insights
     if (synthesisPath) {
       try {
         const data = await fs.readFile(synthesisPath, 'utf8');
-        if (data.trim()) parts.push(data.trim());
+        const eligible = learningEvidence.filterLegacyLearningRows(data);
+        if (eligible) parts.push(eligible);
       } catch (e) {}
     }
 
@@ -682,7 +690,8 @@ Make the questions specific and the answers rich, drawing on your actual knowled
     for (const domainPath of domainDistillationPaths) {
       try {
         const data = await fs.readFile(domainPath, 'utf8');
-        if (data.trim()) parts.push(data.trim());
+        const eligible = learningEvidence.filterLegacyLearningRows(data);
+        if (eligible) parts.push(eligible);
       } catch (e) {}
     }
 
@@ -690,7 +699,8 @@ Make the questions specific and the answers rich, drawing on your actual knowled
     if (conversationsPath) {
       try {
         const data = await fs.readFile(conversationsPath, 'utf8');
-        if (data.trim()) parts.push(data.trim());
+        const eligible = learningEvidence.filterLegacyLearningRows(data);
+        if (eligible) parts.push(eligible);
       } catch (e) {}
     }
 
@@ -739,6 +749,7 @@ Make the questions specific and the answers rich, drawing on your actual knowled
         },
         stdio: 'inherit', // stream output directly to console
       });
+      if (proc.pid) registerModelResourceChild(proc.pid);
 
       proc.on('close', (code) => resolve(code === 0));
       proc.on('error', (err) => {
@@ -778,15 +789,22 @@ Make the questions specific and the answers rich, drawing on your actual knowled
 
   wireKnowledgeCurator(messageBroker) {
     if (!messageBroker) return;
+    if (this._curatorBroker === messageBroker) return;
+    this._clearCuratorSubscriptions();
+    this._curatorBroker = messageBroker;
+    const subscribe = (...args) => {
+      const unsubscribe = messageBroker.subscribe(...args);
+      if (typeof unsubscribe === 'function') this._curatorSubscriptions.push(unsubscribe);
+    };
     try {
-      messageBroker.subscribe('training.threshold.ready', (envelope) => {
+      subscribe('training.threshold.ready', (envelope) => {
         const payload = envelope?.payload || envelope || {};
         this._onLobeThresholdReady(payload).catch(e =>
           console.warn(`[${this.name}] lobe threshold handler error:`, e.message)
         );
       }, { arbiterId: this.name + '_lobe' });
       
-      messageBroker.subscribe('training.threshold.approaching', (envelope) => {
+      subscribe('training.threshold.approaching', (envelope) => {
         const payload = envelope?.payload || envelope || {};
         const { lobe, count, threshold, remaining } = payload;
         if (lobe) {
@@ -794,25 +812,32 @@ Make the questions specific and the answers rich, drawing on your actual knowled
         }
       }, { arbiterId: this.name + '_lobe_approach' });
       
-      messageBroker.subscribe('AGENTIC_TRAJECTORY_SUCCESS', async (envelope) => {
+      subscribe('AGENTIC_TRAJECTORY_SUCCESS', async (envelope) => {
         const payload = envelope?.payload || envelope || {};
         await this.recordAgenticTrajectory(payload);
       }, { arbiterId: this.name + '_agentic' });
       
-      messageBroker.subscribe('SOCIAL_TRAJECTORY_SUCCESS', async (envelope) => {
+      subscribe('SOCIAL_TRAJECTORY_SUCCESS', async (envelope) => {
         const payload = envelope?.payload || envelope || {};
         await this.recordSocialTrajectory(payload);
       }, { arbiterId: this.name + '_social' });
 
-      messageBroker.subscribe('SIMULATION_TRAJECTORY_SUCCESS', async (envelope) => {
+      subscribe('SIMULATION_TRAJECTORY_SUCCESS', async (envelope) => {
         const payload = envelope?.payload || envelope || {};
         await this.recordSimulationTrajectory(payload);
       }, { arbiterId: this.name + '_sim' });
       
       console.log(`[${this.name}] 🧠 Wired to KnowledgeCuratorArbiter threshold signals and Agentic/Social/Sim Trajectories`);
     } catch (e) {
+      this._clearCuratorSubscriptions();
       console.warn(`[${this.name}] Could not wire KnowledgeCurator signals:`, e.message);
     }
+  }
+
+  _clearCuratorSubscriptions() {
+    for (const unsubscribe of this._curatorSubscriptions || []) unsubscribe();
+    this._curatorSubscriptions = [];
+    this._curatorBroker = null;
   }
 
   async recordSocialTrajectory(payload) {
@@ -999,6 +1024,7 @@ Make the questions specific and the answers rich, drawing on your actual knowled
         cwd: process.cwd(),
         env: { ...process.env, TORCHDYNAMO_DISABLE: '1', TORCHINDUCTOR_DISABLE: '1' }
       });
+      if (proc.pid) registerModelResourceChild(proc.pid);
       proc.stdout?.on('data', d => { const s = d.toString(); out += s; process.stdout.write(s); });
       proc.stderr?.on('data', d => { process.stderr.write(d); });
       proc.on('error', (err) => { console.error(`[${this.name}] spawn error:`, err.message); resolve({ ok: false, error: err.message }); });
@@ -1068,23 +1094,12 @@ Make the questions specific and the answers rich, drawing on your actual knowled
     // Fall through to the NEMESIS A/B eval + gated promote below.
 
     // 3. NEMESIS quality gate — A/B eval against baseline, must win 4/5
-    const nemesis = this._nemesis;
-    let evalResult = null;
-    if (nemesis?.evaluateLobeCandidate) {
-      console.log(`[${this.name}] 🔴 NEMESIS engaging — evaluating ${modelName} vs baseline...`);
-      evalResult = await nemesis.evaluateLobeCandidate(
-        lobe, modelName, this.baseOllamaModel, this.ollamaEndpoint
-      ).catch(e => {
-        console.warn(`[${this.name}] NEMESIS eval error: ${e.message} — falling back to basic gate`);
-        return null;
-      });
+    const evalResult = await this._reviewLobeCandidate(lobe, modelName);
+    if (evalResult.deferred) {
+      return { success: false, deferred: true, candidate: true, modelName,
+        hotSwapped: false, error: evalResult.reason };
     }
-
-    // Fall back to basic 3-question test if NEMESIS isn't wired yet
-    if (!evalResult) {
-      evalResult = await this.runLobeEvalSuite(lobe, modelName, this.baseOllamaModel);
-    }
-    const qualified = evalResult.approved;
+    const qualified = evalResult.approved === true;
 
     // Log the decision as a thalamus knowledge entry
     await this._logTrainingDecision(lobe, modelName, qualified, evalResult).catch(() => {});
@@ -1190,6 +1205,7 @@ Make the questions specific and the answers rich, drawing on your actual knowled
     const exp = await new Promise((resolve) => {
       let out = '';
       const proc = spawn(python, args, { cwd: process.cwd(), env: { ...process.env } });
+      if (proc.pid) registerModelResourceChild(proc.pid);
       const killer = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} resolve({ ok: false, error: 'gguf export timeout' }); }, timeoutMs);
       proc.stdout?.on('data', d => { const s = d.toString(); out += s; process.stdout.write(s); });
       proc.stderr?.on('data', d => process.stderr.write(d));
@@ -1211,6 +1227,7 @@ Make the questions specific and the answers rich, drawing on your actual knowled
     const created = await new Promise((resolve) => {
       let err = '';
       const proc = spawn(ollamaBin, ['create', ollamaTag, '-f', modelfile], { cwd: process.cwd(), env: { ...process.env } });
+      if (proc.pid) registerModelResourceChild(proc.pid);
       proc.stdout?.on('data', d => process.stdout.write(d));
       proc.stderr?.on('data', d => { err += d.toString(); process.stderr.write(d); });
       proc.on('error', e => resolve({ ok: false, error: `ollama spawn: ${e.message}` }));
@@ -1292,18 +1309,14 @@ Make the questions specific and the answers rich, drawing on your actual knowled
 
   async _withTrainingLock(kind, operation) {
     if (this.currentJob) return { success: false, deferred: true, error: `Training job ${this.currentJob.id} is already running` };
-    await fs.mkdir(path.dirname(TRAINER_LOCK_FILE), { recursive: true });
+    let lease;
     try {
-      const stat = await fs.stat(TRAINER_LOCK_FILE).catch(() => null);
-      if (stat && Date.now() - stat.mtimeMs > 6 * 60 * 60 * 1000) await fs.unlink(TRAINER_LOCK_FILE).catch(() => {});
-      const handle = await fs.open(TRAINER_LOCK_FILE, 'wx');
+      lease = await acquireLargeModelLease({ owner: this.name, kind: 'training' });
       const job = { id: `${kind}-${Date.now()}`, kind, startedAt: new Date().toISOString(), pid: process.pid };
       this.currentJob = job;
-      await handle.writeFile(JSON.stringify(job));
-      await handle.close();
-      await this._appendJobEvent({ ...job, event: 'started' });
       try {
-        const result = await operation();
+        await this._appendJobEvent({ ...job, event: 'started' });
+        const result = await withLargeModelLeaseAccess(lease, operation);
         await this._appendJobEvent({ ...job, event: 'finished', result, finishedAt: new Date().toISOString() });
         return result;
       } catch (error) {
@@ -1311,11 +1324,12 @@ Make the questions specific and the answers rich, drawing on your actual knowled
         throw error;
       } finally {
         this.currentJob = null;
-        await fs.unlink(TRAINER_LOCK_FILE).catch(() => {});
       }
     } catch (error) {
-      if (error.code === 'EEXIST') return { success: false, deferred: true, error: 'Another training process owns the training lock' };
+      if (error.code === 'MODEL_RESOURCE_BUSY') return { success: false, deferred: true, error: 'Another operation owns model resources' };
       throw error;
+    } finally {
+      if (lease) await releaseLargeModelLease(lease);
     }
   }
 
@@ -1404,10 +1418,12 @@ Make the questions specific and the answers rich, drawing on your actual knowled
       const seedPath = path.join(process.cwd(), 'knowledge', 'seeds', `${lobe}-seed.jsonl`);
       try {
         const seedData = await fs.readFile(seedPath, 'utf8');
-        const seedLines = seedData.split('\n').filter(l => l.trim());
+        const seedLines = learningEvidence.filterLegacyLearningRows(seedData).split('\n').filter(l => l.trim());
         lines.unshift(...seedLines); // Seeds go FIRST — highest quality anchor
         console.log(`[${this.name}] 🌱 Merged ${seedLines.length} seed examples from ${lobe}-seed.jsonl`);
       } catch { /* no seed file — fine */ }
+
+      lines.unshift(...learningSpine.defaultLearningSpine.approvedTrainingRows(lobe).map(row => JSON.stringify(row)));
 
       if (!lines.length) return null;
       await fs.writeFile(outputPath, lines.join('\n'), 'utf8');
@@ -1424,6 +1440,22 @@ Make the questions specific and the answers rich, drawing on your actual knowled
     this._nemesis = nemesis || null;
     this._quadBrain = quadBrain || null;
     if (nemesis) console.log(`[${this.name}] 🔴 NEMESIS wired as autonomous training gatekeeper`);
+  }
+
+  async _reviewLobeCandidate(lobe, modelName) {
+    if (typeof this._nemesis?.evaluateLobeCandidate !== 'function') {
+      return { approved: false, deferred: true, reason: 'Required NEMESIS reviewer unavailable' };
+    }
+    try {
+      const baseline = this._quadBrain?.getStatus?.()?.lobeModels?.[lobe.toUpperCase()] || this.baseOllamaModel;
+      const verdict = await this._nemesis.evaluateLobeCandidate(lobe, modelName, baseline, this.ollamaEndpoint);
+      if (typeof verdict?.approved !== 'boolean') {
+        return { approved: false, deferred: true, reason: 'Required NEMESIS reviewer returned no verdict' };
+      }
+      return verdict;
+    } catch (error) {
+      return { approved: false, deferred: true, reason: `Required NEMESIS review failed: ${error.message}` };
+    }
   }
 
   /** Log a training decision (pass or fail) as a thalamus knowledge entry */
@@ -1474,6 +1506,10 @@ Make the questions specific and the answers rich, drawing on your actual knowled
     if (this.monitoringInterval) {
       clearInterval(this.monitoringInterval);
     }
+    clearTimeout(this._initialCheckTimeout);
+    this.monitoringInterval = null;
+    this._initialCheckTimeout = null;
+    this._clearCuratorSubscriptions();
 
     this.emit('shutdown');
   }

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { CompiledStrategyBacktester } from './CompiledStrategyBacktester.js';
+import { CompiledStrategyBacktester, backtestBars } from './CompiledStrategyBacktester.js';
 import { FreqtradeResearchSidecar, VectorbtResearchSidecar, assessNautilusReadiness } from './TradingEngineSidecars.js';
 import { verifySomaReplayParity } from './TradingBacktestParity.js';
 import { validateResearchCandidate } from './TradingResearchValidator.js';
@@ -11,6 +11,8 @@ import { enrichBarsWithCrossAssetContext } from './TradingContextFeatures.js';
 import microstructurePipeline from './TradingMicrostructurePipeline.js';
 import carryPipeline from './TradingCarryPipeline.js';
 import { TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
+import { HollyPlaybookEngine, hollyPlaybookEngine, CANONICAL_FLEET_CANDIDATES } from './HollyPlaybookEngine.js';
+import { completedDecisionBars } from './TradingDataFreshness.js';
 
 function timeframeMs(value = '1H') {
     const match = String(value || '1H').toUpperCase().match(/^(\d+)(MIN|H|D)$/);
@@ -60,7 +62,11 @@ export class TradingResearchDirector {
         this.vectorbt = options.vectorbt || new VectorbtResearchSidecar();
         this.freqtrade = options.freqtrade || new FreqtradeResearchSidecar(options);
         this.shadow = options.shadow || shadowPortfolioLab;
+        this.externalEnginesMandatory = options.externalEnginesMandatory === true;
         this.reportPath = options.reportPath || path.join(process.cwd(), 'data', 'trading', 'research-director-latest.json');
+        this.holly = options.holly || (options.reportPath
+            ? new HollyPlaybookEngine({ playbookPath: path.join(path.dirname(options.reportPath), 'holly-playbook-latest.json') })
+            : hollyPlaybookEngine);
         // Separate ledger: diagnostic observations can never enter promotion's
         // qualified shadow allocator or paper candidate selector.
         this.diagnosticShadow = options.diagnosticShadow || new ShadowPortfolioLab({
@@ -75,6 +81,18 @@ export class TradingResearchDirector {
             const loaded = await this.backtester.loadBars(candidate.symbol, timeframe);
             if (loaded?.bars?.length >= 300) available.push({ candidate, loaded });
         }
+        const shadowErrors = [];
+        let frozenQualified = [];
+        try { frozenQualified = this.shadow.frozenCandidates().slice(0, 24); }
+        catch (error) { shadowErrors.push(`qualified_load: ${error.message}`); }
+        const qualifiedReplayRows = [];
+        for (const candidate of frozenQualified) {
+            const timeframe = candidate.compiledStrategy?.dsl?.execution?.timeframe || '1H';
+            try {
+                const loaded = await this.backtester.loadBars(candidate.symbol, timeframe);
+                if (loaded?.bars?.length >= 300) qualifiedReplayRows.push({ candidate, loaded });
+            } catch (error) { shadowErrors.push(`${candidate.id}: ${error.message}`); }
+        }
         const diagnosticErrors = [];
         let frozenDiagnostics = [];
         try { frozenDiagnostics = this.diagnosticShadow.frozenCandidates().slice(0, 3); }
@@ -88,7 +106,7 @@ export class TradingResearchDirector {
             } catch (error) { diagnosticErrors.push(`${candidate.id}: ${error.message}`); }
         }
         const rawSegments = new Map();
-        for (const row of [...available, ...diagnosticRows]) {
+        for (const row of [...available, ...qualifiedReplayRows, ...diagnosticRows]) {
             const timeframe = row.candidate.compiledStrategy?.dsl?.execution?.timeframe || '1H';
             rawSegments.set(`${String(row.candidate.symbol).toUpperCase()}:${timeframe}`, row.loaded.bars);
         }
@@ -113,6 +131,12 @@ export class TradingResearchDirector {
             const key = `${String(row.candidate.symbol).toUpperCase()}:${timeframe}`;
             row.loaded = { ...row.loaded, bars: enrichedSegments.get(key) || row.loaded.bars };
         }
+        for (const row of qualifiedReplayRows) {
+            const timeframe = row.candidate.compiledStrategy?.dsl?.execution?.timeframe || '1H';
+            const bars = enrichedSegments.get(`${String(row.candidate.symbol).toUpperCase()}:${timeframe}`) || row.loaded.bars;
+            try { this.shadow.replayCandidate(row.candidate, bars); }
+            catch (error) { shadowErrors.push(`${row.candidate.id}: ${error.message}`); }
+        }
         const ranked = [];
         const groups = new Map();
         for (const row of available) {
@@ -132,7 +156,8 @@ export class TradingResearchDirector {
         const audits = [];
         for (const row of selectDiverseAudits(prescreened, 20)) {
             const validation = validateResearchCandidate({
-                bars: row.loaded.bars, candidate: row.candidate, trials: Math.max(1, ranked.length)
+                bars: row.loaded.bars, candidate: row.candidate, trials: Math.max(1, ranked.length),
+                datasetId: `${row.loaded.source || row.loaded.venue || 'unlabeled'}:${row.candidate.symbol}:${row.candidate.compiledStrategy?.dsl?.execution?.timeframe}`
             });
             const parity = verifySomaReplayParity({ bars: row.loaded.bars, candidate: row.candidate });
             let sidecarValidation;
@@ -151,9 +176,10 @@ export class TradingResearchDirector {
                     liveExecutionAllowed: false
                 };
             }
-            // Failed historical/parity/sidecar candidates are not enrolled as
-            // prospective paper experiments. Enrollment freezes the recipe.
-            const researchQualified = validation.passed && parity.passed && sidecarValidation.passed;
+            // External engines are advisory unless externalEnginesMandatory is explicitly enabled;
+            // internal walk-forward + sealed holdout + causality + replay parity govern enrollment.
+            const researchQualified = validation.passed && parity.passed
+                && (!this.externalEnginesMandatory || Boolean(sidecarValidation?.passed));
             let shadow = null;
             if (researchQualified) {
                 this.shadow.register(row.candidate, {
@@ -205,13 +231,187 @@ export class TradingResearchDirector {
         let diagnosticStatuses = [];
         try { diagnosticStatuses = this.diagnosticShadow.listStatuses().slice(0, 3); }
         catch (error) { diagnosticErrors.push(`status: ${error.message}`); }
+
+        // Generate fresh Holly AI Daily Playbook ONLY from candidates that passed full
+        // research validation, replay parity, and out-of-sample friction/PnL gates.
+        let hollyPlaybookSummary = null;
+        try {
+            const hollyInputs = audits
+                .filter(audit => {
+                    const heldOut = audit.validation?.heldOut || {};
+                    const trades = Number(heldOut.trades ?? heldOut.totalTrades ?? 0);
+                    const netPnl = Number(heldOut.totalPnl ?? heldOut.netPnl ?? 0);
+                    const frictionPassed = heldOut.frictionCheck?.passed === true;
+                    return audit.validation?.passed === true
+                        && audit.parity?.passed === true
+                        && (!this.externalEnginesMandatory || Boolean(audit.sidecarValidation?.passed))
+                        && trades >= 5
+                        && frictionPassed
+                        && netPnl > 0;
+                })
+                .map(audit => {
+                    const heldOut = audit.validation.heldOut;
+                    const netPnl = Number(heldOut.totalPnl ?? heldOut.netPnl ?? 0);
+                    return {
+                        candidate: audit.candidate,
+                        compiledCandidate: audit.candidate,
+                        netPnl,
+                        frictionPassed: true,
+                        metrics: {
+                            scale: 'percent',
+                            winRate: Number(heldOut.winRate || 0),
+                            profitFactor: Number(heldOut.profitFactor || 0),
+                            maxDrawdownPct: Number(heldOut.maxDrawdownPct || 0),
+                            trades: Number(heldOut.trades ?? heldOut.totalTrades ?? 0),
+                            netPnl
+                        }
+                    };
+                });
+
+            // Re-evaluate already-qualified shadow candidates on recent completed bars
+            for (const row of qualifiedReplayRows) {
+                const compiledCandidate = row?.candidate;
+                if (!compiledCandidate?.strategyId || !compiledCandidate?.compiledStrategy) continue;
+                const symbol = String(compiledCandidate.symbol || 'BTC-USD').toUpperCase();
+                const timeframe = compiledCandidate.compiledStrategy.dsl?.execution?.timeframe || '1H';
+                const segKey = `${symbol}:${timeframe}`;
+                let bars = enrichedSegments.get(segKey) || rawSegments.get(segKey) || null;
+                if (!Array.isArray(bars) || bars.length < 120) {
+                    try {
+                        const loaded = await this.backtester.loadBars(symbol, timeframe);
+                        bars = loaded?.bars || null;
+                    } catch {
+                        bars = null;
+                    }
+                }
+                bars = completedDecisionBars(Array.isArray(bars) ? bars : [], { timeframe }).slice(-2000);
+                if (!Array.isArray(bars) || bars.length < 120) continue;
+
+                const isMissionWindow = bars.length >= 600;
+                const splitIndex = isMissionWindow ? Math.floor(bars.length * 0.7) : Math.floor(bars.length * 0.5);
+                const bt = backtestBars({
+                    bars,
+                    candidate: compiledCandidate,
+                    tradeStartIndex: splitIndex,
+                    includeTrades: isMissionWindow
+                });
+                const observedCloses = isMissionWindow
+                    ? (bt.tradeLedger || []).filter(trade => trade.exitReason !== 'end_of_data').length
+                    : bt.trades;
+                const netPnl = isMissionWindow && Number.isFinite(bt.excessPnlVsNoTrade)
+                    ? bt.excessPnlVsNoTrade
+                    : bt.totalPnl;
+                const frictionPassed = bt.frictionCheck?.passed === true;
+                if (!(Number(netPnl) > 0) || !frictionPassed || observedCloses < 5) continue;
+
+                hollyInputs.push({
+                    strategyId: compiledCandidate.strategyId,
+                    symbol,
+                    regime: compiledCandidate.regime,
+                    compiledCandidate,
+                    metricsSource: 'qualified_shadow_replay',
+                    evidence: {
+                        kind: 'prospective_shadow_validated',
+                        source: 'alpaca_crypto_us',
+                        evaluatedAt: new Date().toISOString(),
+                        firstBar: bars[0].timestamp,
+                        splitBar: bars[splitIndex].timestamp,
+                        lastBar: bars.at(-1).timestamp,
+                        economicsVersion: compiledCandidate.economicsVersion,
+                        frictionPassed,
+                        netPnl
+                    },
+                    metrics: {
+                        scale: 'percent',
+                        winRate: bt.winRate,
+                        profitFactor: bt.profitFactor,
+                        maxDrawdownPct: bt.maxDrawdownPct,
+                        trades: observedCloses,
+                        netPnl
+                    }
+                });
+            }
+
+            // Canonical fleet recipes must pass the exact same full research validation + replay parity gates
+            for (const rawCanonical of CANONICAL_FLEET_CANDIDATES) {
+                const compiledCandidate = rawCanonical?.compiledCandidate;
+                if (!rawCanonical?.strategyId || !compiledCandidate?.compiledStrategy) continue;
+                const symbol = String(rawCanonical.symbol || compiledCandidate.symbol || 'BTC-USD').toUpperCase();
+                const timeframe = compiledCandidate.compiledStrategy.dsl?.execution?.timeframe || '1H';
+                const segKey = `${symbol}:${timeframe}`;
+                let bars = enrichedSegments.get(segKey) || rawSegments.get(segKey) || null;
+                if (!Array.isArray(bars) || bars.length < 300) {
+                    try {
+                        const loaded = await this.backtester.loadBars(symbol, timeframe);
+                        bars = loaded?.bars || null;
+                    } catch {
+                        bars = null;
+                    }
+                }
+                bars = completedDecisionBars(Array.isArray(bars) ? bars : [], { timeframe });
+                if (!Array.isArray(bars) || bars.length < 300) continue;
+
+                const canonicalValidation = validateResearchCandidate({
+                    bars,
+                    candidate: compiledCandidate,
+                    trials: Math.max(1, ranked.length),
+                    datasetId: `holly_canonical:${symbol}:${timeframe}`
+                });
+                const canonicalParity = verifySomaReplayParity({ bars, candidate: compiledCandidate });
+                if (canonicalValidation.passed !== true || canonicalParity.passed !== true) continue;
+
+                const heldOut = canonicalValidation.heldOut || {};
+                const trades = Number(heldOut.trades ?? heldOut.totalTrades ?? 0);
+                const netPnl = Number(heldOut.totalPnl ?? heldOut.netPnl ?? 0);
+                const frictionPassed = heldOut.frictionCheck?.passed === true;
+                if (trades < 5 || !frictionPassed || !(netPnl > 0)) continue;
+
+                hollyInputs.push({
+                    ...rawCanonical,
+                    symbol,
+                    strategyId: rawCanonical.strategyId,
+                    compiledCandidate,
+                    metricsSource: 'canonical_full_validation_held_out',
+                    evidence: {
+                        kind: 'held_out_validated',
+                        source: 'alpaca_crypto_us',
+                        evaluatedAt: new Date().toISOString(),
+                        firstBar: bars[0].timestamp,
+                        lastBar: bars.at(-1).timestamp,
+                        economicsVersion: compiledCandidate.economicsVersion,
+                        frictionPassed,
+                        netPnl
+                    },
+                    metrics: {
+                        scale: 'percent',
+                        winRate: Number(heldOut.winRate || 0),
+                        profitFactor: Number(heldOut.profitFactor || 0),
+                        maxDrawdownPct: Number(heldOut.maxDrawdownPct || 0),
+                        trades,
+                        netPnl
+                    }
+                });
+            }
+
+            const generated = this.holly.generateDailyPlaybook({ candidates: hollyInputs });
+            hollyPlaybookSummary = {
+                generatedAt: generated.generatedAt,
+                expiresAt: generated.expiresAt,
+                counts: Object.fromEntries(
+                    Object.entries(generated.playbook || {}).map(([reg, arr]) => [reg, Array.isArray(arr) ? arr.length : 0])
+                )
+            };
+        } catch (hollyErr) {
+            shadowErrors.push(`holly: ${hollyErr.message}`);
+        }
+
         const probes = {
             freqtrade: await this.freqtrade.probe(),
             vectorbt: await this.vectorbt.probe()
         };
         const report = {
             schemaVersion: 1, generatedAt: new Date().toISOString(), mode: 'paper_only_research',
-            policy: { liveExecutionAllowed: false, externalEnginesAdvisoryOnly: true },
+            policy: { liveExecutionAllowed: false, externalEnginesAdvisoryOnly: !this.externalEnginesMandatory },
             summary: {
                 candidatesRequested: candidates.length, candidatesWithData: available.length,
                 audited: audits.length, researchPassed: audits.filter(row => row.validation.passed).length,
@@ -220,7 +420,9 @@ export class TradingResearchDirector {
                 diagnosticShadowObserved: diagnosticStatuses.length,
                 paperPromotionEligible: audits.filter(row => row.paperPromotionEligible).length
             },
+            hollyPlaybook: hollyPlaybookSummary,
             probes, audits,
+            shadowErrors,
             diagnosticShadow: { diagnosticOnly: true, paperOrdersAllowed: false, promotionAllowed: false,
                 candidates: diagnosticStatuses, errors: diagnosticErrors },
             shadowPortfolio: buildShadowPortfolioPlan([

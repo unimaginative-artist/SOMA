@@ -10,6 +10,8 @@ import tradingPerformanceGuard, { TradingPerformanceGuard } from './TradingPerfo
 import { buildLiveStrategyEvidence } from './LiveStrategyEvidence.js';
 import { compileMarketLabEntry } from './MarketStrategyCompiler.js';
 import crypto from 'crypto';
+import { auditPaperTrades, summarizePaperTrades } from './TradeEvidenceScope.js';
+import { tradeIdentity } from './PaperTradeIntegrity.js';
 import {
     OFFLINE_PAPER_CANARY_MAX_TRADE_VALUE,
     selectExecutablePaperCandidate,
@@ -21,6 +23,8 @@ import {
     summarizeClosedTradeEvidence,
     TRADING_ECONOMICS_VERSION
 } from './TradingResearchPolicy.js';
+import { hollyPlaybookEngine } from './HollyPlaybookEngine.js';
+import marketRegimeDetector from './MarketRegimeDetector.js';
 
 const DATA_DIR = path.join(process.cwd(), 'data', 'trading');
 const STATE_PATH = path.join(DATA_DIR, 'mission-control-runtime.json');
@@ -55,15 +59,34 @@ function normalizeStrategyId(value) {
         .replace(/^_+|_+$/g, '');
 }
 
-function candidateExecutionSymbol(candidate = {}) {
+const BARE_CRYPTO_SYMBOLS = new Set(['BTC', 'ETH', 'SOL', 'LINK', 'LTC', 'AVAX', 'DOGE', 'XRP']);
+
+function normalizeExecutionSymbol(raw, candidate = {}) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return null;
+    const upper = trimmed.toUpperCase();
+    const assetClass = String(candidate.assetClass || candidate.compiledStrategy?.assetClass || '').toLowerCase();
+    const explicitNonCrypto = ['stock', 'equity', 'etf', 'futures', 'forex'].includes(assetClass);
+    if (!explicitNonCrypto && BARE_CRYPTO_SYMBOLS.has(upper)) {
+        return `${upper}-USD`;
+    }
+    return trimmed;
+}
+
+export function candidateExecutionSymbol(candidate = {}) {
     const key = String(candidate.key || '');
     const keyParts = key.split(':');
-    if (keyParts.length === 2 && keyParts[1]) return keyParts[1].trim();
-    if (candidate.compiledStrategy?.symbol) return candidate.compiledStrategy.symbol;
-    if (candidate.symbol) return candidate.symbol;
-    const separator = key.indexOf(':');
-    const keyedSymbol = separator >= 0 ? key.slice(separator + 1).trim() : '';
-    return keyedSymbol || null;
+    let raw = null;
+    if (keyParts.length === 2 && keyParts[1]) raw = keyParts[1].trim();
+    else if (candidate.compiledStrategy?.symbol) raw = candidate.compiledStrategy.symbol;
+    else if (candidate.symbol) raw = candidate.symbol;
+    else if (keyParts.length >= 3 && keyParts[1]) raw = keyParts[1].trim();
+    else {
+        const separator = key.indexOf(':');
+        const keyedSymbol = separator >= 0 ? key.slice(separator + 1).trim() : '';
+        raw = keyedSymbol || null;
+    }
+    return normalizeExecutionSymbol(raw, candidate);
 }
 
 class MissionControlRuntime {
@@ -213,10 +236,7 @@ class MissionControlRuntime {
             }
             return null;
         }
-        const rawSymbol = candidateExecutionSymbol(candidate);
-        const symbol = ['BTC', 'ETH', 'SOL'].includes(String(rawSymbol).toUpperCase())
-            ? `${String(rawSymbol).toUpperCase()}-USD`
-            : rawSymbol;
+        const symbol = candidateExecutionSymbol(candidate);
         const strategyId = normalizeStrategyId(candidate.strategyId);
         this.state.activeStrategy = {
             source: 'offline_forward_qualified',
@@ -322,7 +342,49 @@ class MissionControlRuntime {
         return this.state.activeStrategy;
     }
 
-    hydrateFromMarketLab({ persist = true } = {}) {
+    _hydrateFromHollyPlaybook({ persist = true, regime = null, symbol = null } = {}) {
+        const rawCached = symbol
+            ? (marketRegimeDetector.getCachedRegimeInfo?.(symbol)?.regime || marketRegimeDetector.getCachedRegime?.(symbol))
+            : (marketRegimeDetector.getCachedRegimeInfo?.('BTC-USD')?.regime || marketRegimeDetector.getCachedRegime?.('BTC-USD'));
+        const liveRegime = regime || (typeof rawCached === 'string' && rawCached !== 'UNKNOWN' ? rawCached : null) || 'RANGING';
+        const topStrategies = hollyPlaybookEngine.getTopStrategies({ regime: liveRegime, symbol, limit: 1 });
+        const playbookPick = topStrategies[0] || (!symbol ? hollyPlaybookEngine.getPlaybookStrategy(liveRegime) : null);
+        if (!playbookPick || !playbookPick.strategyId) return null;
+
+        const compiledCandidate = playbookPick.compiledCandidate || null;
+        if (compiledCandidate?.state === 'rejected_in_simulation' || playbookPick?.state === 'rejected_in_simulation') {
+            return null;
+        }
+        this.state.activeStrategy = {
+            source: 'holly_daily_playbook',
+            state: 'frozen_playbook',
+            action: 'playbook_execution',
+            candidateId: compiledCandidate?.id || `holly_${playbookPick.strategyId}`,
+            candidateKey: compiledCandidate?.key || null,
+            compiledStrategyId: compiledCandidate?.compiledStrategy?.id || null,
+            compiledStrategy: compiledCandidate?.compiledStrategy || null,
+            compiledCandidate,
+            economicsVersion: compiledCandidate?.economicsVersion || TRADING_ECONOMICS_VERSION,
+            symbol: playbookPick.symbol || compiledCandidate?.symbol || symbol || 'BTC-USD',
+            assetClass: compiledCandidate?.assetClass || 'crypto',
+            strategyId: normalizeStrategyId(playbookPick.strategyId),
+            strategyName: playbookPick.strategyId,
+            regime: playbookPick.regime || liveRegime,
+            score: Number(playbookPick.hollyScore || 0),
+            winRate: Number(playbookPick.metrics?.winRate || 0),
+            profitFactor: Number(playbookPick.metrics?.profitFactor || 0),
+            trades: Number(playbookPick.metrics?.trades || 0),
+            liveRequiresHumanApproval: true,
+            paperOnly: true,
+            learnedAt: new Date().toISOString(),
+            evidenceSource: 'holly_3_gate_optimizer'
+        };
+        this.state.lastHydratedAt = new Date().toISOString();
+        if (persist) this._saveState();
+        return this.state.activeStrategy;
+    }
+
+    hydrateFromMarketLab({ persist = true, symbol = null } = {}) {
         if (this.state.strategySelectionMode === 'manual' && this.state.manualStrategy) {
             this.state.activeStrategy = {
                 ...this.state.manualStrategy,
@@ -336,6 +398,9 @@ class MissionControlRuntime {
             if (persist) this._saveState();
             return this.state.activeStrategy;
         }
+
+        const hollyStrategy = this._hydrateFromHollyPlaybook({ persist, symbol });
+        if (hollyStrategy) return hollyStrategy;
 
         const simToLiveStrategy = this._hydrateFromSimToLive({ persist });
         if (simToLiveStrategy) return simToLiveStrategy;
@@ -359,15 +424,18 @@ class MissionControlRuntime {
 
         const best = entries[0] || null;
         if (!best) {
-            // Strategy Hunt is an explicit paper-only experiment controller. It
-            // must survive hydration when no offline candidate qualifies;
-            // clearing it here used to hot-apply a generic profile while trades
-            // were still attributed to the old preset.
-            if (this.state.activeStrategy
-                && !['manual_override', 'hunt'].includes(this.state.activeStrategy.source)) {
-                this.state.activeStrategy = null;
-                this.state.lastHydratedAt = new Date().toISOString();
-                if (persist) this._saveState();
+            // Strategy Hunt is an explicit paper-only experiment controller,
+            // but stale hunt selections (>6h old) must expire so ghost hunt
+            // state cannot pin symbols after StrategyHuntDaemon stops.
+            if (this.state.activeStrategy) {
+                const isHunt = this.state.activeStrategy.source === 'hunt';
+                const huntTs = Date.parse(this.state.activeStrategy.learnedAt || this.state.activeStrategy.updatedAt || '');
+                const staleHunt = isHunt && Number.isFinite(huntTs) && (Date.now() - huntTs) > 6 * 60 * 60_000;
+                if (staleHunt || !['manual_override', 'hunt'].includes(this.state.activeStrategy.source)) {
+                    this.state.activeStrategy = null;
+                    this.state.lastHydratedAt = new Date().toISOString();
+                    if (persist) this._saveState();
+                }
             }
             return null;
         }
@@ -402,7 +470,7 @@ class MissionControlRuntime {
     }
 
     getActiveExecutionProfile({ symbol = null, preset = null, baseConfig = {} } = {}) {
-        this.hydrateFromMarketLab();
+        this.hydrateFromMarketLab({ persist: !symbol, symbol });
         let active = this.state.activeStrategy;
         if (baseConfig.ecosystemLane) active = null;
         // A global research/hunt selection cannot replace a manually pinned
@@ -557,15 +625,22 @@ class MissionControlRuntime {
     evaluatePromotion({ recordEvidence = false } = {}) {
         this.hydrateFromMarketLab();
         const statsSince = this.state.promotionPolicy?.statsSinceIso || null;
-        const liveStats = this.tradeLogger?.getStats?.(90, { since: statsSince }) || {};
-        const allTimeStats = this.tradeLogger?.getStats?.(null, { since: null }) || {};
-        const closedTrades = this.tradeLogger?.getClosedTrades?.(90, { since: statsSince }) || [];
         const active = this.state.activeStrategy || {};
+        const allRows = this.tradeLogger?.getClosedTrades?.() || [];
+        const exact = row => {
+            const id = tradeIdentity(row);
+            return ['strategyId', 'strategyVersion', 'symbol', 'timeframe', 'parameterHash'].every(key => active[key] && active[key] === id[key]);
+        };
+        const audit = auditPaperTrades(allRows);
+        const lifetime = audit.included.filter(exact);
+        const allTimeStats = summarizePaperTrades(lifetime);
+        const windowStart = Math.max(Date.now() - 90 * 86400_000, Date.parse(statsSince) || 0);
+        const closedTrades = lifetime.filter(row => Date.parse(row.exit_time) >= windowStart);
 
         // Promotion gates are fed only by authoritative closed SQLite trades.
         // Simulated/Market-Lab scores remain a separate quality gate and can
         // never manufacture trade count, win rate, profit factor, or P&L.
-        const stats = liveStats;
+        const stats = summarizePaperTrades(closedTrades);
         const policy = this.state.promotionPolicy;
         const firstTradeTime = closedTrades
             .map(trade => Date.parse(trade.entry_time || trade.created_at || trade.exit_time))
@@ -574,7 +649,7 @@ class MissionControlRuntime {
         const testingDays = firstTradeTime ? (Date.now() - firstTradeTime) / 86400000 : 0;
         const worstTrade = closedTrades.reduce((min, trade) => Math.min(min, Number(trade.pnl_pct || 0)), 0);
         const latestTraining = trainingJobRunner.getStatus().jobs?.[0] || null;
-        const outOfSampleReady = !policy.requireOutOfSample || hasRealOutOfSampleEvidence(latestTraining);
+        const outOfSampleReady = hasRealOutOfSampleEvidence(latestTraining, { expectedBinding: active.promotionEvidenceBinding });
         const checks = {
             closedTrades: (stats.totalTrades || 0) >= policy.minClosedTrades,
             winRate: (stats.winRate || 0) >= policy.minWinRate,
@@ -583,18 +658,22 @@ class MissionControlRuntime {
             marketLabScore: (active.score || 0) >= policy.minMarketLabScore,
             pnlPositive: (stats.totalPnl || 0) > 0,
             testingAge: testingDays >= policy.minTestingDays,
-            drawdown: Math.abs(worstTrade) <= policy.maxDrawdownPct,
+            drawdown: false, // No continuous, account-bound equity ledger is currently configured.
             outOfSample: outOfSampleReady
         };
-        const approved = Object.values(checks).every(Boolean);
         const ladder = evaluatePromotionLadder({
             stats,
             activeStrategy: active,
             testingDays,
             worstTradePct: Math.abs(worstTrade),
             latestTraining,
-            policy
+            policy,
+            integrity: { expectedBinding: active.promotionEvidenceBinding,
+                lifetimeEligiblePnl: lifetime.length ? allTimeStats.totalPnl : null,
+                incompleteCount: allRows.filter(row => row.strategy === active.strategyId && !lifetime.includes(row)).length,
+                attributionComplete: lifetime.length > 0, drawdownStatus: 'unavailable_missing_equity_baseline' }
         });
+        const approved = ladder.liveEligible && Object.values(checks).every(Boolean);
         this.state.activeTier = clampTier(this.state.activeTier || 'paper', ladder.maxEligibleTier);
         const result = {
             approved,

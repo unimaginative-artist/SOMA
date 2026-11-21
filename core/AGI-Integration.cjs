@@ -21,7 +21,9 @@ class AGISystemIntegration {
       onlineLearningUpdates: 0,
       worldSimulations: 0,
       temporalPatterns: 0,
-      totalIntelligenceScore: 0,
+      activityIndex: 0,
+      intelligenceScore: null,
+      intelligenceScoreStatus: 'not_measured',
       lastUpdate: null
     };
 
@@ -301,7 +303,7 @@ class AGISystemIntegration {
 
     try {
       // Update intelligence score
-      this.updateIntelligenceScore();
+      this.updateActivityIndex();
 
       // Check if planning is needed
       await this.checkPlanningNeeds();
@@ -318,9 +320,9 @@ class AGISystemIntegration {
   }
 
   /**
-   * Update overall intelligence score based on AGI activity
+   * Summarize activity volume, not capability or improvement.
    */
-  updateIntelligenceScore() {
+  updateActivityIndex() {
     const weights = {
       planning: 0.25,
       causal: 0.20,
@@ -337,7 +339,7 @@ class AGISystemIntegration {
       (this.metrics.temporalPatterns * weights.temporal);
 
     // Normalize to 0-10 scale
-    this.metrics.totalIntelligenceScore = Math.min(10, rawScore / 100);
+    this.metrics.activityIndex = Math.min(10, rawScore / 100);
   }
 
   /**
@@ -419,7 +421,6 @@ class AGISystemIntegration {
   getMetrics() {
     return {
       ...this.metrics,
-      intelligenceScore: this.metrics.totalIntelligenceScore.toFixed(2),
       lastUpdate: this.metrics.lastUpdate ? new Date(this.metrics.lastUpdate).toISOString() : null
     };
   }

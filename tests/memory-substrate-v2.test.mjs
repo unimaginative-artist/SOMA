@@ -14,6 +14,13 @@ import { MemoryBehaviorGate } from '../core/memory/MemoryBehaviorGate.js';
 import { MemoryRetrievalQualityGate } from '../core/memory/MemoryRetrievalQualityGate.js';
 import { MemorySubstrateV2 } from '../core/memory/MemorySubstrateV2.js';
 import { CanonicalMemoryStore } from '../core/memory/CanonicalMemoryStore.js';
+import { MemoryPromotionVerifier, memoryFixtureDigest } from '../core/memory/MemoryPromotionVerifier.js';
+
+function fixtureVerifier(paths, fixtures) {
+  return new MemoryPromotionVerifier({ sourceDbPath: paths.source, indexDbPath: paths.index, fixtures,
+    review: { reviewedBy: 'isolated-test-reviewer', independent: true, fixtureDigest: memoryFixtureDigest(fixtures) },
+    minimumFixtures: fixtures.length, baselineSearch: async () => [] });
+}
 
 function tempPaths(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'soma-memory-v2-'));
@@ -24,7 +31,7 @@ function tempPaths(t) {
 function fakeEmbed(text) {
   const groups = [
     ['observation', 'retry', 'unchanged', 'artifact', 'failed'],
-    ['owner', 'creator', 'partner', 'owner'],
+    ['owner', 'creator', 'partner', 'operator'],
     ['shower', 'glass', 'business', 'capital', 'pricing'],
     ['memory', 'semantic', 'retrieval', 'embedding'],
     ['market', 'trade', 'finance', 'profit'],
@@ -49,7 +56,7 @@ function createSource(dbPath) {
   const insert = db.prepare('INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const now = Date.now();
   insert.run('lesson-1', 'A failed observation-only loop must not retry the unchanged approach. Use a concretely different artifact-first plan. The action fingerprint alone is not evidence.', JSON.stringify({ type: 'goal_lesson', importance: 8 }), 8, now, now, 'loop_failure', 'loop_deadlock', 'warm');
-  insert.run('owner-1', 'Owner, also known as Owner, is the creator and operator of SOMA and her long-term development partner.', JSON.stringify({ type: 'user_profile' }), 7, now - 1, now, 'user_owner', 'identity', 'warm');
+  insert.run('owner-1', 'Owner, also known as operator, is the creator and operator of SOMA and her long-term development partner.', JSON.stringify({ type: 'user_profile' }), 7, now - 1, now, 'user_barry', 'identity', 'warm');
   insert.run('business-1', 'Shower glass business planning should model starting capital, pricing, installation labor, margins, and a three-year plan.', JSON.stringify({ type: 'decision' }), 7, now - 2, now, 'finance', 'business_planning', 'warm');
   insert.run('journal-1', '{"C:\\\\SOMA\\\\file.js":{"fingerprint":"1:2","contentIndexed":true,"indexedAt":1234},"D:\\\\MAX\\\\file.js":{"fingerprint":"2:3","contentIndexed":true,"indexedAt":1235}}', JSON.stringify({ type: 'file_content', path: '.soma/index_journal.json' }), 0.8, now - 3, now, 'index_noise', 'index_noise', 'cold');
   insert.run('business-duplicate', 'Shower glass business planning should model starting capital, pricing, installation labor, margins, and a three-year plan.', JSON.stringify({ type: 'conversation' }), 1, now - 4, now, 'finance', 'business_planning', 'cold');
@@ -117,28 +124,54 @@ test('parallel semantic index classifies, embeds, retrieves, and skips unchanged
   const loop = await index.search('why should the same failed approach not retry without a new artifact', { limit: 3 });
   assert.equal(loop[0].id, 'lesson-1');
   assert.ok(loop[0].channels.includes('dense'));
-  const identity = await index.search('who is the creator and partner called Owner', { limit: 3 });
+  const identity = await index.search('who is the creator and partner called operator', { limit: 3 });
   assert.equal(identity[0].id, 'owner-1');
   assert.equal(index.getMeta('encoder_id').value, 'fake/bge-small@test-v1');
   index.close();
 });
 
+test('bounded pending classification skips admitted embedding backlog without loading an encoder', async t => {
+  const paths = tempPaths(t);
+  createSource(paths.source);
+  let embeddings = 0;
+  const index = new SemanticMemoryIndex({ dbPath: paths.index, embed: () => { embeddings++; return [1, 0]; } }).initialize();
+  try {
+    await index.syncFromSource({ sourceDbPath: paths.source, limit: 'all', classifyOnly: true });
+    assert.equal(index.counts().documents, 0);
+    const source = new Database(paths.source);
+    source.prepare('INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run('unclassified-low-priority',
+      'A new operator preference: keep research receipts separate from unverified claims.',
+      JSON.stringify({ type: 'preference' }), 0.1, 1, 1, 'memory', 'preferences', 'cold');
+    source.close();
+    const batch = await index.syncFromSource({ sourceDbPath: paths.source, limit: 1, classifyOnly: true, pendingOnly: true });
+    assert.equal(batch.scanned, 1);
+    assert.equal(batch.classified, 1);
+    assert.equal(index.ledger.resolve('unclassified-low-priority').status, 'effective');
+    const next = await index.syncFromSource({ sourceDbPath: paths.source, limit: 1, classifyOnly: true, pendingOnly: true });
+    assert.equal(next.scanned, 0);
+    assert.equal(embeddings, 0);
+    assert.equal(index.counts().documents, 0);
+  } finally { index.close(); }
+});
+
 test('quality promotion is gated and behavior constraints block unchanged retries', async t => {
   const paths = tempPaths(t);
   createSource(paths.source);
-  const substrate = new MemorySubstrateV2({ sourceDbPath: paths.source, indexDbPath: paths.index, encoderModel: 'fake/bge-small', encoderVersion: 'test-v1', embed: fakeEmbed, logger: { info() {}, warn() {} }, minimumPromotionFixtures: 3, minimumPromotionCoverage: 1 });
+  const fixtures = [
+    { name: 'loop lesson', query: 'failed unchanged retry artifact plan', expectedIds: ['lesson-1'] },
+    { name: 'identity', query: 'Owner creator operator partner', expectedIds: ['owner-1'] },
+    { name: 'business', query: 'shower glass starting capital pricing', expectedIds: ['business-1'] }
+  ];
+  const verifier = fixtureVerifier(paths, fixtures);
+  const substrate = new MemorySubstrateV2({ sourceDbPath: paths.source, indexDbPath: paths.index, encoderModel: 'fake/bge-small', encoderVersion: 'test-v1', embed: fakeEmbed, logger: { info() {}, warn() {} }, minimumPromotionFixtures: 3, minimumPromotionCoverage: 1, promotionVerifier: verifier });
   await substrate.initialize();
   await substrate.sync({ limit: 'all' });
   const gate = new MemoryRetrievalQualityGate({ minimumRecallAtK: 1, minimumMrr: 0.8, topK: 3 });
-  const evaluation = await gate.evaluate(substrate, [
-    { name: 'loop lesson', query: 'failed unchanged retry artifact plan', expectedIds: ['lesson-1'] },
-    { name: 'identity', query: 'Owner creator Owner partner', expectedIds: ['owner-1'] },
-    { name: 'business', query: 'shower glass starting capital pricing', expectedIds: ['business-1'] }
-  ]);
+  const evaluation = await gate.evaluate(substrate, fixtures);
   assert.equal(evaluation.passed, true);
-  assert.throws(() => substrate.promote({ evaluation: { passed: false } }), /did not pass/);
+  assert.throws(() => substrate.promote({ evaluation: { passed: false } }), /verification receipt/);
   assert.equal(substrate.status().promotion.coverage, 1);
-  substrate.promote({ evaluation });
+  substrate.promote({ verification: await verifier.verifyCandidate(substrate) });
   assert.equal(substrate.status().authoritative, true);
   substrate.index.recordRelease({ status: 'shadow', metrics: {}, reason: 'later shadow benchmark' });
   assert.equal(substrate.status().authoritative, true);
@@ -156,6 +189,7 @@ test('quality promotion is gated and behavior constraints block unchanged retrie
 test('quality promotion refuses a strong score from a partial corpus', async t => {
   const paths = tempPaths(t);
   createSource(paths.source);
+  const verifier = fixtureVerifier(paths, [{ name: 'loop', query: 'failed unchanged retry artifact plan', expectedIds: ['lesson-1'] }]);
   const substrate = new MemorySubstrateV2({
     sourceDbPath: paths.source,
     indexDbPath: paths.index,
@@ -164,7 +198,8 @@ test('quality promotion refuses a strong score from a partial corpus', async t =
     embed: fakeEmbed,
     logger: { info() {}, warn() {} },
     minimumPromotionFixtures: 1,
-    minimumPromotionCoverage: 0.95
+    minimumPromotionCoverage: 0.95,
+    promotionVerifier: verifier
   });
   await substrate.initialize();
   await substrate.sync({ limit: 'all', classifyOnly: true });
@@ -173,7 +208,8 @@ test('quality promotion refuses a strong score from a partial corpus', async t =
   source.close();
   const evaluation = { passed: true, metrics: { fixtureCount: 1, recallAtK: 1, mrr: 1 } };
   assert.ok(substrate.promotionHealth(evaluation).coverage < 0.95);
-  assert.throws(() => substrate.promote({ evaluation }), /index_coverage/);
+  const verification = await verifier.verifyCandidate(substrate);
+  assert.throws(() => substrate.promote({ verification }), /index_coverage/);
   substrate.close();
 });
 
@@ -195,7 +231,7 @@ test('canonical facts require provenance and become high-confidence memory recor
   assert.throws(() => store.upsert({ key: 'x', subject: 'a', predicate: 'b', object: 'c', statement: 'a b c' }), /provenance/);
   const fact = store.upsert({
     key: 'identity.owner', subject: 'Owner', predicate: 'created', object: 'SOMA',
-    statement: 'Owner created SOMA.', confidence: 1, sourceMemoryIds: ['source-1'], category: 'user_owner'
+    statement: 'Owner created SOMA.', confidence: 1, sourceMemoryIds: ['source-1'], category: 'user_barry'
   });
   const memory = store.asMemoryRecord(fact);
   assert.equal(memory.metadata.type, 'canonical_fact');

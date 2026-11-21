@@ -228,32 +228,115 @@ function applyGoalContract(goalData = {}) {
   };
 }
 
-function buildLesson(goal = {}, result = {}, verification = {}) {
+function buildLesson(goal = {}, result = {}, verification = {}, trusted = {}) {
   const contract = goal.metadata?.goalContract || normalizeGoalContract(goal);
-  const passed = verification.passed === true || result.success === true;
-  const stopped = Boolean(result.stopReason || result.reason);
+
+  // 1. Independent verification authority separation: executor self-claim is not verification
+  const isIndependentlyVerified = trusted.accepted === true;
+
+  // 2. Reject mismatched verification: must match goal and execution references
+  const goalIdMismatch = Boolean(
+    verification?.goalId && goal?.id && String(verification.goalId) !== String(goal.id)
+  );
+  const executionIdMismatch = Boolean(
+    verification?.executionId &&
+    (result?.executionId || goal?.metadata?.executionId) &&
+    String(verification.executionId) !== String(result?.executionId || goal?.metadata?.executionId)
+  );
+
+  // 3. Reject fabricated, forged, or invalid verification references
+  const isFabricated = Boolean(
+    verification?.id === 'fabricated' ||
+    verification?.forged === true ||
+    verification?.status === 'fabricated' ||
+    verification?.valid === false
+  );
+
+  // 4. Incomplete executions cannot produce a verified success lesson
+  const isIncomplete = Boolean(
+    result.state === 'incomplete_step_budget' ||
+    result.state === 'paused_for_budget' ||
+    result.status === 'incomplete' ||
+    result.status === 'paused_for_budget' ||
+    result.stopReason === 'max_iterations_reached' ||
+    result.stopReason === 'step_budget_exhausted' ||
+    result.needsContinuation === true ||
+    result.incomplete === true
+  );
+
+  // 5. Evidence requirement: execution without tangible proof cannot claim verified success
+  const checks = Array.isArray(verification?.checks) ? verification.checks : [];
+  const passingChecks = checks.filter(c => c && c.passed === true);
+  const failingTests = checks.filter(c => c && c.passed === false && (c.type === 'tests' || /test/i.test(c.label || '')));
+  const testRunFailed = failingTests.length > 0 || result.testPassed === false || result.testsFailed === true;
+
+  const hasEvidence = Boolean(
+    passingChecks.length > 0 ||
+    result.evidencePath ||
+    verification?.evidencePath ||
+    verification?.receiptId ||
+    (typeof result.evidence === 'string' && result.evidence.trim().length > 0) ||
+    (typeof result.evidence === 'object' && result.evidence && Object.keys(result.evidence).length > 0) ||
+    (typeof goal.metadata?.evidence === 'string' && goal.metadata.evidence.trim().length > 0)
+  );
+
+  // Verified success requires ALL integrity checks to pass
+  const verified = isIndependentlyVerified &&
+    result.success !== false &&
+    !goalIdMismatch &&
+    !executionIdMismatch &&
+    !isFabricated &&
+    !isIncomplete &&
+    !testRunFailed &&
+    hasEvidence;
+
+  let failureReason = null;
+  if (!verified) {
+    if (isFabricated) failureReason = 'fabricated_verification';
+    else if (goalIdMismatch) failureReason = 'mismatched_goal_verification';
+    else if (executionIdMismatch) failureReason = 'mismatched_execution_verification';
+    else if (isIncomplete) failureReason = 'incomplete_execution';
+    else if (testRunFailed) failureReason = 'failed_test_run';
+    else if (!hasEvidence) failureReason = 'missing_evidence';
+    else if (!isIndependentlyVerified) failureReason = trusted.reason || 'unverified_execution';
+    else failureReason = 'verification_failed';
+  }
+
+  const passed = verified;
+  const stopped = Boolean(result.stopReason || result.reason || isIncomplete);
   const summary = redactSensitiveText(result.summary || result.result || result.output || result.message || result.stopReason || result.reason || goal.description).slice(0, 700);
   const evidenceText = redactSensitiveText(result.evidence || goal.metadata?.evidence || verification.checks || '').slice(0, 600);
   const lobe = contract.ownerLobe || inferLobe(goal.category);
 
+  // Stable verification key for idempotency
+  const verificationKey = verification?.receiptId ||
+    (verification?.id && verification.id !== 'fabricated' ? verification.id : null) ||
+    (goal.id && (result.executionId || verification?.executionId) ? `exec:${goal.id}:${result.executionId || verification.executionId}` : null) ||
+    (goal.id ? `goal:${goal.id}` : null);
+
   return {
     id: `lesson_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    type: 'goal_lesson',
+    type: passed ? 'goal_lesson' : 'diagnostic_event',
     timestamp: Date.now(),
     recordedAt: new Date().toISOString(),
     goalId: goal.id,
+    executionId: result.executionId || verification?.executionId || null,
+    verificationId: verificationKey,
     title: goal.title,
     category: goal.category,
     lobe,
     success: passed,
+    verified,
+    incomplete: isIncomplete,
+    failureReason,
     stopped,
-    verificationScore: verification.score || 0,
+    verificationScore: verification?.score || (passed ? 100 : 0),
     signal: passed
       ? `Goal completed with verified evidence: ${goal.title}`
-      : `Goal did not verify: ${goal.title}`,
-    lesson: summary || (passed ? 'Verified completion recorded.' : 'Completion was blocked by missing or weak evidence.'),
+      : `Goal did not verify: ${goal.title} (${failureReason || 'unverified'})`,
+    lesson: summary || (passed ? 'Verified completion recorded.' : `Completion was blocked by ${failureReason || 'missing or weak evidence'}.`),
     evidence: evidenceText,
-    checks: verification.checks || [],
+    checks,
     nextStep: redactSensitiveText(result.nextStep || result.next || (passed ? 'Re-use this pattern when similar evidence is available.' : 'Create a stronger contract or collect concrete evidence before retrying.')).slice(0, 300)
   };
 }
@@ -406,12 +489,14 @@ function buildInteractionLesson(interaction = {}) {
 class LearningSpine {
   constructor(options = {}) {
     this.root = options.root || process.cwd();
-    this.learningDir = path.join(this.root, 'data', 'learning');
-    this.trainingDir = path.join(this.root, 'data', 'training');
-    this.seedDir = path.join(this.root, 'knowledge', 'seeds');
-    this.eventsPath = path.join(this.learningDir, 'learning-spine-events.jsonl');
-    this.scoreboardPath = path.join(this.learningDir, 'competency-scoreboard.json');
-    this.generalTrainingPath = path.join(this.trainingDir, 'soma_knowledge.jsonl');
+    this.learningDir = options.learningDir || (!options.root && process.env.SOMA_LEARNING_DIR) || path.join(this.root, 'data', 'learning');
+    this.trainingDir = options.trainingDir || path.join(this.root, 'data', 'training');
+    this.seedDir = options.seedDir || path.join(this.root, 'knowledge', 'seeds');
+    this.eventsPath = options.eventsPath || path.join(this.learningDir, 'learning-spine-events.jsonl');
+    this.scoreboardPath = options.scoreboardPath || path.join(this.learningDir, 'competency-scoreboard.json');
+    this.generalTrainingPath = options.generalTrainingPath || path.join(this.trainingDir, 'soma_knowledge.jsonl');
+    const { LearningEvidenceLedger } = require('./LearningEvidenceLedger.cjs');
+    this.evidenceLedger = new LearningEvidenceLedger({ learningDir: this.learningDir });
   }
 
   applyGoalContract(goalData = {}) {
@@ -419,25 +504,22 @@ class LearningSpine {
   }
 
   recordGoalOutcome(goal = {}, result = {}, verification = {}) {
-    const lesson = buildLesson(goal, result, verification);
-    appendJsonl(this.eventsPath, lesson);
-    this._recordTrainingRow(lesson);
-    this._updateScoreboard(lesson);
-    return lesson;
+    return this.evidenceLedger.recordOutcome(goal, result, verification, trusted =>
+      buildLesson(goal, result, trusted.accepted ? trusted.receipt : verification, trusted));
   }
 
   recordInteractionOutcome(interaction = {}) {
     const lesson = buildInteractionLesson(interaction);
+    lesson.claimedSuccess = lesson.success;
+    lesson.success = null;
+    lesson.verified = false;
+    lesson.truth = 'UNCERTAIN';
+    lesson.qualityTier = 'observation';
+    lesson.integrityVersion = 2;
     appendJsonl(this.eventsPath, lesson);
-    if (!lesson.antiDriftPassed || lesson.qualityTier === 'raw' || lesson.success === false) {
-      this._recordGraveyardRow(lesson);
+    if (!lesson.antiDriftPassed || lesson.claimedSuccess === false) {
+      this._recordGraveyardRow({ ...lesson, success: lesson.claimedSuccess === false ? false : null });
     }
-    this._recordExperienceTrainingRow(lesson);
-    this._updateScoreboard({
-      ...lesson,
-      title: `${lesson.agent} ${lesson.interactionType}`,
-      verificationScore: Math.round((lesson.trainingValue || 0.4) * 100)
-    });
     return lesson;
   }
 
@@ -536,23 +618,66 @@ class LearningSpine {
   }
 
   getStatus(limit = 20) {
-    const scoreboard = readJson(this.scoreboardPath, { domains: {}, updatedAt: null });
+    const eligible = new Set(this.evidenceLedger.approvedLessons().map(lesson => lesson.id));
+    const outcomes = this.evidenceLedger.lessons().map(lesson => lesson.success && !eligible.has(lesson.id)
+      ? { ...lesson, claimedSuccess: true, success: false, verified: false, truth: 'UNCERTAIN',
+        quarantined: true, quarantineReason: 'verification_evidence_no_longer_available' }
+      : lesson);
+    const scoreboard = { version: 2, domains: {}, updatedAt: null, truth: 'TRUE' };
+    for (const lesson of [...outcomes].reverse()) {
+      const key = lesson.category || 'general';
+      const domain = scoreboard.domains[key] || {
+        category: key, lobe: lesson.lobe, attempts: 0, verified: 0, failed: 0,
+        averageVerificationScore: 0, promotionLevel: 'observe'
+      };
+      domain.attempts++;
+      if (lesson.success === true && lesson.verified === true) domain.verified++;
+      else domain.failed++;
+      domain.averageVerificationScore += ((lesson.success ? lesson.verificationScore : 0) - domain.averageVerificationScore) / domain.attempts;
+      domain.lastLesson = lesson.lesson;
+      domain.updatedAt = lesson.recordedAt;
+      // Evidence quality is not authorization to expand an agent's permissions.
+      domain.promotionLevel = 'observe';
+      scoreboard.domains[key] = domain;
+      scoreboard.updatedAt = lesson.recordedAt;
+    }
     let recent = [];
     try {
-      if (fs.existsSync(this.eventsPath)) {
+      if (limit > 0 && fs.existsSync(this.eventsPath)) {
         recent = fs.readFileSync(this.eventsPath, 'utf8')
           .split(/\r?\n/)
           .filter(Boolean)
           .slice(-limit)
-          .map(line => JSON.parse(line));
+          .map(line => {
+            const row = JSON.parse(line);
+            return { ...row, claimedSuccess: row.claimedSuccess ?? row.success,
+              success: false, verified: false, truth: 'UNCERTAIN',
+              quarantined: row.integrityVersion !== 2,
+              quarantineReason: row.integrityVersion !== 2 ? 'legacy_unverified_provenance' : undefined };
+          });
       }
     } catch {
       recent = [];
     }
-    return { scoreboard, recent };
+    recent = [...outcomes, ...recent].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).slice(0, limit);
+    return { scoreboard, recent, integrityVersion: 2,
+      historicalClaims: 'quarantined_without_deletion', verificationAuthority: 'goal-quality-gate-v2' };
+  }
+
+  approvedTrainingRows(lobe = null) {
+    return this.evidenceLedger.approvedLessons().filter(lesson => !lobe || lesson.lobe === lobe).map(lesson => ({
+      instruction: `Apply an independently verified SOMA outcome for the ${lesson.lobe.toUpperCase()} lobe.`,
+      input: redactSensitiveText(`Goal: ${lesson.title}\nCategory: ${lesson.category}\nEvidence: ${lesson.evidence}`),
+      output: redactSensitiveText(`CORE SIGNAL: ${lesson.signal}\nLESSON: ${lesson.lesson}\nNEXT STEP: ${lesson.nextStep}`),
+      source: 'verified_learning_spine', integrityVersion: 2, goalId: lesson.goalId,
+      executionId: lesson.executionId, verificationId: lesson.verificationId,
+      lobe: lesson.lobe, timestamp: lesson.recordedAt
+    }));
   }
 
   _recordTrainingRow(lesson) {
+    if (lesson.success !== true || lesson.verified !== true) return;
+
     const output = [
       `CORE SIGNAL: ${lesson.signal}`,
       `LESSON: ${lesson.lesson}`,
@@ -571,6 +696,25 @@ class LearningSpine {
 
     appendJsonl(this.generalTrainingPath, row);
     appendJsonl(path.join(this.seedDir, `${lesson.lobe}-seed.jsonl`), row);
+  }
+
+  _recordDiagnosticGraveyard(lesson) {
+    const diagnosticPath = path.join(this.learningDir, 'diagnostic-graveyard.jsonl');
+    const row = {
+      id: lesson.id,
+      goalId: lesson.goalId,
+      verificationId: lesson.verificationId,
+      title: lesson.title,
+      lobe: lesson.lobe,
+      category: lesson.category,
+      success: false,
+      failureReason: lesson.failureReason || 'verification_failed',
+      incomplete: lesson.incomplete === true,
+      evidence: lesson.evidence,
+      lesson: lesson.lesson,
+      timestamp: lesson.recordedAt
+    };
+    appendJsonl(diagnosticPath, row);
   }
 
   _recordExperienceTrainingRow(lesson) {

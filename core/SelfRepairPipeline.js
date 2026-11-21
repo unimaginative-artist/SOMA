@@ -1,5 +1,6 @@
 import { SelfRepairCandidate } from './SelfRepairCandidate.js';
 import { SELF_MODIFICATION_INTERNAL } from './SelfModificationProtocol.js';
+import { rsiPromotionEvidenceReady } from './RsiAutonomyPolicy.js';
 
 export async function runIsolatedRepair(pipeline, governance, entry, preflight, options = {}) {
     let candidate;
@@ -43,7 +44,7 @@ export async function runIsolatedRepair(pipeline, governance, entry, preflight, 
             evidence: { validation: entry.isolatedValidation, approval, verdict },
         });
         if (proof?.state !== 'TRUE') throw new Error('Poseidon did not verify candidate evidence');
-        if (entry.asiCycleId && process.env.SOMA_RSI_AUTOPROMOTE_ENABLED !== 'true') {
+        if (entry.asiCycleId && !rsiPromotionEvidenceReady(entry, candidate.validation)) {
             entry.outcome = 'shadow_validated';
             entry.shadowValidation = {
                 cycleId: entry.asiCycleId,
@@ -56,13 +57,14 @@ export async function runIsolatedRepair(pipeline, governance, entry, preflight, 
             };
             entry.stages.push({ stage: 'shadow_evaluation', state: 'complete', evidence: entry.shadowValidation });
             return { state: 'shadow_validated', implemented: false, shelved: true,
-                reason: 'Candidate verified in isolation; autonomous RSI publication remains disabled during shadow evaluation', entry };
+                reason: 'RSI promotion is disabled or lacks required isolated container evidence', entry };
         }
         phase = 'publication';
         const version = await candidate.commitSnapshot();
         const publication = candidate.publicationSnapshot();
         entry.promotion = await governance.promoteSnapshot({
             proposalId: entry.id, goalId: entry.goalId, asiCycleId: entry.asiCycleId,
+            origin: entry.origin,
             files: candidate.preflight.files, beforeHashes: candidate.preflight.beforeHashes,
             baseline: preflight.baseline, reviewers: independence, sandbox: entry.isolatedValidation,
             capabilityContract: entry.capabilityContract, publication, version, prepared: true,

@@ -15,7 +15,7 @@ const parsePDF = async (buffer) => {
     if (typeof parser === 'function') return parser(buffer);
     if (typeof parser.default === 'function') return parser.default(buffer);
     if (typeof parser.PDFParse === 'function') {
-        const pdf = new parser.PDFParse({ data: buffer });
+        const pdf = new parser.PDFParse({ data: new Uint8Array(buffer) });
         try {
             return await pdf.getText();
         } finally {
@@ -26,6 +26,14 @@ const parsePDF = async (buffer) => {
 };
 
 export class ContentExtractor {
+    async extractPdfPages(buffer) {
+        const result = await parsePDF(buffer);
+        if (!Array.isArray(result.pages) || !result.pages.length) throw new Error('The installed PDF parser did not return page-aware text.');
+        const pages = result.pages.map(page => ({ page: page.num, text: page.text.trim() }));
+        return { format: 'pdf', pages, coverage: pages.every(page => page.text.length > 20) ? 'text_extracted' : 'partial',
+            limitations: 'PDF page indices are preserved. Printed page numbers, tables and reading order are not independently verified; no OCR was performed.' };
+    }
+
     constructor() {
         this.supportedExtensions = ['.pdf', '.docx', '.doc', '.txt', '.md', '.json', '.js', '.ts', '.py', '.csv', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'];
     }
