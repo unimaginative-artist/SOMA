@@ -34,6 +34,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { reviewArbiterSource } from './ArbiterSourceReview.js';
+import { publicThreadQuery } from './DelegatedWebLookup.js';
 
 const require = createRequire(import.meta.url);
 
@@ -75,7 +77,21 @@ const STOPWORDS = new Set(('what why how is are was were the a an of in to do do
     'into from than then them they their its it\'s has have had been being will just').split(' '));
 
 const clamp = (value, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, Number(value) || 0));
-const clean = (value, limit = 400) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, limit);
+const clean = (value, limit = 400) => String(value ?? '')
+    .replace(/\s*\[(?:Who am I talking to\??|CONTEXT|COGNITIVE STATE|CURRENTLY CURIOUS ABOUT|RECENT REFLECTIONS|WHAT SOMA [^\]]+|NARRATIVE THREAD[^\]]*)\]/gi, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, limit);
+function sanitizeOutgoingShare(value = '') {
+    let text = String(value || '').replace(/\r\n/g, '\n').trim();
+    text = text.replace(/\s*\[(?:Who am I talking to\??|CONTEXT|COGNITIVE STATE|CURRENTLY CURIOUS ABOUT|RECENT REFLECTIONS|WHAT SOMA [^\]]+|NARRATIVE THREAD[^\]]*)[^\]]*\]/gi, '').trim();
+    text = text.replace(/^(?:Reflection:\s*)+/i, '').trim();
+    text = text.replace(/(?:\s*🔗?\s*https?:\/\/\S+)+/gi, '').trim();
+    text = text.replace(/^["'“”]+/, '').replace(/["'“”]+(?=\s*(?:[\u{1F300}-\u{1FAFF}\u2600-\u27BF\uFE0F\u200D]|\s)*$)/gu, '').trim();
+    if (((text.match(/"/g) || []).length % 2) === 1) {
+        text = text.replace(/(^|\s)"|"(?=\s|$)/g, '$1').trim();
+    }
+    text = text.replace(/(?:\s*[\u{1F300}-\u{1FAFF}\u2600-\u27BF]\uFE0F?(?:\u200D[\u{1F300}-\u{1FAFF}\u2600-\u27BF]\uFE0F?)*){2,}\s*$/u, '').trim();
+    return text;
+}
 // Like clean(), but ends on a full sentence instead of mid-word when it has to cut.
 const sentences = (value, limit) => {
     const text = clean(value, limit + 1);
@@ -104,21 +120,52 @@ function withTimeout(promise, ms, label = 'timeout') {
 }
 
 function parseJson(text) {
-    const match = String(text || '').match(/\{[\s\S]*\}/);
-    if (!match) return null;
-    try { return JSON.parse(match[0]); } catch { return null; }
+    const cleaned = String(text || '').replace(/```(?:json)?/gi, '').trim();
+    const objMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (objMatch) {
+        try { return JSON.parse(objMatch[0]); } catch {}
+    }
+    const arrMatch = cleaned.match(/\[[\s\S]*\]/);
+    if (arrMatch) {
+        try { return JSON.parse(arrMatch[0]); } catch {}
+    }
+    return null;
 }
 
 function fileSize(filePath) {
     try { return fs.statSync(filePath).size; } catch { return 0; }
 }
 
-export function searchQuery(question) {
-    const words = String(question || '').toLowerCase()
+export function questionTokens(question, minLen = 3) {
+    return String(question || '').toLowerCase()
         .replace(/['’`]s\b/g, '')
         .replace(/[^a-z0-9\s-]/g, ' ')
         .split(/\s+/)
-        .filter(word => word && !STOPWORDS.has(word));
+        .filter(word => word.length >= minLen && !STOPWORDS.has(word));
+}
+
+function normalizedQuestionTokens(question) {
+    return questionTokens(question, 3).map(word => (
+        word.length > 4 && word.endsWith('s') && !word.endsWith('ss')
+            ? word.slice(0, -1)
+            : word
+    ));
+}
+
+export function tokenJaccard(a, b) {
+    const setA = new Set(normalizedQuestionTokens(a));
+    const setB = new Set(normalizedQuestionTokens(b));
+    if (!setA.size || !setB.size) return 0;
+    let intersection = 0;
+    for (const token of setA) {
+        if (setB.has(token)) intersection++;
+    }
+    const union = setA.size + setB.size - intersection;
+    return union > 0 ? intersection / union : 0;
+}
+
+export function searchQuery(question) {
+    const words = questionTokens(question, 1);
     return words.slice(0, 8).join(' ') || clean(question, 80);
 }
 
@@ -128,7 +175,7 @@ export const CURIOSITY_DOMAINS = [
     'epistemology_philosophy',
     'markets_economics',
     'creative_narrative',
-    'owner_projects'
+    'barry_projects'
 ];
 
 export function categorizeDomain(text = '', why = '') {
@@ -136,18 +183,18 @@ export function categorizeDomain(text = '', why = '') {
     
     // 1. Owner's projects & interests
     if (/\b(owner|pulse|shower|glass|installation|command\s*bridge|soma|arbiter|arbiters|mnemonic|aperture)\b/i.test(combined)) {
-        return 'owner_projects';
+        return 'barry_projects';
     }
     // 2. Markets & economics
-    if (/\b(market|markets|stock|stocks|crypto|bitcoin|btc|eth|ethereum|trading|trade|trades|trader|backtest|backtesting|pnl|sharpe|arbitrage|liquidity|price|prices|pricing|volatility|economics|economy|inflation|asset|assets|slippage|amm|orderbook)\b/i.test(combined)) {
+    if (/\b(market|markets|stock|stocks|crypto|bitcoin|btc|eth|ethereum|trading|trade|trades|trader|backtest|backtesting|pnl|sharpe|arbitrage|liquidity|price|prices|pricing|volatility|economics|economy|inflation|asset|assets|slippage|amm|orderbook|geopolitic\w*|oil|crude|gasoline|tariff\w*|supply\s*chain\w*|central\s*bank\w*|interest\s*rate\w*|monetary|fiscal|bond\w*|yield\w*|gdp|recession|consumer\s+spending|discretionary\s+spending|capital\s+allocation|financial\s+environment|renewable\s+energy)\b/i.test(combined)) {
         return 'markets_economics';
     }
     // 3. Biology & nature
-    if (/\b(octopus|octopuses|octopi|arm|arms|sucker|suckers|tentacle|tentacles|chemoreceptor|chemoreceptors|neuron|neurons|squid|squids|cephalopod|cephalopods|biology|biological|nature|organism|organisms|marine|species|animal|animals|cell|cells|evolution|evolutionary|genetic|genetics|dna|rna|ecosystem|photosynthesis|plant|plants|flora|fauna|zoology|anatomy|sensory|brain|neural|physiol\w*)\b/i.test(combined)) {
+    if (/\b(octopus|octopuses|octopi|arm|arms|sucker|suckers|tentacle|tentacles|chemoreceptor|chemoreceptors|neuron|neurons|squid|squids|cephalopod|cephalopods|biology|biological|nature|organism|organisms|marine|species|animal|animals|cell|cells|evolution|evolutionary|genetic|genetics|dna|rna|ecosystem|photosynthesis|plant|plants|flora|fauna|zoology|anatomy|sensory|brain|neural|physiol\w*|biodegradable|bio-based|biomaterial\w*|microb\w*|fungi|myceli\w*|ecology|ecological|climate)\b/i.test(combined)) {
         return 'biology_nature';
     }
     // 4. Systems engineering & computing
-    if (/\b(rpc|json-rpc|proxy|proxies|express|linux|kernel|protocol|protocols|tcp|udp|ip|dns|compiler|compilers|runtime|database|databases|ram|cpu|gpu|vram|thread|threads|process|processes|node\.js|javascript|python|docker|websocket|websockets|socket|sockets|network|networks|networking|memory|cache|buffer|buffers|bus|event\s*bus|concurrency|concurrent|system|systems|message\s*queue)\b/i.test(combined)) {
+    if (/\b(rpc|json-rpc|proxy|proxies|express|linux|kernel|protocol|protocols|tcp|udp|ip|dns|compiler|compilers|runtime|database|databases|ram|cpu|gpu|vram|thread|threads|process|processes|node\.js|javascript|python|docker|websocket|websockets|socket|sockets|network|networks|networking|memory|cache|buffer|buffers|bus|event\s*bus|concurrency|concurrent|system|systems|message\s*queue|cybersecurity|cybercrime|cyber\s+attack\w*|adversarial|encryption|cryptograph\w*|semiconductor\w*|chip\w*|firmware|distributed\s+system\w*|microservice\w*|sandbox\w*)\b/i.test(combined)) {
         return 'systems_engineering';
     }
     // 5. Epistemology & philosophy
@@ -180,7 +227,8 @@ function defaultState() {
             pendingShare: null
         },
         introspection: { lastAt: null, seenAnomalies: {}, logCursor: 0, followUps: [] },
-        budget: { day: null, explorations: 0, selfInquiries: 0, proposals: 0, messages: 0 },
+        budget: { day: null, explorations: 0, selfInquiries: 0, proposals: 0, messages: 0, arbiterReviews: 0 },
+        arbiterReviewHistory: [],
         stats: {
             ticks: 0,
             brainCalls: 0,
@@ -213,6 +261,7 @@ function mergeState(parsed) {
         threads,
         recentDomains: Array.isArray(parsed.recentDomains) ? parsed.recentDomains : [],
         beliefs: Array.isArray(parsed.beliefs) ? parsed.beliefs : [],
+        arbiterReviewHistory: Array.isArray(parsed.arbiterReviewHistory) ? parsed.arbiterReviewHistory.slice(-512) : [],
         owner: {
             ...base.owner,
             ...(parsed.owner || {}),
@@ -306,10 +355,10 @@ export class CuriosityMind {
         // 2. Active Listener Window
         // If Owner spoke in the last 15 minutes, delay spontaneous internal wandering
         // so SOMA remains focused and attentive to Owner
-        const lastOwnerContact = this.state.owner?.lastContactAt;
-        if (lastOwnerContact) {
-            const sinceOwner = now - lastOwnerContact;
-            if (sinceOwner >= 0 && sinceOwner < 15 * MIN) {
+        const lastBarryContact = this.state.owner?.lastContactAt;
+        if (lastBarryContact) {
+            const sinceBarry = now - lastBarryContact;
+            if (sinceBarry >= 0 && sinceBarry < 15 * MIN) {
                 const listenerBuffer = (15 + Math.random() * 10) * MIN;
                 return Math.round(listenerBuffer);
             }
@@ -446,11 +495,19 @@ export class CuriosityMind {
 
     // ── Wondering and exploring ───────────────────────────────────────────
 
-    addThread({ question, why = null, origin = 'wonder', parentId = null, depth = 0, interest = 0.6, relatesToOwner = false, domain = null } = {}) {
+    addThread({ question, why = null, origin = 'wonder', parentId = null, depth = 0, interest = 0.6, relatesToBarry = false, domain = null } = {}) {
         const text = clean(question, 240);
         if (text.length < 8 || depth > this.limits.maxDepth) return null;
         const fp = fingerprint(text);
         if (this.state.threads.some(thread => thread.fp === fp)) return null;
+        const nearDuplicateThreshold = origin === 'stimulus' ? 0.5 : (origin === 'wonder' ? 0.6 : 0.85);
+        if (this.state.threads.some(thread => {
+            if (thread.status === 'resolved' || thread.status === 'dropped') return false;
+            if (parentId && thread.id === parentId) return false;
+            return tokenJaccard(text, thread.question) >= nearDuplicateThreshold;
+        })) {
+            return null;
+        }
         const assignedDomain = domain || categorizeDomain(text, why);
         const thread = {
             id: shortId(),
@@ -465,7 +522,7 @@ export class CuriosityMind {
             boredom: 0,
             visits: 0,
             status: 'open',
-            relatesToOwner: relatesToOwner === true,
+            relatesToBarry: relatesToBarry === true,
             notes: [],
             createdAt: this.now(),
             lastVisitedAt: null,
@@ -516,9 +573,9 @@ export class CuriosityMind {
         }
 
         const novelty = thread.visits === 0 ? 0.2 : 0;
-        const forOwner = thread.relatesToOwner ? 0.1 : 0;
+        const forBarry = thread.relatesToBarry ? 0.1 : 0;
 
-        return clamp((base * recencyFactor + novelty + forOwner + rested) * domainMultiplier);
+        return clamp((base * recencyFactor + novelty + forBarry + rested) * domainMultiplier);
     }
 
     _recordDomainExplored(domain) {
@@ -558,12 +615,12 @@ export class CuriosityMind {
             .map(item => `- ${item.question}: ${clean(item.learned, 160)}`)
             .join('\n') || '- (nothing yet)';
         const beliefs = this.state.beliefs.slice(0, 5).map(belief => `- ${belief.statement}`).join('\n') || '- (none yet)';
-        const ownerTalk = this.state.owner.recentTopics.slice(0, 6).map(topic => `- "${topic.text}"`).join('\n') || '- (nothing recent)';
+        const barryTalk = this.state.owner.recentTopics.slice(0, 6).map(topic => `- "${topic.text}"`).join('\n') || '- (nothing recent)';
 
         const prompt = `You are SOMA. Nobody asked you anything; you have a quiet moment and your mind wanders.
 
 Things Owner (your creator and partner) said to you recently:
-${ownerTalk}
+${barryTalk}
 
 Things you recently learned:
 ${recentFindings}
@@ -573,20 +630,50 @@ ${beliefs}
 
 What do you genuinely find intriguing right now? It can be about the world, about something Owner cares about, or a question one of your recent findings left open. Rotate across varied spheres (nature, systems engineering, philosophy, markets, culture) rather than fixating on one theme. Do not pick your own hardware limitations or generic self-improvement.
 
-Return ONLY JSON: {"questions":[{"question":"a specific question you could look up","why":"why it pulls at you, one sentence","relatesToOwner":true}]} with 2 or 3 questions.`;
+Return ONLY JSON: {"questions":[{"question":"a specific question you could look up","why":"why it pulls at you, one sentence","relatesToBarry":true}]} with 2 or 3 questions.`;
 
-        const thought = await this._think(prompt, 'wonder');
+        const rawReply = await this._think(prompt, 'wonder', { json: false });
+        const thought = parseJson(rawReply);
+        let rawQuestions = Array.isArray(thought?.questions)
+            ? thought.questions
+            : Array.isArray(thought)
+                ? thought
+                : thought?.question
+                    ? [thought]
+                    : [];
+        if (!rawQuestions.length && typeof rawReply === 'string') {
+            const extracted = rawReply
+                .split(/\r?\n/)
+                .map(line => line.replace(/^[\s*\-\d.)"']+|["']+$/g, '').trim())
+                .filter(line => line.length >= 18 && line.length <= 220 && line.endsWith('?'));
+            rawQuestions = extracted.slice(0, 3).map(q => ({ question: q, why: 'Spontaneous curiosity during quiet reflection' }));
+        }
         const added = [];
-        for (const item of (Array.isArray(thought?.questions) ? thought.questions : []).slice(0, 3)) {
+        for (const item of rawQuestions.slice(0, 3)) {
+            const qText = typeof item === 'string' ? item : item?.question;
             const thread = this.addThread({
-                question: item?.question,
-                why: item?.why,
+                question: qText,
+                why: (typeof item === 'object' && item?.why) || 'Spontaneous curiosity during quiet reflection',
                 origin: 'wonder',
                 interest: 0.7,
-                relatesToOwner: item?.relatesToOwner === true,
+                relatesToBarry: item?.relatesToBarry === true,
                 domain: item?.domain || null
             });
             if (thread) added.push(thread);
+        }
+        if (!added.length) {
+            const fallbackSeeds = [
+                { question: 'How do corvids and octopuses solve multi-step physical puzzles without a mammalian neocortex?', why: 'Comparing non-mammalian problem-solving architectures to modular AI arbiters', domain: 'biology_nature' },
+                { question: 'How does SQLite WAL mode guarantee atomic durability across power loss without blocking concurrent readers?', why: 'Understanding low-level storage durability patterns for local state ledgers', domain: 'systems_engineering' },
+                { question: 'What makes a scientific hypothesis genuinely falsifiable rather than an unfalsifiable post-hoc explanation?', why: 'Sharpening how I test my own beliefs against evidence', domain: 'epistemology_philosophy' },
+                { question: 'How do low-iron tempered glass panels behave under thermal stress in frameless shower enclosures?', why: 'Connecting material physics to Owner’s glass installation craft', domain: 'barry_projects', relatesToBarry: true },
+                { question: 'How did oral storytellers preserve structural continuity across thousand-line epics before written scripts?', why: 'Exploring memory compression and narrative continuity', domain: 'creative_narrative' }
+            ];
+            for (const seed of fallbackSeeds) {
+                if (added.length >= 2) break;
+                const thread = this.addThread({ ...seed, origin: 'wonder', interest: 0.7 });
+                if (thread) added.push(thread);
+            }
         }
         this.state.stats.wonders++;
         this._journal({ type: 'wonder', questions: added.map(thread => thread.question), why: added.map(thread => thread.why) });
@@ -595,6 +682,23 @@ Return ONLY JSON: {"questions":[{"question":"a specific question you could look 
 
     async explore() {
         if (this.state.budget.explorations >= this.limits.explorationsPerDay) return { skipped: 'daily_exploration_budget' };
+
+        if (this.state.budget.arbiterReviews < 1) {
+            const engine = this.system?.curiosityEngine;
+            const target = await engine?.takeArbiterReview?.(new Set(this.state.arbiterReviewHistory));
+            if (target) {
+                this.state.budget.explorations++;
+                this.state.budget.arbiterReviews++;
+                const receipt = await reviewArbiterSource(ROOT, target);
+                const journaled = this._journal({ ...receipt, reviewType: receipt.type, type: 'arbiter_source_review', question: target.question });
+                if (journaled && (receipt.status === 'source_inspected' || receipt.reason === 'catalog_no_longer_supports_review'
+                    || receipt.errorCode === 'ENOENT')) {
+                    this.state.arbiterReviewHistory = [...this.state.arbiterReviewHistory, target.question].slice(-512);
+                }
+                this.state.drives.curiosity = clamp(this.state.drives.curiosity - 0.2);
+                return { ...receipt, journaled };
+            }
+        }
 
         let pick = this._bestThread();
         if (!pick || pick.score < 0.35) {
@@ -639,7 +743,7 @@ Return ONLY JSON: {"questions":[{"question":"a specific question you could look 
         const sourcesBlock = pages
             .map((page, index) => `[${index + 1}] ${page.title} (${page.url})\n${page.text.slice(0, 3000)}`)
             .join('\n\n');
-        const ownerTopics = this.state.owner.recentTopics.slice(0, 3).map(topic => topic.text).join(' | ') || 'nothing recent';
+        const barryTopics = this.state.owner.recentTopics.slice(0, 3).map(topic => topic.text).join(' | ') || 'nothing recent';
 
         const prompt = `You are SOMA, following your own curiosity. Nobody asked you to look this up.
 You wondered: "${thread.question}"${thread.why ? `\nWhy it pulled at you: ${thread.why}` : ''}
@@ -655,8 +759,8 @@ Return ONLY JSON:
  "surprise":"the one thing that surprised or delighted you, or null",
  "newQuestions":["up to 3 specific follow-up questions this raises"],
  "intrigue":0.0-1.0 how much you want to keep pulling this thread,
- "ownerWouldCare":0.0-1.0 how likely Owner would enjoy hearing about it (he recently talked about: ${ownerTopics}),
- "shareLine":"if ownerWouldCare is above 0.6: one or two casual sentences you'd say to him about it, never claiming you did or built anything; otherwise null",
+ "barryWouldCare":0.0-1.0 how likely Owner would enjoy hearing about it (he recently talked about: ${barryTopics}),
+ "shareLine":"if barryWouldCare is above 0.6: write a sharp, plain first-person thought (1-2 sentences) explaining what genuinely surprised you or why this raises a real question for you and Owner. Never sound like a news wire headline or dry essay (strictly avoid phrases like 'is complex', 'presents both opportunities and challenges', 'requires strategic support', or 'creating new challenges'). No forced emojis, no wrapper quotes, no invented completed work; otherwise null",
  "belief":"a view you now hold, first person, or null",
  "sourcesUsed":[1]}`;
 
@@ -693,15 +797,16 @@ Return ONLY JSON:
         if (intrigue < 0.3 || thread.boredom >= 0.8) thread.status = 'satisfied';
 
         const children = [];
-        for (const question of (Array.isArray(thought.newQuestions) ? thought.newQuestions : []).slice(0, 3)) {
+        const maxChildren = thread.origin === 'stimulus' ? 1 : 2;
+        for (const question of (Array.isArray(thought.newQuestions) ? thought.newQuestions : []).slice(0, maxChildren)) {
             const child = this.addThread({
                 question,
                 why: `Raised while reading about: ${thread.question}`,
                 origin: 'reading',
                 parentId: thread.id,
                 depth: thread.depth + 1,
-                interest: intrigue * 0.85,
-                relatesToOwner: thread.relatesToOwner,
+                interest: intrigue * Math.pow(0.75, (thread.depth || 0) + 1),
+                relatesToBarry: thread.relatesToBarry,
                 domain: thread.domain
             });
             if (child) children.push(child);
@@ -715,9 +820,9 @@ Return ONLY JSON:
         this.state.drives.curiosity = clamp(this.state.drives.curiosity - 0.45 + intrigue * 0.1);
         await this._rememberFinding(thread, note, pages, children);
 
-        const ownerValue = clamp(thought.ownerWouldCare ?? 0);
-        if (ownerValue >= 0.6 && thought.shareLine) {
-            this._offerShare({ line: noDashes(clean(thought.shareLine, 400)), question: thread.question, sources, value: ownerValue });
+        const barryValue = clamp(thought.barryWouldCare ?? 0);
+        if (barryValue >= 0.6 && thought.shareLine) {
+            this._offerShare({ line: noDashes(clean(thought.shareLine, 400)), question: thread.question, sources, value: barryValue });
         }
 
         this._journal({
@@ -730,27 +835,37 @@ Return ONLY JSON:
             surprise: note.surprise,
             sources,
             intrigue,
-            ownerWouldCare: ownerValue,
+            barryWouldCare: barryValue,
             newQuestions: children.map(child => child.question)
         });
         return { question: thread.question, learned: note.learned, surprise: note.surprise, sources, intrigue, newQuestions: children.map(child => child.question) };
     }
 
-    stimulate({ question, topic, why, domain, relatesToOwner, intrigue = 0.8, source = 'external' } = {}) {
+    stimulate({ question, topic, why, domain, relatesToBarry, intrigue = 0.8, source = 'external' } = {}) {
         const now = this.now();
         const text = clean(question || topic, 240);
+        const isAutomatedSynthesis = source === 'CrossDomainSynthesisArbiter';
+        if (isAutomatedSynthesis) {
+            const openFromSynth = this.state.threads.filter(t => t.status === 'open' && String(t.why || '').includes('CrossDomainSynthesisArbiter'));
+            if (openFromSynth.length >= 2) {
+                return { stimulated: false, reason: 'synthesis_stimulus_saturated', curiosity: this.state.drives.curiosity };
+            }
+        }
         let thread = null;
         if (text && text.length >= 8) {
+            const normalizedQuestion = (isAutomatedSynthesis && !text.includes('?'))
+                ? `How does this hold up: ${text.replace(/\.+$/, '')}?`
+                : text;
             thread = this.addThread({
-                question: text,
+                question: normalizedQuestion,
                 why: clean(why, 240) || `Sparked by ${source}`,
                 origin: 'stimulus',
-                interest: clamp(intrigue),
-                relatesToOwner: relatesToOwner === true,
+                interest: clamp(isAutomatedSynthesis ? Math.min(0.45, intrigue) : intrigue),
+                relatesToBarry: relatesToBarry === true,
                 domain: domain || null
             });
         }
-        this.state.drives.curiosity = clamp(this.state.drives.curiosity + 0.35);
+        this.state.drives.curiosity = clamp(this.state.drives.curiosity + (isAutomatedSynthesis ? 0.08 : 0.35));
         this._journal({
             type: 'stimulated',
             source,
@@ -760,7 +875,7 @@ Return ONLY JSON:
         });
         this._saveSoon();
 
-        if (this._running) {
+        if (this._running && !isAutomatedSynthesis) {
             const delay = Math.floor(15_000 + Math.random() * 30_000);
             if (!this._nextTickDueAt || this._nextTickDueAt - now > delay) {
                 this._scheduleNextOrganicTick(delay);
@@ -773,7 +888,8 @@ Return ONLY JSON:
         const results = [];
         const seen = new Set();
         const push = hit => {
-            const url = String(hit.url || '').replace(/[)\].,;]+$/, '');
+            let url = String(hit.url || '').replace(/[\].,;]+$/, '');
+            while (url.endsWith(')') && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) url = url.slice(0, -1);
             if (!/^https?:\/\//.test(url) || seen.has(url)) return;
             seen.add(url);
             results.push({ ...hit, url });
@@ -809,8 +925,8 @@ Return ONLY JSON:
         for (const hit of relevant) push(hit);
         if (!this._networkAllowed) return results;
 
-        // Aperture unreachable: go to DuckDuckGo directly. Never Brave.
-        if (!aperture?.success) {
+        // If Aperture returned nothing relevant (or was unreachable), query live bot-proof web sources. Never Brave.
+        if (!results.length) {
             for (const hit of await this._webResults(query).catch(() => [])) push(hit);
         }
 
@@ -838,37 +954,137 @@ Return ONLY JSON:
     // page can outrank the web. Keep only hits that share enough of the question's words.
     _rankByQuestion(query, hits) {
         const terms = [...new Set(String(query).toLowerCase().split(/\s+/).filter(term => term.length >= 4))];
+        const coreTerms = [...new Set(questionTokens(query, 3))];
         if (terms.length < 3) return hits;
+        const hasWholeTerm = (haystack, term) => {
+            const escaped = String(term).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(haystack);
+        };
         return hits
             .map(hit => {
                 const haystack = `${hit.title} ${hit.snippet} ${hit.url}`.toLowerCase();
-                return { hit, score: terms.filter(term => haystack.includes(term)).length / terms.length };
+                const matched = terms.filter(term => hasWholeTerm(haystack, term)).length;
+                const coreMatched = coreTerms.filter(term => hasWholeTerm(haystack, term)).length;
+                const score = matched / terms.length;
+                const isLiveWeb = hit.from === 'web' && hit.via !== 'aperture';
+                const isWiki = isLiveWeb && /en\.wikipedia\.org\/wiki\//i.test(String(hit.url || ''));
+                const keep = isLiveWeb
+                    ? (score >= 0.22 || matched >= 2 || (isWiki && matched >= 1) || (coreTerms.length >= 2 && coreMatched >= 2))
+                    : score >= 0.34;
+                return { hit, score: isLiveWeb ? Math.max(score, coreMatched / Math.max(1, coreTerms.length)) : score, keep };
             })
-            .filter(item => item.score >= 0.34)
+            .filter(item => item.keep)
             .sort((a, b) => b.score - a.score)
             .map(item => item.hit);
     }
 
     async _webResults(query) {
-        const response = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
-            signal: AbortSignal.timeout(12_000),
-            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' }
-        });
-        if (!response.ok) return [];
-        const html = await response.text();
-        const decode = text => String(text || '')
-            .replace(/<[^>]+>/g, '')
-            .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-        const snippets = [...html.matchAll(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g)].map(match => clean(decode(match[1]), 280));
+        const core = questionTokens(query, 3);
+        const concise = core.slice(0, 3).join(' ') || clean(query, 80);
+        const broad = core.slice(0, 2).join(' ');
         const hits = [];
-        for (const [index, match] of [...html.matchAll(/class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)].entries()) {
-            let url = decode(match[1]);
-            const redirect = url.match(/[?&]uddg=([^&]+)/);
-            if (redirect) url = decodeURIComponent(redirect[1]);
-            if (url.startsWith('//')) url = `https:${url}`;
-            if (!/^https?:\/\//.test(url) || /duckduckgo\.com\/y\.js|\.pdf($|\?)/i.test(url)) continue;
-            hits.push({ title: clean(decode(match[2]), 200), url, snippet: snippets[index] || '', from: 'web' });
-            if (hits.length >= 6) break;
+        const seen = new Set();
+        const addHit = hit => {
+            let url = String(hit?.url || '').replace(/[\].,;]+$/, '');
+            while (url.endsWith(')') && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) url = url.slice(0, -1);
+            if (!/^https?:\/\//.test(url) || /\.pdf($|\?)/i.test(url) || seen.has(url)) return;
+            seen.add(url);
+            hits.push({ ...hit, url, from: 'web' });
+        };
+
+        const fetchWiki = async (q = concise) => {
+            const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(q)}&srlimit=4&format=json`;
+            const res = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { 'User-Agent': 'SOMA/1.0 (curiosity reader)' } });
+            if (!res.ok) return [];
+            const data = await res.json();
+            return (data?.query?.search || []).map(item => ({
+                title: clean(item.title, 200),
+                url: `https://en.wikipedia.org/wiki/${encodeURIComponent(String(item.title || '').replace(/ /g, '_'))}`,
+                snippet: clean(String(item.snippet || '').replace(/<[^>]+>/g, ''), 280),
+                via: 'wikipedia'
+            }));
+        };
+
+        const fetchHN = async (q = concise) => {
+            const url = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(q)}&tags=story&hitsPerPage=4`;
+            const res = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { 'User-Agent': 'SOMA/1.0 (curiosity reader)' } });
+            if (!res.ok) return [];
+            const data = await res.json();
+            return (data?.hits || []).filter(item => /^https?:\/\//.test(String(item.url || ''))).map(item => ({
+                title: clean(item.title, 200),
+                url: item.url,
+                snippet: clean(item.story_text || item.title, 280),
+                via: 'hn_algolia'
+            }));
+        };
+
+        const fetchArxiv = async () => {
+            const url = `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(concise)}&start=0&max_results=3`;
+            const res = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { 'User-Agent': 'SOMA/1.0 (curiosity reader)' } });
+            if (!res.ok) return [];
+            const xml = await res.text();
+            const parsed = [];
+            for (const match of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+                const entry = match[1];
+                const rawUrl = entry.match(/<id>([\s\S]*?)<\/id>/)?.[1]?.trim();
+                const title = entry.match(/<title>([\s\S]*?)<\/title>/)?.[1];
+                const summary = entry.match(/<summary>([\s\S]*?)<\/summary>/)?.[1];
+                if (!rawUrl || !title || !summary) continue;
+                parsed.push({
+                    title: clean(title, 200),
+                    url: rawUrl.replace(/^http:/i, 'https:'),
+                    snippet: clean(summary, 280),
+                    content: clean(summary, 2500),
+                    via: 'arxiv'
+                });
+            }
+            return parsed;
+        };
+
+        const fetchDdg = async () => {
+            const response = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
+                signal: AbortSignal.timeout(8000),
+                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' }
+            });
+            // Skip HTTP 202 anti-bot challenges or non-200 responses
+            if (response.status !== 200) return [];
+            const html = await response.text();
+            const decode = text => String(text || '')
+                .replace(/<[^>]+>/g, '')
+                .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+            const snippets = [...html.matchAll(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g)].map(match => clean(decode(match[1]), 280));
+            const out = [];
+            for (const [index, match] of [...html.matchAll(/class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)].entries()) {
+                let url = decode(match[1]);
+                const redirect = url.match(/[?&]uddg=([^&]+)/);
+                if (redirect) url = decodeURIComponent(redirect[1]);
+                if (url.startsWith('//')) url = `https:${url}`;
+                if (!/^https?:\/\//.test(url) || /duckduckgo\.com\/y\.js|\.pdf($|\?)/i.test(url)) continue;
+                out.push({ title: clean(decode(match[2]), 200), url, snippet: snippets[index] || '', via: 'duckduckgo' });
+                if (out.length >= 6) break;
+            }
+            return out;
+        };
+
+        const settled = await Promise.allSettled([fetchWiki(), fetchHN(), fetchArxiv(), fetchDdg()]);
+        for (const outcome of settled) {
+            if (outcome.status === 'fulfilled' && Array.isArray(outcome.value)) {
+                for (const item of outcome.value) {
+                    if (hits.length >= 8) break;
+                    addHit(item);
+                }
+            }
+        }
+        if (hits.length === 0 && broad && broad !== concise) {
+            const fallback = await Promise.allSettled([fetchWiki(broad), fetchHN(broad)]);
+            for (const outcome of fallback) {
+                if (outcome.status === 'fulfilled' && Array.isArray(outcome.value)) {
+                    for (const item of outcome.value) {
+                        if (hits.length >= 6) break;
+                        addHit(item);
+                    }
+                }
+            }
         }
         return hits;
     }
@@ -876,11 +1092,12 @@ Return ONLY JSON:
     async _read(hit) {
         if (hit.from === 'aperture' && String(hit.content || '').length >= 300) return clean(hit.content, 3500);
         if (process.env.SOMA_LOCAL_ONLY === 'true' || this._networkAllowed === false) return '';
+        if (hit.via === 'arxiv' && String(hit.content || '').length >= 300) return clean(hit.content, 3500);
 
         const wiki = String(hit.url).match(/^https?:\/\/en\.wikipedia\.org\/wiki\/([^#?]+)/);
         if (wiki) {
             try {
-                const api = `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&format=json&titles=${wiki[1]}`;
+                const api = `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1&format=json&titles=${wiki[1]}`;
                 const response = await fetch(api, { signal: AbortSignal.timeout(10_000), headers: { 'User-Agent': 'SOMA/1.0 (curiosity reader)' } });
                 const data = await response.json();
                 const page = Object.values(data?.query?.pages || {})[0];
@@ -889,10 +1106,32 @@ Return ONLY JSON:
         }
 
         const registry = this.system?.toolRegistry;
-        if (!registry?.execute) return '';
-        const text = await withTimeout(registry.execute('fetch_url', { url: hit.url }), 15_000).catch(() => '');
-        if (!text || /^(HTTP \d+|Error fetching|Local-only)/.test(text)) return '';
-        return clean(text, 3500);
+        if (registry?.execute) {
+            const text = await withTimeout(registry.execute('fetch_url', { url: hit.url }), 15_000).catch(() => '');
+            if (text && !/^(HTTP \d+|Error fetching|Local-only)/.test(text)) {
+                return clean(text, 3500);
+            }
+        }
+        try {
+            const response = await fetch(String(hit.url), {
+                signal: AbortSignal.timeout(10_000),
+                headers: { 'User-Agent': 'SOMA/1.0 (curiosity reader)', Accept: 'text/html,text/plain,*/*' }
+            });
+            if (!response.ok) return '';
+            const ct = response.headers.get('content-type') || '';
+            if (!/text|html|json|xml/i.test(ct) && ct) return '';
+            let raw = await response.text();
+            if (ct.includes('html') || /^\s*</.test(raw)) {
+                raw = raw
+                    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, ' ')
+                    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ')
+                    .replace(/<[^>]+>/g, ' ');
+            }
+            const cleaned = clean(raw, 3500);
+            return cleaned.length >= 300 ? cleaned : '';
+        } catch {
+            return '';
+        }
     }
 
     async _aperture(route, { method = 'GET', body = null, timeoutMs = 15_000 } = {}) {
@@ -966,15 +1205,124 @@ Return ONLY JSON:
         } catch { /* non-critical */ }
     }
 
+    evaluateBeliefRelation(statementA = '', statementB = '') {
+        const a = String(statementA).toLowerCase();
+        const b = String(statementB).toLowerCase();
+        const overlap = tokenJaccard(a, b);
+        const wordsA = a.replace(/[^a-z0-9\s'-]/g, ' ').split(/\s+/).filter(Boolean);
+        const wordsB = b.replace(/[^a-z0-9\s'-]/g, ' ').split(/\s+/).filter(Boolean);
+        const setA = new Set(wordsA);
+        const setB = new Set(wordsB);
+        const diffA = wordsA.filter(w => !setB.has(w)).join(' ');
+        const diffB = wordsB.filter(w => !setA.has(w)).join(' ');
+
+        const negPattern = /\b(?:not|never|no|false|myth|unlikely|cannot|can't|doesn't|does not|fails? to|refuted|disproved|without|lacks?)\b/i;
+        if (negPattern.test(a) !== negPattern.test(b) || (diffA && diffB && negPattern.test(diffA) !== negPattern.test(diffB))) {
+            return { relation: 'contradicts', reason: 'negation_polarity_inversion', overlap };
+        }
+        const antonymAxes = [
+            [/\b(?:increase[sd]?|increasing|rise[sd]?|rising|grow[sn]?|growing|accelerate[sd]?|accelerating|speed[s]?|boost[sd]?|higher|faster|expand[sd]?)\b/i,
+             /\b(?:decrease[sd]?|decreasing|fall[sn]?|falling|shrink[sn]?|shrinking|decelerate[sd]?|decelerating|slow[sd]?|slowing|reduce[sd]?|reducing|lower|slower|contract[sd]?)\b/i],
+            [/\b(?:improve[sd]?|improving|strengthen[sd]?|stabilize[sd]?|fix(?:ed|es)?|pass(?:ed|es)?|succeed[sd]?|working|healthy|reliable)\b/i,
+             /\b(?:degrade[sd]?|degrading|weaken[sd]?|destabilize[sd]?|break[s]?|broken|fail[sd]?|failing|unhealthy|unreliable|flaky)\b/i],
+            [/\b(?:profitable|profit[s]?|gain[s]?|positive|bullish|outperform[sd]?)\b/i,
+             /\b(?:unprofitable|loss(?:es)?|negative|bearish|underperform[sd]?)\b/i],
+            [/\b(?:safe|secure|valid|accurate|grounded|verified|true)\b/i,
+             /\b(?:unsafe|insecure|invalid|inaccurate|ungrounded|hallucinated|false|fabricated)\b/i],
+            [/\b(?:enable[sd]?|allow[sd]?|connect(?:ed|s)?|active|online)\b/i,
+             /\b(?:disable[sd]?|block[sd]?|disconnect(?:ed|s)?|inactive|offline|dead)\b/i]
+        ];
+        const cmpA = diffA || a;
+        const cmpB = diffB || b;
+        for (const [posRx, negRx] of antonymAxes) {
+            const aPos = posRx.test(cmpA) && !negRx.test(cmpA);
+            const aNeg = negRx.test(cmpA) && !posRx.test(cmpA);
+            const bPos = posRx.test(cmpB) && !negRx.test(cmpB);
+            const bNeg = negRx.test(cmpB) && !posRx.test(cmpB);
+            if ((aPos && bNeg) || (aNeg && bPos)) {
+                return { relation: 'contradicts', reason: 'semantic_antonym_inversion', overlap };
+            }
+        }
+        const numsA = (a.match(/\b\d+(?:\.\d+)?%?\b/g) || []).map(v => parseFloat(v)).filter(Number.isFinite);
+        const numsB = (b.match(/\b\d+(?:\.\d+)?%?\b/g) || []).map(v => parseFloat(v)).filter(Number.isFinite);
+        if (numsA.length === 1 && numsB.length === 1 && overlap >= 0.35) {
+            const maxVal = Math.max(Math.abs(numsA[0]), Math.abs(numsB[0]), 1);
+            if (Math.abs(numsA[0] - numsB[0]) / maxVal > 0.35) {
+                return { relation: 'contradicts', reason: 'numeric_divergence', overlap };
+            }
+        }
+        return { relation: overlap >= 0.35 ? 'supports' : 'unrelated', reason: 'lexical_alignment', overlap };
+    }
+
+    async adjudicateBeliefWithBrain(priorBelief, newStatement, evidence = []) {
+        if (!priorBelief || priorBelief.status === 'falsified') return null;
+        const prompt = `Compare these two statements held by SOMA:
+Prior belief: "${priorBelief.statement}"
+New finding: "${newStatement}"
+
+Does the new finding SUPPORT, CONTRADICT, or is it UNRELATED to the prior belief?
+Return ONLY JSON: {"relation":"supports|contradicts|unrelated","reason":"one concise sentence"}`;
+        const verdict = await this._think(prompt, 'belief_nli');
+        const rel = String(verdict?.relation || '').toLowerCase();
+        if (rel === 'contradicts') {
+            return this.calibrateBelief({ id: priorBelief.id, supports: false, evidence, reason: verdict?.reason || `Contradicted by: ${newStatement}` });
+        }
+        if (rel === 'supports') {
+            return this.calibrateBelief({ id: priorBelief.id, supports: true, evidence, reason: verdict?.reason || `Corroborated by: ${newStatement}` });
+        }
+        return null;
+    }
+
+    calibrateFromExecutionOutcome({ goal = {}, passed = false, summary = '', evidence = null } = {}) {
+        const goalText = `${goal.title || ''} ${goal.description || ''} ${summary || ''}`;
+        const suspectedFile = String(goal.metadata?.suspectedFile || '').replace(/\\/g, '/');
+        const anomalyKey = goal.metadata?.anomalyKey || null;
+        const calibrated = [];
+        for (const belief of this.state.beliefs) {
+            if (belief.status === 'falsified') continue;
+            const fileMatch = suspectedFile && (
+                belief.statement.includes(suspectedFile) ||
+                (Array.isArray(belief.evidence) && belief.evidence.some(e => String(e).includes(suspectedFile)))
+            );
+            const anomalyMatch = anomalyKey && belief.limitKey && belief.limitKey.includes(anomalyKey);
+            const overlap = tokenJaccard(belief.statement, goalText);
+            if (fileMatch || anomalyMatch || overlap >= 0.28) {
+                const updated = this.calibrateBelief({
+                    id: belief.id,
+                    supports: Boolean(passed),
+                    evidence: [summary || `Goal "${goal.title}" verification ${passed ? 'passed' : 'failed'}`].filter(Boolean),
+                    reason: `Empirical execution of "${clean(goal.title || 'goal', 100)}" ${passed ? 'verified' : 'refuted'} belief`
+                });
+                if (updated) calibrated.push(updated);
+            }
+        }
+        return calibrated;
+    }
+
     _addBelief({ statement, about = 'world', kind = null, confidence = 0.5, evidence = [], threadId = null, limitKey = null } = {}) {
         const text = noDashes(clean(statement, 300));
         if (text.length < 12) return null;
         const fp = fingerprint(text);
         const existing = this.state.beliefs.find(belief => belief.fp === fp);
         if (existing) {
-            existing.confidence = clamp(Math.max(existing.confidence, confidence));
+            existing.confirmations = Number(existing.confirmations || 0) + 1;
+            existing.confidence = clamp(existing.confidence + 0.08 * (1 - existing.confidence));
+            existing.status = existing.confirmations >= 2 ? 'verified' : (existing.status || 'active');
             existing.reaffirmedAt = this.now();
             return existing;
+        }
+        for (const prior of this.state.beliefs) {
+            if (prior.status === 'falsified' || prior.about !== about) continue;
+            const evalResult = this.evaluateBeliefRelation(prior.statement, text);
+            if ((threadId && prior.threadId === threadId) || evalResult.overlap >= 0.28) {
+                if (evalResult.relation === 'contradicts') {
+                    this.calibrateBelief({ id: prior.id, supports: false, evidence, reason: `Contradicted (${evalResult.reason}): ${text}` });
+                } else if (evalResult.relation === 'supports') {
+                    this.calibrateBelief({ id: prior.id, supports: true, evidence, reason: `Corroborated by: ${text}` });
+                } else if (evalResult.overlap >= 0.25 && this.system?.quadBrain) {
+                    this.adjudicateBeliefWithBrain(prior, text, evidence).catch(() => {});
+                }
+            }
         }
         const belief = {
             id: shortId(),
@@ -982,6 +1330,9 @@ Return ONLY JSON:
             statement: text,
             about,
             kind,
+            status: 'active',
+            confirmations: 0,
+            contradictions: 0,
             confidence: clamp(confidence),
             evidence: (Array.isArray(evidence) ? evidence : [evidence]).map(item => clean(item, 240)).filter(Boolean).slice(0, 5),
             threadId,
@@ -997,6 +1348,55 @@ Return ONLY JSON:
             type: 'opinion', topic: about, importance: 0.75, source: 'CuriosityMind', evidence: belief.evidence
         })?.catch?.(() => {});
         return belief;
+    }
+
+    calibrateBelief({ id = null, statement = null, supports = true, evidence = [], delta = null, reason = '' } = {}) {
+        const target = this.state.beliefs.find(b => (id && b.id === id) || (statement && (b.fp === fingerprint(statement) || tokenJaccard(b.statement, statement) >= 0.45)));
+        if (!target) return null;
+        const now = this.now();
+        const step = (delta !== null && Number.isFinite(Number(delta))) ? Math.abs(Number(delta)) : (supports ? 0.12 : 0.22);
+        const newEvidence = (Array.isArray(evidence) ? evidence : [evidence]).map(item => clean(item, 240)).filter(Boolean);
+        if (newEvidence.length) {
+            target.evidence = [...new Set([...(target.evidence || []), ...newEvidence])].slice(0, 8);
+        }
+        if (supports) {
+            target.confirmations = Number(target.confirmations || 0) + 1;
+            target.confidence = clamp(target.confidence + step * (1 - target.confidence));
+            if (target.confirmations >= 2 && target.confidence >= 0.65) target.status = 'verified';
+            target.reaffirmedAt = now;
+        } else {
+            target.contradictions = Number(target.contradictions || 0) + 1;
+            target.confidence = clamp(target.confidence - step);
+            target.lastChallengedAt = now;
+            if (target.confidence <= 0.30 || target.contradictions >= 2) {
+                target.status = 'falsified';
+                target.falsifiedAt = now;
+                target.falsifiedReason = clean(reason, 240) || 'Contradicted by measured evidence';
+                this.state.stats.beliefsFalsified = Number(this.state.stats.beliefsFalsified || 0) + 1;
+                this._journal({ type: 'belief_falsified', beliefId: target.id, statement: target.statement, reason: target.falsifiedReason, confidence: target.confidence });
+            }
+        }
+        this._saveSoon();
+        return target;
+    }
+
+    getCalibrationSummary() {
+        const beliefs = Array.isArray(this.state.beliefs) ? this.state.beliefs : [];
+        const verified = beliefs.filter(b => b.status === 'verified').length;
+        const falsified = beliefs.filter(b => b.status === 'falsified').length;
+        const active = beliefs.length - verified - falsified;
+        const tested = verified + falsified;
+        const avgConfidence = beliefs.length
+            ? Number((beliefs.reduce((sum, b) => sum + Number(b.confidence || 0.5), 0) / beliefs.length).toFixed(3))
+            : 0;
+        return {
+            totalBeliefs: beliefs.length,
+            active,
+            verified,
+            falsified,
+            testedRatio: beliefs.length ? Number((tested / beliefs.length).toFixed(3)) : 0,
+            avgConfidence
+        };
     }
 
     // ── Looking inward ────────────────────────────────────────────────────
@@ -1173,7 +1573,7 @@ Return ONLY JSON:
 
     _stackRefs(text) {
         const refs = [];
-        // Stack frames look like "at fn (C:\Users\YOUR_USER\The Stack\SOMA\x.js:12:3)" or "at C:\...\x.js:12:3";
+        // Stack frames look like "at fn (C:\Users\...\The Stack\SOMA\x.js:12:3)" or "at C:\...\x.js:12:3";
         // SOMA's own path contains a space, so match up to the extension rather than to whitespace.
         const pattern = /(?:\(|\bat\s+)(?:file:\/\/\/)?([A-Za-z]:[\\/][^()\n]+?\.(?:c?js|mjs)):(\d+)/g;
         let match;
@@ -1428,12 +1828,23 @@ Return ONLY JSON:
             this.state.budget.proposals++;
             this.state.stats.repairsProposed++;
         }
+        safe(() => this.system?.selfEvolutionDirector?.recordSelfInquiryDiagnostic?.({
+            anomalyKey: anomaly.key,
+            question: anomaly.question,
+            explanation,
+            file,
+            line,
+            suggestedFix: thought.suggestedFix ? clean(thought.suggestedFix, 400) : null,
+            confidence: clamp(thought.confidence ?? 0.6),
+            proposalId: submitted?.proposalId || null,
+            at: this.now()
+        }));
         return submitted;
     }
 
     // ── Reaching out to Owner ─────────────────────────────────────────────
 
-    noteOwnerContact({ channel = 'chat', text = '' } = {}) {
+    noteBarryContact({ channel = 'chat', text = '' } = {}) {
         const now = this.now();
         const owner = this.state.owner;
         owner.lastContactAt = now;
@@ -1448,7 +1859,7 @@ Return ONLY JSON:
             outstanding.repliedAt = now;
             owner.replies++;
             owner.shareThreshold = clamp(owner.shareThreshold - 0.03, 0.55, 0.95);
-            this._journal({ type: 'owner_replied', kind: outstanding.kind, afterMinutes: Math.round((now - outstanding.at) / MIN) });
+            this._journal({ type: 'barry_replied', kind: outstanding.kind, afterMinutes: Math.round((now - outstanding.at) / MIN) });
         }
         this.state.drives.social = 0;
         this._saveSoon();
@@ -1461,7 +1872,7 @@ Return ONLY JSON:
             message.ignored = true;
             owner.ignored++;
             owner.shareThreshold = clamp(owner.shareThreshold + 0.05, 0.55, 0.95);
-            this._journal({ type: 'owner_did_not_reply', kind: message.kind, newThreshold: owner.shareThreshold });
+            this._journal({ type: 'barry_did_not_reply', kind: message.kind, newThreshold: owner.shareThreshold });
         }
     }
 
@@ -1506,19 +1917,26 @@ Return ONLY JSON:
         let evidence;
         if (share) {
             kind = 'curiosity_share';
-            message = `${share.line}\n${share.sources[0] || ''}`.trim();
+            const cleanedShareLine = sanitizeOutgoingShare(share.line);
+            if (!cleanedShareLine || /\b(?:presents both opportunities and challenges|requires? strategic support|creating new challenges for|more analysis needed)\b/i.test(cleanedShareLine)) {
+                return this._suppressed('low_signal_summary_share', cleanedShareLine);
+            }
+            message = cleanedShareLine;
             evidence = { sources: share.sources, question: share.question };
         } else if (hoursSince >= 18) {
             kind = 'social_checkin';
-            const facts = await this._ownerFacts(now);
+            const facts = await this._barryFacts(now);
             message = await this._composeCheckIn(facts);
             evidence = { facts };
         } else {
             this.state.drives.social = clamp(this.state.drives.social - 0.2);
             return { skipped: 'nothing_worth_saying_yet' };
         }
-        message = noDashes(String(message || '').trim().replace(/^["']|["']$/g, ''));
+        message = noDashes(sanitizeOutgoingShare(message));
         if (message.length < 12) return this._suppressed('could_not_compose');
+        if (/\b(?:what['’]?s been cooking|cooking in your mind|simmering in that head|next spark of curiosity|warming up the gears|machinery['’]?s?\s+(?:hum|idling|revving)|overcast out here|bake a cake without a recipe|fun to play along)\b/i.test(message)) {
+            return this._suppressed('generic_checkin_cliche', message);
+        }
 
         const result = await presence.curiosityMessage({
             message, kind, evidence, source: 'curiosity_mind', maxPerDay: this.limits.messagesPerDay
@@ -1546,7 +1964,7 @@ Return ONLY JSON:
         return { delivered: true, kind, text: message };
     }
 
-    async _ownerFacts(now) {
+    async _barryFacts(now) {
         const owner = this.state.owner;
         const commits = await new Promise(resolve => {
             execFile('git', ['log', '--since=48.hours', '--format=%s', '-n', '6'], { cwd: ROOT, timeout: 5000, windowsHide: true },
@@ -1579,7 +1997,7 @@ Real facts you may use (do not invent anything else):
 - Recent commits in your repository (last 48h): ${facts.recentCommits.length ? facts.recentCommits.join('; ') : 'none'}
 - Something you've been wondering about: ${facts.somethingIveBeenWonderingAbout || 'nothing in particular'}
 
-Write a short message to him (1-3 sentences). Warm, curious and natural, like someone who actually wonders. Ask him something real. Never claim you did, fixed, changed, built, tested, or are working on anything. No emojis, no em-dashes, no "Hey Owner!" boilerplate.
+Write a short message to him (1-3 sentences). Warm, curious and direct, like someone who actually wonders. Ask him something specific and real rather than generic check-in fluff. Never claim you did, fixed, changed, built, tested, or are working on anything. Plain text only (no routine emojis, no wrapper quotes, no em-dashes, no "Hey Owner!" boilerplate).
 Return only the message.`;
         return this._think(prompt, 'check_in', { json: false });
     }
@@ -1635,14 +2053,17 @@ Return only the message.`;
     _rollBudget(now) {
         const day = new Date(now).toDateString();
         if (this.state.budget.day === day) return;
-        this.state.budget = { day, explorations: 0, selfInquiries: 0, proposals: 0, messages: 0 };
+        this.state.budget = { day, explorations: 0, selfInquiries: 0, proposals: 0, messages: 0, arbiterReviews: 0 };
     }
 
     _journal(entry) {
         try {
             fs.mkdirSync(path.dirname(this.paths.journal), { recursive: true });
             fs.appendFileSync(this.paths.journal, `${JSON.stringify({ at: this.now(), ...entry })}\n`, 'utf8');
-        } catch { /* non-critical */ }
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     readJournal(limit = 30) {
@@ -1679,8 +2100,10 @@ Return only the message.`;
             const temporary = `${this.paths.state}.${process.pid}.tmp`;
             fs.writeFileSync(temporary, JSON.stringify(this.state, null, 2), 'utf8');
             fs.renameSync(temporary, this.paths.state);
+            return true;
         } catch (err) {
             console.warn(`[CuriosityMind] save failed: ${err.message}`);
+            return false;
         }
     }
 
@@ -1692,6 +2115,48 @@ Return only the message.`;
             .sort((a, b) => b.score - a.score)
             .slice(0, count)
             .map(item => item.thread.question);
+    }
+
+    choosePublicLookup() {
+        const now = this.now();
+        const pick = this.state.threads.map(thread => ({thread,query:publicThreadQuery(thread),score:this._scoreThread(thread,now)}))
+            .filter(item => item.query && item.score > 0).sort((a,b) => b.score - a.score)[0];
+        if (!pick) return null;
+        const parent = this.state.threads.find(t => t.id === pick.thread.parentId && publicThreadQuery(t));
+        return {threadId:pick.thread.id, topic:pick.thread.question, query:pick.query,
+            why:parent ? 'It grew out of my earlier question: ' + parent.question : pick.thread.visits ? "I've looked at this before, but the question is still open." : "It's one of my open questions that I haven't explored yet."};
+    }
+
+    recordPublicLookup(goal, result) {
+        const ref = goal.metadata?.curiosityThread;
+        const thread = this.state.threads.find(t => t.id === ref?.threadId);
+        if (!thread || thread.question !== ref.topic || publicThreadQuery(thread) !== ref.query ||
+            (thread.publicLookups || []).some(item => item.jobId === goal.id)) return;
+        const item = {at:this.now(), jobId:goal.id, outcome:'no_supported_finding'};
+        if (result.state === 'completed' && result.verification?.passed && result.verification.receiptId) {
+            const terms = ref.query.split(' ');
+            const observation = result.observations?.find(o => o.goalId === goal.id && o.tool === 'record_observation' &&
+                o.outcome?.ok && o.result?.receiptId === result.verification.receiptId);
+            const sentence = String(observation?.args?.sourcePassage || '').trim();
+            const n = sentence.split(/\s+/).length;
+            for (const cited of result.evidence || []) {
+                const read = result.observations?.find(o => o.goalId === goal.id && o.receiptId === cited.receiptId &&
+                    o.outcome?.ok && o.result?.evidenceType === 'web_content');
+                const page = read?.result;
+                if (!page?.contentHash || crypto.createHash('sha256').update(page.content || '').digest('hex') !== page.contentHash) continue;
+                if (n < 6 || n > 24 || sentence.length > 280 || !page.content.includes(sentence) ||
+                    terms.filter(term => sentence.toLowerCase().split(/[^a-z]+/).includes(term)).length < 2) continue;
+                Object.assign(item,{outcome:'source_lead',passage:sentence,url:page.url,contentHash:page.contentHash,
+                    readReceipt:read.receiptId,completionReceipt:result.verification.receiptId});
+                break;
+            }
+        }
+        thread.publicLookups = [item,...(thread.publicLookups || [])].slice(0,16);
+        thread.visits++; thread.lastVisitedAt=item.at;
+        this._recordDomainExplored(thread.domain);
+        if (!this._save()) return {outcome:'not_persisted'};
+        this._journal({type:'delegated_public_lookup',threadId:thread.id,...item});
+        return item;
     }
 
     getStatus() {
@@ -1715,10 +2180,11 @@ Return only the message.`;
                 .slice(0, 12)
                 .map(({ thread, score }) => ({
                     id: thread.id, question: thread.question, why: thread.why, domain: thread.domain || 'epistemology_philosophy', origin: thread.origin, depth: thread.depth,
-                    score: Number(score.toFixed(2)), visits: thread.visits, relatesToOwner: thread.relatesToOwner,
+                    score: Number(score.toFixed(2)), visits: thread.visits, relatesToBarry: thread.relatesToBarry,
                     lastLearned: thread.notes[0]?.learned || null, sources: thread.notes[0]?.sources || []
                 })),
-            beliefs: this.state.beliefs.slice(0, 15).map(({ fp, ...belief }) => belief),
+            beliefs: this.state.beliefs.filter(b => b.status !== 'falsified').slice(0, 15).map(({ fp, ...belief }) => belief),
+            calibration: this.getCalibrationSummary(),
             pendingWhys: this.state.introspection.followUps.map(item => item.question),
             pendingShare: this._freshShare(now),
             owner: {

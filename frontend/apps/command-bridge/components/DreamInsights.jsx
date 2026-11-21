@@ -93,9 +93,20 @@ const DreamInsights = ({ isConnected }) => {
       {/* Background Ambience */}
       <div className="absolute top-0 right-0 w-32 h-32 bg-violet-500/5 rounded-full blur-3xl pointer-events-none" />
       
-      <h3 className="text-zinc-100 font-semibold text-sm mb-3 flex items-center relative z-10">
-        <Moon className="w-4 h-4 mr-2 text-violet-400" /> Dream Journal
-      </h3>
+      <div className="flex items-center justify-between mb-3 relative z-10">
+        <h3 className="text-zinc-100 font-semibold text-sm flex items-center">
+          <Moon className="w-4 h-4 mr-2 text-violet-400" /> Dream Journal
+        </h3>
+        <a
+          href="/api/soma/dreams/view"
+          target="_blank"
+          rel="noreferrer"
+          className="text-[11px] text-violet-400 hover:text-violet-200 underline font-mono flex items-center transition-colors"
+          title="Open complete rendered dream journal"
+        >
+          View Full Journal &rarr;
+        </a>
+      </div>
 
       <div className="flex-1 overflow-y-auto custom-scrollbar space-y-3 relative z-10">
         {/* Narrative Section */}

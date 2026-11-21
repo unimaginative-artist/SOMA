@@ -20,6 +20,13 @@ let brain = null;
 let initError = null;
 const activeRequests = new Map();
 
+async function reconcileIdleInference() {
+    const { releaseIdleStandardModelLease } = await import('../../core/LargeModelResourceGate.js');
+    const { default: scheduler } = await import('../core/InferenceScheduler.js');
+    return releaseIdleStandardModelLease({ isIdle: () => activeRequests.size === 0 &&
+        Object.values(scheduler.getStatus().resources).every(state => state.active.length === 0 && state.queued.length === 0) });
+}
+
 // ── Initialize QuadBrain in this worker ──────────────────────
 async function initialize() {
     try {
@@ -37,7 +44,7 @@ async function initialize() {
         // process.env is inherited from parent (GOOGLE_AI_KEY, etc.)
         // Create a proxy ToolRegistry that sends messages back to the main thread
         const toolProxy = {
-            execute: (tool, args) => {
+            execute: (tool, args, provenance = {}) => {
                 const scope = requestScope.getStore();
                 if (!scope || scope.publicContextOnly) return Promise.reject(new Error('Public chat cannot execute tools'));
                 return new Promise((resolve, reject) => {
@@ -52,7 +59,8 @@ async function initialize() {
                     };
                     
                     parentPort.on('message', handler);
-                    parentPort.postMessage({ type: 'execute_tool', callId, tool, args, requestId: scope.id });
+                    parentPort.postMessage({ type: 'execute_tool', callId, tool, args, requestId: scope.id,
+                        modelProvider: provenance.modelProvider, model: provenance.model });
                 });
             },
             getToolsManifest: () => workerData.toolsManifest || []
@@ -102,6 +110,7 @@ parentPort.on('message', async (msg) => {
                     parentPort.postMessage({ id, type: 'error', error: 'Brain not ready yet' });
                     return;
                 }
+                await reconcileIdleInference().catch(error => console.warn('[BrainWorker] Idle inference reconciliation failed:', error.message));
                 const controller = new AbortController();
                 activeRequests.set(id, controller);
                 const context = { ...(msg.context || {}), signal: controller.signal };
@@ -118,6 +127,8 @@ parentPort.on('message', async (msg) => {
                     parentPort.postMessage({ id, type: 'result', result });
                 } finally {
                     activeRequests.delete(id);
+                    await new Promise(resolve => setImmediate(resolve));
+                    await reconcileIdleInference().catch(error => console.warn('[BrainWorker] Idle inference reconciliation failed:', error.message));
                 }
                 break;
             }
@@ -132,7 +143,10 @@ parentPort.on('message', async (msg) => {
                 const result = brain
                     ? (typeof brain.getStatus === 'function' ? brain.getStatus() : { status: 'ready', name: 'SOMArbiterV3' })
                     : { status: 'initializing' };
-                parentPort.postMessage({ id, type: 'result', result });
+                const { default: scheduler } = await import('../core/InferenceScheduler.js');
+                parentPort.postMessage({ id, type: 'result', result: {
+                    ...result, activeRequests: activeRequests.size, inference: scheduler.getStatus()
+                } });
                 break;
             }
 

@@ -10,6 +10,8 @@
  *  - getLatestPrice() has the same protections as getBars()
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import alpacaService from './AlpacaService.js';
 import {
     assessDecisionDataFreshness,
@@ -611,10 +613,28 @@ class MarketDataService {
             pages.add(token);
             query.set('page_token', token);
         } while (pages.size < 4);
-        const candles = normalizeDecisionBars(rows.map(bar => ({
+        const liveBars = rows.map(bar => ({
             timestamp: bar.t, open: bar.o, high: bar.h, low: bar.l,
             close: bar.c, volume: bar.v, source: 'alpaca_crypto_us'
-        }))).slice(-requested);
+        }));
+        if (!liveBars.length) throw new Error('Alpaca returned no usable crypto candles');
+        let combined = liveBars;
+        if (liveBars.length < requested) {
+            try {
+                const canonicalSym = String(symbol).toUpperCase().replace('/', '-');
+                const canonicalTf = this._normalizeTimeframe(timeframe);
+                const cacheFile = path.join(process.cwd(), 'data', 'trading', 'historical-cache', `${canonicalSym}_${canonicalTf}.json`);
+                if (fs.existsSync(cacheFile)) {
+                    const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+                    const cachedBars = (Array.isArray(parsed) ? parsed : parsed?.bars || [])
+                        .filter(bar => bar?.source === 'alpaca_crypto_us' && !bar?.isMock);
+                    if (cachedBars.length > 0) {
+                        combined = [...cachedBars.slice(-requested), ...liveBars];
+                    }
+                }
+            } catch {}
+        }
+        const candles = normalizeDecisionBars(combined).slice(-requested);
         if (!candles.length) throw new Error('Alpaca returned no usable crypto candles');
         return candles;
     }

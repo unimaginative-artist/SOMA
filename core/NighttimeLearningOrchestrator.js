@@ -28,6 +28,7 @@ export class NighttimeLearningOrchestrator extends EventEmitter {
 
     this.name = config.name || 'NighttimeLearningOrchestrator';
     this.configPath = config.configPath || path.join(process.cwd(), 'config', 'nighttime-learning.json');
+    this.system = config.system || null;
 
     // References to arbiters (injected)
     this.timekeeper = null;
@@ -67,6 +68,7 @@ export class NighttimeLearningOrchestrator extends EventEmitter {
    * Initialize the orchestrator with arbiter references
    */
   async initialize(arbiters = {}) {
+    this.system = arbiters.system || this.system || arbiters;
     console.log(`[${this.name}] 🌙 Initializing Nighttime Learning System...`);
 
     // Inject arbiter references
@@ -437,7 +439,7 @@ export class NighttimeLearningOrchestrator extends EventEmitter {
    */
   async medicalMission(params = {}) {
     const biotech = this.system?.biotechArbiter || this.system?.biotech;
-    const discovery = this.system?.medicalDiscovery;
+    const discovery = this.system?.discoveryGradeMedical || this.system?.medicalDiscovery;
     
     if (!biotech && !discovery) {
       return { success: false, reason: 'Medical arbiters not available' };
@@ -455,19 +457,24 @@ export class NighttimeLearningOrchestrator extends EventEmitter {
         }
 
         // 2. Multi-Source Discovery (Discovery-Grade Fall-through)
+        let discoveryResult = null;
         if (discovery) {
-            const target = biotech?.getStatus().target || 'oncology breakthroughs';
-            
-            // 🔱 THE GLASSES OF SIGHT: Trigger autonomous deduction in addition to the targeted mission
-            discovery.runAutonomousDeduction(); 
-            
-            discovery.runDiscoveryMission(target); // Autonomous async
-            results.push(`Discovery-Grade Cortex running mission and autonomous deduction: ${target}`);
+            const target = params.topic || biotech?.getStatus?.().target || 'oncology breakthroughs';
+            if (typeof discovery.runDiscoveryMission === 'function') {
+                discoveryResult = await discovery.runDiscoveryMission({ entityA: target,
+                    comparisons: params.comparisons || params.stack || [] });
+            } else if (typeof discovery.conductResearch === 'function') {
+                discoveryResult = await discovery.conductResearch(target, params.stack || []);
+            } else {
+                return { success: false, reason: 'No compatible medical discovery method' };
+            }
+            results.push('Discovery runner settled; biological validation remains separate.');
         }
         
         return { 
-          success: true, 
-          status: 'mission_started',
+          success: discoveryResult?.success !== false,
+          status: discoveryResult?.success === false ? 'incomplete' : discovery ? 'research_runner_settled' : 'mission_started',
+          discoveryResult,
           actions: results
         };
     } catch (err) {

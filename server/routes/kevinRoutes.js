@@ -1,11 +1,128 @@
 import express from 'express';
 import { requireEnterpriseAuth } from '../loaders/authMiddleware.js';
 import { createRequire } from 'module';
+import { randomUUID } from 'node:crypto';
+import { trustedLocalOperatorRequest } from '../../core/SecurityProfile.js';
 
 const require = createRequire(import.meta.url);
 const { KevinHtmlSanitizer } = require('../utils/KevinHtmlSanitizer.cjs');
+const { KevinSpywareScan } = require('../utils/KevinSpywareScan.cjs');
+const { KevinSecurityAudit } = require('../utils/KevinSecurityAudit.cjs');
+const { KevinDefender } = require('../utils/KevinDefender.cjs');
+const { KevinLogHunt } = require('../utils/KevinLogHunt.cjs');
+const { fileIntegrity } = require('../utils/KevinIntegrityBaseline.cjs');
 
 const router = express.Router();
+const hostTimeline = [];
+const remember = event => {
+    hostTimeline.unshift(event);
+    hostTimeline.length = Math.min(hostTimeline.length, 20);
+};
+const defender = new KevinDefender();
+const logHunt = new KevinLogHunt({ onFinished: run => remember({
+    id: run.id, source: 'hayabusa', at: run.finishedAt, status: run.result?.status || 'log_hunt_failed',
+    findings: run.result?.matches?.length ?? null, gaps: run.result?.coverage?.filter(check => check.status !== 'checked').length ?? null
+}) });
+const spywareScan = new KevinSpywareScan({ onFinished: scan => remember({
+    id: scan.id, source: 'zero_breach', at: scan.finishedAt, mode: scan.mode,
+    status: scan.result?.status || 'scan_unavailable', findings: scan.result?.findings ?? null,
+    gaps: scan.result?.gaps ?? null
+}) });
+const configurationAudit = new KevinSecurityAudit();
+
+export function allowKevinHostDiagnostic(req) {
+    if (!trustedLocalOperatorRequest(req)) return false;
+    const host = req.get('host');
+    if (!/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host || '')) return false;
+    const origin = req.get('origin');
+    const site = req.get('sec-fetch-site');
+    if (site && site !== 'same-origin') return false;
+    if (origin && origin !== `${req.socket.encrypted ? 'https' : 'http'}://${host}`) return false;
+    return req.method === 'GET' || Boolean(origin && req.is('application/json'));
+}
+
+const localDiagnostic = (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    if (!allowKevinHostDiagnostic(req)) return res.status(403).json({ error: 'Open Command Bridge on the SOMA host using localhost' });
+    next();
+};
+
+router.get('/security/integrity', localDiagnostic, (_req, res) => {
+    try { res.json(fileIntegrity.status()); }
+    catch { res.status(503).json({ error: 'File integrity history is unavailable; no reference was replaced' }); }
+});
+
+router.post('/security/integrity/compare', localDiagnostic, (req, res) => {
+    if (req.body?.consent !== true || Object.keys(req.body).some(key => key !== 'consent')) {
+        return res.status(400).json({ error: 'Explicit consent is required for the fixed file scope' });
+    }
+    try { res.json(fileIntegrity.compare()); }
+    catch { res.status(503).json({ error: 'File comparison is unavailable; no reference was replaced' }); }
+});
+
+router.post('/security/integrity/reference', localDiagnostic, (req, res) => {
+    const { consent, observationId, referenceId } = req.body || {};
+    if (consent !== true || typeof observationId !== 'string' || observationId.length > 100 ||
+        !(referenceId === null || typeof referenceId === 'string' && referenceId.length <= 100) ||
+        Object.keys(req.body).some(key => !['consent', 'observationId', 'referenceId'].includes(key))) {
+        return res.status(400).json({ error: 'Explicit reference consent and the displayed comparison identity are required' });
+    }
+    try { res.json(fileIntegrity.saveReference({ observationId, referenceId })); }
+    catch (error) { res.status(error.status || 503).json({ error: error.status === 409 ? error.message : 'Integrity history is unavailable; no reference was replaced' }); }
+});
+
+router.get('/security/spyware', localDiagnostic, async (_req, res) => {
+    res.json(await spywareScan.status());
+});
+
+router.post('/security/spyware', localDiagnostic, async (req, res) => {
+    const { consent, mode } = req.body || {};
+    if (consent !== true) return res.status(400).json({ error: 'Explicit scan consent is required' });
+    if (Object.keys(req.body).some(key => key !== 'consent' && key !== 'mode')) return res.status(400).json({ error: 'Only the predefined scan scope is accepted' });
+    if (defender.hasPending() || logHunt.current.state === 'running') return res.status(409).json({ error: 'Another security check is in progress' });
+    const result = await spywareScan.start(mode);
+    res.status(result.accepted ? 202 : result.reason === 'already_running' ? 409 : result.reason === 'invalid_mode' ? 400 : 503).json(result);
+});
+
+router.get('/security/configuration-audit', localDiagnostic, async (_req, res) => {
+    const { summary, coverage, findings, timestamp } = await configurationAudit.runAudit();
+    remember({ id: randomUUID(), source: 'kevin_audit', at: timestamp,
+        status: summary.status === 'incomplete' ? 'audit_incomplete' : summary.passed ? 'audit_no_issues' : 'audit_findings',
+        findings: summary.critical + summary.warnings, gaps: summary.gaps });
+    res.json({ summary, coverage, timestamp, findings: findings.map(({ severity, category, title, recommendation }) =>
+        ({ severity, category, title, recommendation })) });
+});
+
+router.get('/security/defender', localDiagnostic, async (_req, res) => {
+    const snapshot = await defender.status(hostTimeline);
+    res.json({ ...snapshot, canRequestScan: snapshot.canRequestScan && spywareScan.current.state !== 'running' && logHunt.current.state !== 'running' });
+});
+
+router.post('/security/defender/scan', localDiagnostic, async (req, res) => {
+    const { consent, mode } = req.body || {};
+    if (consent !== true) return res.status(400).json({ error: 'Explicit Defender scan consent is required' });
+    if (!['quick', 'full'].includes(mode) || Object.keys(req.body).some(key => key !== 'consent' && key !== 'mode')) {
+        return res.status(400).json({ error: 'Only Quick or Full Defender scans are accepted' });
+    }
+    const result = await defender.start(mode, () => spywareScan.current.state === 'running' || logHunt.current.state === 'running');
+    if (!result.accepted) return res.status(409).json({ error: 'Defender scan unavailable or another scan is in progress' });
+    res.status(202).json(result);
+});
+
+router.get('/security/log-hunt', localDiagnostic, async (_req, res) => {
+    res.json(await logHunt.status());
+});
+
+router.post('/security/log-hunt', localDiagnostic, async (req, res) => {
+    if (req.body?.consent !== true || Object.keys(req.body).some(key => key !== 'consent')) {
+        return res.status(400).json({ error: 'Explicit consent is required for the fixed log-hunt scope' });
+    }
+    if (spywareScan.current.state === 'running' || defender.hasPending()) return res.status(409).json({ error: 'Another security check is in progress' });
+    if (!(await logHunt.status()).ready) return res.status(503).json({ error: 'The pinned log-hunt provider is unavailable' });
+    if (spywareScan.current.state === 'running' || defender.hasPending()) return res.status(409).json({ error: 'Another security check is in progress' });
+    const result = await logHunt.start();
+    res.status(result.accepted ? 202 : 409).json(result);
+});
 
 // Middleware to get Kevin instance from the app or request
 const getKevin = (req) => {
@@ -161,8 +278,8 @@ router.get('/dependency-audit', async (req, res) => {
     await callKevin(req, res, 'getDependencyAuditStatus', [req.query.force === 'true'], 'dependency audit');
 });
 
-router.post('/local-watch/rebaseline', async (req, res) => {
-    await callKevin(req, res, 'resetFileBaseline', [], 'file baseline reset');
+router.post('/local-watch/rebaseline', localDiagnostic, (_req, res) => {
+    res.status(410).json({ error: 'Compare and explicitly save the observed reference in Host Security' });
 });
 
 router.post('/sanitize-email', (req, res) => {

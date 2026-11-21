@@ -10,6 +10,7 @@ import somaArtDirector from './SomaArtDirector.js';
 import creativeImageCouncil from './CreativeImageCouncil.js';
 import { Poseidon } from '../../core/Poseidon.js';
 import inferenceScheduler from '../core/InferenceScheduler.js';
+import { withStandardModelResources } from '../../core/LargeModelResourceGate.js';
 
 const execAsync = promisify(exec);
 const SOMA_DIR = path.join(process.cwd(), 'SOMA');
@@ -366,6 +367,8 @@ export class SomaImageGenerationEngine {
         const requireRealRenderer = options.requireRealRenderer === true;
         const endpoint = process.env.BONSAI_IMAGE_ENDPOINT || process.env.SOMA_IMAGE_ENDPOINT;
         const command = process.env.BONSAI_IMAGE_COMMAND || process.env.SOMA_IMAGE_COMMAND;
+        const backend = options.backend || process.env.BONSAI_IMAGE_BACKEND
+            || (endpoint && isLocalBonsaiEndpoint(endpoint) ? 'bonsai-ternary-gemlite' : undefined);
         let usedProvider = 'fallback-soma-card';
         let providerDetail = null;
 
@@ -379,24 +382,24 @@ export class SomaImageGenerationEngine {
                 source: 'bonsai-image-render',
                 traceId: options.traceId || null,
                 requestId: options.requestId || null,
-                model: options.backend || process.env.BONSAI_IMAGE_BACKEND || 'bonsai',
+                model: backend || 'bonsai',
                 endpoint,
                 timeoutMs: startupTimeoutMs + requestTimeoutMs + 5000,
                 preemptible: options.purpose !== 'discord',
-              }, admission => postToImageEndpoint(endpoint, {
+              }, admission => withStandardModelResources(() => postToImageEndpoint(endpoint, {
                   prompt,
                   width,
                   height,
                   steps: Number(options.steps || process.env.BONSAI_IMAGE_STEPS || 4),
                   seed: options.seed,
-                  backend: options.backend || process.env.BONSAI_IMAGE_BACKEND || undefined,
+                  backend,
                   outputPath,
                   purpose: options.purpose || 'social',
                 }, {
                   startupTimeoutMs,
                   requestTimeoutMs,
                   signal: admission.signal,
-                }));
+                }), { signal: admission.signal, timeoutMs: startupTimeoutMs + requestTimeoutMs + 5000 }));
               if (!response.ok) throw new Error(`Image endpoint failed: ${response.status} ${await response.text()}`);
               const contentType = response.headers.get('content-type') || '';
               if (contentType.startsWith('image/')) fs.writeFileSync(outputPath, Buffer.from(await response.arrayBuffer()));
@@ -414,7 +417,8 @@ export class SomaImageGenerationEngine {
                 .replaceAll('{prompt}', JSON.stringify(prompt))
                 .replaceAll('{output}', JSON.stringify(outputPath))
                 .replaceAll('{width}', String(width))
-                .replaceAll('{height}', String(height));
+                .replaceAll('{height}', String(height))
+                .replaceAll('{seed}', String(options.seed ?? ''));
             await inferenceScheduler.schedule({
                 resource: 'gpu:local-models',
                 priority: options.priority || (options.purpose === 'discord' ? 'human' : 'background'),
@@ -424,7 +428,7 @@ export class SomaImageGenerationEngine {
                 model: 'bonsai-command',
                 timeoutMs: Number(process.env.SOMA_IMAGE_TIMEOUT_MS || 180000),
                 preemptible: options.purpose !== 'discord',
-            }, admission => execAsync(rendered, {
+            }, admission => withStandardModelResources(() => execAsync(rendered, {
                     timeout: Number(process.env.SOMA_IMAGE_TIMEOUT_MS || 180000),
                     signal: admission.signal,
                     env: {
@@ -433,8 +437,9 @@ export class SomaImageGenerationEngine {
                         SOMA_IMAGE_OUTPUT: outputPath,
                         SOMA_IMAGE_WIDTH: String(width),
                         SOMA_IMAGE_HEIGHT: String(height),
+                        SOMA_IMAGE_SEED: String(options.seed ?? ''),
                     },
-                }));
+                }), { signal: admission.signal, timeoutMs: Number(process.env.SOMA_IMAGE_TIMEOUT_MS || 180000) }));
             if (!fs.existsSync(outputPath)) throw new Error(`Image command completed but did not create ${outputPath}`);
             usedProvider = command.toLowerCase().includes('bonsai') ? 'bonsai-command' : 'command';
             providerDetail = command;

@@ -569,6 +569,17 @@ class AlpacaService {
 
     try {
       console.log(`[Alpaca] Placing trailing stop: ${side.toUpperCase()} ${qty} ${symbol} trail=${trailPercent}%`);
+      await riskGateway.validateOrder({
+        symbol,
+        side,
+        qty,
+        type: 'trailing_stop',
+        broker: 'alpaca',
+        intent: 'exit',
+        isExit: true,
+        reduceOnly: true,
+        heldQty: qty
+      });
       const order = await this.client.createOrder({
         symbol: symbol.toUpperCase(),
         qty,

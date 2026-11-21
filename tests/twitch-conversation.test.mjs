@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TwitchConversation } from '../server/social/TwitchConversation.js';
 
-const context = { channel: 'owner', viewerId: '42', tenantId: 'owner:owner', botUsername: 'soma_ai' };
+const context = { channel: 'operator', viewerId: '42', tenantId: 'owner:operator', botUsername: 'soma_ai' };
 
 test('natural greetings, direct address, command, mention and native reply are recognized', () => {
     const chat = new TwitchConversation();
@@ -47,7 +47,7 @@ test('close, revoke, missing identity, and preview cannot retain a conversation'
     chat.delivered(closed, 'stop talking', 'ok');
     assert.equal(chat.sessions.size, 0);
     chat.delivered(chat.match('hey soma', context), 'hello', 'hi');
-    chat.clearChannel('owner');
+    chat.clearChannel('operator');
     assert.equal(chat.sessions.size, 0);
     chat.delivered(chat.match('hey soma', { ...context, viewerId: null }), 'hello', 'hi');
     assert.equal(chat.sessions.size, 0);

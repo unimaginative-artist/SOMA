@@ -126,10 +126,16 @@ function assessMissionValue(proposal = {}, history = []) {
   const changesCapability = deliverable.requiresCodeChange || /\b(capability|reliability|recovery|latency|accuracy|completion)\b/i.test(text);
   const producesOnlyProse = !deliverable.requiresCodeChange && /\b(report|paper|document|playbook|summary|reflection)\b/i.test(text);
   const theme = themeKey(proposal.title || proposal.description || '');
-  const comparable = (history || []).filter(item => item && item.id !== proposal.id && themeKey(item.title || item.description || '') === theme);
+  const seedArea = proposal.metadata?.purposefulSeed === true ? proposal.metadata?.selfImprovementArea : null;
+  const comparable = (history || []).filter(item => {
+    if (!item || item.id === proposal.id) return false;
+    if (seedArea && item.metadata?.selfImprovementArea) return item.metadata.selfImprovementArea === seedArea;
+    return themeKey(item.title || item.description || '') === theme;
+  });
   const completedSimilar = comparable.filter(item => ['completed', 'promoted'].includes(item.status)).length;
   const failedSimilar = comparable.filter(item => ['failed', 'rejected'].includes(item.status)).length;
-  const novelty = Math.max(0, 1 - Math.min(1, completedSimilar * 0.55 + failedSimilar * 0.2));
+  const rawNovelty = Math.max(0, 1 - Math.min(1, completedSimilar * 0.55 + failedSimilar * 0.2));
+  const novelty = (seedArea && completedSimilar === 0) ? Math.max(0.35, rawNovelty) : rawNovelty;
   const measurableImpact = measurable ? 1 : 0.25;
   const capabilityGain = changesCapability ? 1 : 0.35;
   const ownerValue = ownerRequested ? 1 : (/\b(owner|owner|user|discord|studio|trading|goal completion)\b/i.test(text) ? 0.8 : 0.55);
@@ -443,7 +449,8 @@ class AutonomousMissionDirector {
           || newPlan.domain !== next.capabilityDomain) return false;
       const contractFailure = !oldPlan.startedAt
         && /Research evaluator changed since baseline|isolation unavailable/i.test(String(receipt.result || receipt.error || ''));
-      const failedExperiment = Boolean(oldPlan.startedAt && receipt.stopReason === 'max_attempts_reached'
+      const failedExperiment = Boolean(oldPlan.startedAt
+        && ['max_attempts_reached', 'repeated_audit_rejection', 'research_experiment_rejected'].includes(receipt.stopReason)
         && ledger.outcomes?.some(item => item.planId === oldPlan.id
           && item.state === 'execution_failed' && item.decision === 'rejected'));
       if (!contractFailure && !failedExperiment) return false;
@@ -473,6 +480,8 @@ class AutonomousMissionDirector {
       // Successful measurements use the ordinary theme cooldown. They are
       // not failed approaches and must not trigger a month-long retry ban.
       if (goal.status === STATUS.COMPLETED) continue;
+      if (goal.status === STATUS.ABANDONED && /superseded_by_repaired_diagnosis_pipeline|operator|cancelled/i.test(String(goal.metadata?.lastTransition?.reason || ''))) continue;
+      if (proposal.metadata?.selfImprovementArea && goal.metadata?.selfImprovementArea && proposal.metadata.selfImprovementArea !== goal.metadata.selfImprovementArea) continue;
       // A repaired execution protocol is a materially different approach.
       // Permit its first measured trial, but a failure on this same protocol
       // still blocks repeat attempts. Never use a per-run ID as the revision.
@@ -500,6 +509,8 @@ class AutonomousMissionDirector {
     for (const goal of this.planner.goals.values()) {
       if (!goal || !isTerminal(goal.status)) continue;
       if (proposal.metadata?.selfEvolution === true && this._isGenericRecoveryOfSelfEvolution(goal)) continue;
+      if (goal.status === STATUS.ABANDONED && /superseded_by_repaired_diagnosis_pipeline|operator|cancelled/i.test(String(goal.metadata?.lastTransition?.reason || ''))) continue;
+      if (proposal.metadata?.selfImprovementArea && goal.metadata?.selfImprovementArea && proposal.metadata.selfImprovementArea !== goal.metadata.selfImprovementArea) continue;
       const when = Number(goal.completedAt || goal.metadata?.lastTransition?.at || goal.createdAt || 0);
       if (when < cutoff) continue;
       if (proposal.metadata?.selfEvolution === true && goal.metadata?.selfEvolution === true
@@ -905,6 +916,7 @@ class AutonomousMissionDirector {
         /\b(user|owner|human|discord|operator|superseded)\b/i.test(String(reason))
       );
       if (operatorCancelled) continue;
+      if (['repeated_audit_rejection', 'qwen_audit_unavailable', 'inspection_no_progress'].includes(reason)) continue;
 
       // RSI owns its hash-pinned research retry policy. A generic recovery
       // mission loses that scope and can block the next valid experiment.

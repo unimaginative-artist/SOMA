@@ -1,9 +1,50 @@
-import { ALPACA_CRYPTO_FEES, TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
+import { randomUUID } from 'node:crypto';
+import { ALPACA_CRYPTO_FEES, feesForSymbol, TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
 
 function clamp(value, min, max) {
     const n = Number(value);
     if (!Number.isFinite(n)) return min;
     return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * Calculate usable position notional by explicitly reserving round-trip friction:
+ * usableNotional = MAX_POSITION_VALUE - expectedEntryCosts - expectedExitCosts - safetyBuffer
+ */
+export function calculateUsableNotional({
+    maxPositionValue = 250,
+    takerFeeBps = ALPACA_CRYPTO_FEES.takerBps, // 25 bps default
+    spreadBps = 10,                            // 10 bps full spread
+    slippageBps = 10,                          // 10 bps per-side execution slippage
+    safetyBufferBps = 20,                      // 20 bps intra-fill volatility buffer
+    fundingBps = 5                             // 5 bps funding drag buffer
+} = {}) {
+    const val = Number(maxPositionValue);
+    if (!Number.isFinite(val) || val <= 0) return { usableNotional: 0, reservedFrictionUsd: 0, totalFrictionBps: 0 };
+
+    const entryCostBps = takerFeeBps + (spreadBps / 2) + slippageBps;
+    const exitCostBps = takerFeeBps + (spreadBps / 2) + slippageBps;
+    const bufferBps = safetyBufferBps + fundingBps;
+    const totalFrictionBps = entryCostBps + exitCostBps + bufferBps;
+    const frictionRate = totalFrictionBps / 10000;
+
+    const reservedFrictionUsd = val * frictionRate;
+    const usableNotional = Math.max(0, val - reservedFrictionUsd);
+
+    return {
+        usableNotional: parseFloat(usableNotional.toFixed(4)),
+        reservedFrictionUsd: parseFloat(reservedFrictionUsd.toFixed(4)),
+        totalFrictionBps,
+        frictionRate,
+        breakdown: {
+            expectedEntryCostsUsd: parseFloat(((val * entryCostBps) / 10000).toFixed(4)),
+            expectedExitCostsUsd: parseFloat(((val * exitCostBps) / 10000).toFixed(4)),
+            safetyBufferUsd: parseFloat(((val * bufferBps) / 10000).toFixed(4)),
+            entryCostBps,
+            exitCostBps,
+            bufferBps
+        }
+    };
 }
 
 export class PaperExecutionSimulator {
@@ -20,6 +61,18 @@ export class PaperExecutionSimulator {
             latencyMsMin: 40,
             latencyMsMax: 850,
             ...config
+        };
+        this._explicitFeeOverride = legacyFee != null || config.makerFeeBps != null || config.takerFeeBps != null;
+        this._explicitSpreadOverride = config.baseSpreadBps != null;
+    }
+
+    _resolveVenueCosts(symbol = null) {
+        const venue = symbol ? feesForSymbol(symbol) : null;
+        return {
+            baseSpreadBps: this._explicitSpreadOverride || !venue ? this.config.baseSpreadBps : venue.baseSpreadBps,
+            makerFeeBps: this._explicitFeeOverride || !venue ? this.config.makerFeeBps : venue.makerBps,
+            takerFeeBps: this._explicitFeeOverride || !venue ? this.config.takerFeeBps : venue.takerBps,
+            venue: venue?.venue || 'alpaca_crypto_spot'
         };
     }
 
@@ -57,14 +110,15 @@ export class PaperExecutionSimulator {
      * the sim/paper divergence (sim 60% WR vs paper 24%, Jul 2026) came partly
      * from the backtester filling at raw close prices with zero spread.
      */
-    estimateCostPct({ referencePrice, qty, bars = [], liquidity = 'taker' }) {
+    estimateCostPct({ referencePrice, qty, bars = [], liquidity = 'taker', symbol = null }) {
         const price = Number(referencePrice);
         const quantity = Number(qty);
         const volatility = this.estimateVolatility(bars);
+        const venueCosts = this._resolveVenueCosts(symbol);
         const notional = Number.isFinite(price) && Number.isFinite(quantity) && price > 0 && quantity > 0
             ? price * quantity : 0;
         const observedSpreadBps = this.estimateObservedSpreadBps(bars);
-        const modeledSpreadBps = this.config.baseSpreadBps + volatility * this.config.volatilitySpreadMultiplier * 100;
+        const modeledSpreadBps = venueCosts.baseSpreadBps + volatility * this.config.volatilitySpreadMultiplier * 100;
         // Never let sparse quote observations make the simulator more generous
         // than its conservative volatility model.
         const spreadBps = observedSpreadBps == null ? modeledSpreadBps : Math.max(observedSpreadBps, modeledSpreadBps);
@@ -74,11 +128,12 @@ export class PaperExecutionSimulator {
             ? Math.min(0.01, Math.sqrt(notional) / 100000) * (1 + volatility * 5)
             : 0;
         const adverseSelectionPct = maker ? this.config.makerAdverseSelectionBps / 10000 : 0;
-        const feeBps = maker ? this.config.makerFeeBps : this.config.takerFeeBps;
+        const feeBps = maker ? venueCosts.makerFeeBps : venueCosts.takerFeeBps;
         const feePct = feeBps / 10000;
         const perSidePct = halfSpreadPct + impactPct + adverseSelectionPct + feePct;
         return {
             economicsVersion: TRADING_ECONOMICS_VERSION,
+            venue: venueCosts.venue,
             liquidity: maker ? 'maker' : 'taker',
             feeBps,
             perSidePct,
@@ -91,6 +146,20 @@ export class PaperExecutionSimulator {
             observedSpreadBps,
             spreadSource: observedSpreadBps == null ? 'conservative_model' : 'observed_floor_plus_model',
             volatility
+        };
+    }
+
+    simulateOrder(params = {}) {
+        const referencePrice = params.referencePrice ?? params.price ?? ((params.currentBid && params.currentAsk) ? (params.currentBid + params.currentAsk) / 2 : (params.currentAsk ?? params.currentBid));
+        const res = this.simulateFill({
+            ...params,
+            referencePrice,
+            qty: params.qty ?? params.quantity,
+        });
+        return {
+            ...res,
+            fillPrice: res?.filledPrice,
+            filledQuantity: res?.filledQty
         };
     }
 
@@ -125,8 +194,9 @@ export class PaperExecutionSimulator {
             return { accepted: false, status: 'rejected', reason: 'simulated_broker_reject', volatility };
         }
 
+        const venueCosts = this._resolveVenueCosts(symbol);
         const observedSpreadBps = this.estimateObservedSpreadBps(bars);
-        const modeledSpreadBps = this.config.baseSpreadBps + volatility * this.config.volatilitySpreadMultiplier * 100;
+        const modeledSpreadBps = venueCosts.baseSpreadBps + volatility * this.config.volatilitySpreadMultiplier * 100;
         const spreadBps = observedSpreadBps == null ? modeledSpreadBps : Math.max(observedSpreadBps, modeledSpreadBps);
         const halfSpread = maker ? 0 : price * (spreadBps / 10000) / 2;
         const impact = maker ? 0 : price * Math.min(0.01, Math.sqrt(notional) / 100000) * (1 + volatility * 5);
@@ -141,7 +211,7 @@ export class PaperExecutionSimulator {
         }
 
         // Fees apply to what actually filled, not the requested size.
-        const feeBps = maker ? this.config.makerFeeBps : this.config.takerFeeBps;
+        const feeBps = maker ? venueCosts.makerFeeBps : venueCosts.takerFeeBps;
         const fee = filledPrice * filledQty * (feeBps / 10000);
 
         const latencyMs = Math.round(this.config.latencyMsMin + seedBase * (this.config.latencyMsMax - this.config.latencyMsMin));
@@ -152,6 +222,7 @@ export class PaperExecutionSimulator {
         return {
             accepted: true,
             orderId: orderId || `paper_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            fillId: randomUUID(),
             status,
             symbol,
             side,
@@ -160,12 +231,16 @@ export class PaperExecutionSimulator {
             referencePrice: price,
             filledPrice,
             fee,
+            feeCurrency: 'USD',
+            feeToUsdRate: 1,
             feeBps,
             liquidity: maker ? 'maker' : 'taker',
             economicsVersion: TRADING_ECONOMICS_VERSION,
             spreadBps,
             observedSpreadBps,
             spreadSource: observedSpreadBps == null ? 'conservative_model' : 'observed_floor_plus_model',
+            spreadPerUnit: halfSpread,
+            impactPerUnit: impact,
             slippagePct,
             latencyMs,
             volatility
@@ -174,4 +249,5 @@ export class PaperExecutionSimulator {
 }
 
 const paperExecutionSimulator = new PaperExecutionSimulator();
+export { paperExecutionSimulator };
 export default paperExecutionSimulator;

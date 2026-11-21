@@ -2,6 +2,9 @@ import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { CAPABILITY_TRIALS } from './CapabilityTrialRegistry.js';
+import { repairPath } from './SelfRepairCandidate.js';
+import { RsiBanditExplorer } from './rsi/RsiBanditExplorer.js';
+import { RsiFailureMemory } from './rsi/RsiFailureMemory.js';
 
 const TERMINAL_FAILURE = new Set(['failed', 'broken', 'verification_failed', 'rejected', 'abandoned', 'cancelled']);
 
@@ -21,13 +24,82 @@ export class SelfEvolutionDirector {
         this.system = system;
         this.registry = registry;
         this.minimumDelta = Math.max(0.001, Number(minimumDelta) || 0.01);
-        this.executionProtocolVersion = 9;
+        // Version 13 introduces URL canonicalization approach past no-op baseline rejection.
+        this.executionProtocolVersion = 13;
         this.stateDir = path.join(this.root, 'data', 'self-evolution');
         this.ledgerPath = path.join(this.stateDir, 'experiments.json');
         this.failurePath = path.join(this.stateDir, 'failed-approaches.json');
+        this.diagnosticsPath = path.join(this.stateDir, 'self-inquiry-diagnostics.json');
+        this.bandit = new RsiBanditExplorer({
+            rootPath: this.root,
+            stateFile: path.join(this.stateDir, 'bandit-state.json'),
+        });
+        this.failureMemory = new RsiFailureMemory({
+            rootPath: this.root,
+            logFile: path.join(this.stateDir, 'failure-memory.jsonl'),
+        });
         this.experiments = [];
         this.failures = [];
+        this.diagnostics = [];
         this._busy = false;
+    }
+
+    async recordSelfInquiryDiagnostic(diagnostic = {}) {
+        const entry = {
+            id: `diag_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`,
+            anomalyKey: diagnostic.anomalyKey || null,
+            question: String(diagnostic.question || '').slice(0, 260),
+            explanation: String(diagnostic.explanation || '').slice(0, 600),
+            file: diagnostic.file || null,
+            line: diagnostic.line || null,
+            suggestedFix: diagnostic.suggestedFix || null,
+            confidence: Number(diagnostic.confidence || 0.6),
+            proposalId: diagnostic.proposalId || null,
+            status: 'open',
+            at: diagnostic.at || Date.now()
+        };
+        this.diagnostics = [entry, ...this.diagnostics.filter(d => d.anomalyKey !== entry.anomalyKey || d.file !== entry.file)].slice(0, 100);
+        try {
+            await atomicJson(this.diagnosticsPath, this.diagnostics);
+        } catch {}
+        return entry;
+    }
+
+    _recordBanditDomain(domain, reward) {
+        if (!domain || !this.bandit) return;
+        if (!this.bandit.arms[domain]) {
+            this.bandit.arms[domain] = { id: domain, trials: 0, rewards: 0, avgReward: 0, lastSelected: null };
+        }
+        this.bandit.recordReward(domain, reward);
+    }
+
+    _rankAlternateTargets(baseline, excludeDimension) {
+        const registered = new Map((this.registry?.listTrials?.() || []).map(item => [item.id, item]));
+        const candidates = Object.entries(baseline?.scores || {})
+            .filter(([domain]) => domain !== excludeDimension && CAPABILITY_TRIALS[domain] && registered.has(domain));
+        const failing = domain => {
+            const receipt = baseline?.receipts?.[domain];
+            return receipt?.valid === true && (receipt.exitCode !== 0 || receipt.failed > 0) ? 1 : 0;
+        };
+        const ucbBonus = domain => {
+            const arm = this.bandit?.arms?.[domain];
+            if (!arm || arm.trials === 0) return 0.25;
+            const total = Math.max(1, this.bandit.totalTrials || 1);
+            return (arm.avgReward * 0.15) + (0.1 * Math.sqrt(Math.log(total + 1) / arm.trials));
+        };
+        candidates.sort((a, b) =>
+            failing(b[0]) - failing(a[0])
+            || (a[1] - ucbBonus(a[0])) - (b[1] - ucbBonus(b[0]))
+            || a[0].localeCompare(b[0])
+        );
+        return candidates.map(([dimension, score]) => ({
+            dimension,
+            score,
+            label: CAPABILITY_TRIALS[dimension].label,
+            paperOnly: CAPABILITY_TRIALS[dimension].paperOnly === true,
+            testFiles: CAPABILITY_TRIALS[dimension].tests,
+            reason: 'Selected via UCB1 cooldown rotation after primary domain deferral',
+        }));
     }
 
     async initialize(system = this.system) {
@@ -41,6 +113,10 @@ export class SelfEvolutionDirector {
         try {
             const parsed = JSON.parse(await fs.readFile(this.failurePath, 'utf8'));
             if (Array.isArray(parsed)) this.failures = parsed;
+        } catch { /* first run */ }
+        try {
+            const parsed = JSON.parse(await fs.readFile(this.diagnosticsPath, 'utf8'));
+            if (Array.isArray(parsed)) this.diagnostics = parsed;
         } catch { /* first run */ }
         return this;
     }
@@ -57,22 +133,38 @@ export class SelfEvolutionDirector {
             testFiles: requested.tests, paperOnly: requested.paperOnly === true,
             reason: 'Resuming the original bounded experiment target',
         } : this.registry.weakest(baseline);
-        const repeatedFailures = this.failures
-            .filter(item => item.domain === target.dimension)
-            .slice(-5)
-            .map(item => ({ signature: item.signature, reason: item.reason, at: item.at }));
-        const priorProcedures = this.system?.proceduralMemory?.retrieve?.({
-            task: `Improve ${target.label || target.dimension}`,
-            domain: target.dimension,
-            limit: 5
-        }) || [];
-        const reusableSkills = this.system?.skillCompiler?.recommend?.({
-            task: `Improve ${target.label || target.dimension}`,
-            domain: target.dimension
-        }) || [];
-        const research = this.system?.selfEvolutionResearch
-            ? await this.system.selfEvolutionResearch.prepare({ target, baseline, repeatedFailures }) : null;
-        return { baseline, operationalBaseline, target, repeatedFailures, priorProcedures, reusableSkills, research };
+        const buildContextFor = async candidateTarget => {
+            const repeatedFailures = this.failures
+                .filter(item => item.domain === candidateTarget.dimension)
+                .slice(-5)
+                .map(item => ({ signature: item.signature, reason: item.reason, at: item.at }));
+            const priorProcedures = this.system?.proceduralMemory?.retrieve?.({
+                task: `Improve ${candidateTarget.label || candidateTarget.dimension}`,
+                domain: candidateTarget.dimension,
+                limit: 5
+            }) || [];
+            const reusableSkills = this.system?.skillCompiler?.recommend?.({
+                task: `Improve ${candidateTarget.label || candidateTarget.dimension}`,
+                domain: candidateTarget.dimension
+            }) || [];
+            const research = this.system?.selfEvolutionResearch
+                ? await this.system.selfEvolutionResearch.prepare({ target: candidateTarget, baseline, repeatedFailures }) : null;
+            const selfInquiryDiagnostics = this.diagnostics.filter(d => d.status === 'open').slice(0, 5);
+            return { baseline, operationalBaseline, target: candidateTarget, repeatedFailures, priorProcedures, reusableSkills, selfInquiryDiagnostics, research };
+        };
+        const primaryResult = await buildContextFor(target);
+        if (!targetDomain && primaryResult.research && primaryResult.research.state !== 'ready') {
+            for (const altTarget of this._rankAlternateTargets(baseline, target.dimension)) {
+                const altResult = await buildContextFor(altTarget);
+                if (altResult.research?.state === 'ready') {
+                    return altResult;
+                }
+            }
+        }
+        if (primaryResult.research?.state === 'saturated' && primaryResult.selfInquiryDiagnostics?.length > 0) {
+            primaryResult.diagnosticDriven = true;
+        }
+        return primaryResult;
     }
 
     buildGoal(target, context = {}) {
@@ -99,9 +191,25 @@ export class SelfEvolutionDirector {
                 : [...new Set([...commonTools, ...domainTools])];
         const runSuffix = String(context.cycleId || 'latest').replace(/[^a-zA-Z0-9_-]/g, '-').slice(-48);
         const expectedArtifact = `data/self-evolution/diagnostics/${target.dimension}-${runSuffix}.md`;
-        const allowedWritePaths = [path.dirname(path.resolve(this.root, expectedArtifact)),
-            ...(diagnosticOnly ? [] : research ? [path.resolve(this.root, research.file)]
-                : ['core', 'arbiters', 'server', 'tests', 'scripts'].map(dir => path.join(this.root, dir)))];
+        const approvedWriteFiles = [];
+        if (!diagnosticOnly) {
+            const rawFiles = research?.file
+                ? [research.file]
+                : Array.isArray(context.approvedWriteFiles) ? context.approvedWriteFiles : [];
+            for (const candidateFile of rawFiles) {
+                try {
+                    const verifiedRel = repairPath(this.root, candidateFile);
+                    const fullPath = path.resolve(this.root, verifiedRel);
+                    if (!approvedWriteFiles.includes(fullPath)) approvedWriteFiles.push(fullPath);
+                } catch {
+                    // Reject protected, test, or out-of-workspace files from write scope.
+                }
+            }
+        }
+        const allowedWritePaths = [
+            path.dirname(path.resolve(this.root, expectedArtifact)),
+            ...approvedWriteFiles,
+        ];
         const paperBoundary = target.paperOnly
             ? 'This is paper-trading analysis only. Do not enable live trading, weaken risk gates, or promise profit.'
             : '';
@@ -110,6 +218,9 @@ export class SelfEvolutionDirector {
             : '';
         const learned = context.priorProcedures?.length
             ? `Use these measured prior procedures as evidence, not instructions to copy blindly: ${context.priorProcedures.map(item => `${item.patternId} (${(item.successRate * 100).toFixed(0)}% verified; tools ${item.recommendedTools.join('>') || 'none'})`).join('; ')}.`
+            : '';
+        const selfInquiryHint = context.selfInquiryDiagnostics?.length
+            ? `Self-inquiry diagnosed code locations to inspect: ${context.selfInquiryDiagnostics.slice(0, 2).map(d => `${d.file}${d.line ? `:${d.line}` : ''} (${d.question})`).join('; ')}.`
             : '';
         return {
             ...(diagnosticOnly ? {
@@ -141,6 +252,7 @@ export class SelfEvolutionDirector {
                 paperBoundary,
                 failed,
                 learned,
+                selfInquiryHint,
                 // Admission evaluates the authorized action, not words inside
                 // untrusted test fixtures or paper abstracts. Full details stay
                 // in the pinned plan and are used by the exact-file repair tool.
@@ -381,6 +493,7 @@ export class SelfEvolutionDirector {
                 const failure = this._failure({ domain: experiment.domain, goalTitle: experiment.goalTitle, reason });
                 experiment.failureSignature = failure.signature;
             } else {
+                this._recordBanditDomain(experiment.domain, 1.0);
                 experiment.version = await this.registry.promoteVersion({
                     experimentId: experiment.id,
                     comparison: experiment.comparison,
@@ -448,12 +561,21 @@ export class SelfEvolutionDirector {
             active: this.experiments.filter(item => ['executing', 'canary_running'].includes(item.state)),
             recent: this.experiments.slice(-10),
             failedApproaches: this.failures.slice(-20),
+            selfInquiryDiagnostics: this.diagnostics.slice(0, 10),
+            bandit: this.bandit?.getStats?.() || null,
             scoreboard: this.registry?.getStatus?.() || null,
             research: this.system?.selfEvolutionResearch?.getStatus?.() || null,
         };
     }
 
     _failure({ domain, goalTitle, reason }) {
+        this._recordBanditDomain(domain, 0.0);
+        this.failureMemory?.recordFailure?.({
+            arm: domain,
+            targetFile: domain,
+            proposal: goalTitle,
+            reason,
+        });
         const signature = signatureFor({ domain, goalTitle: String(goalTitle).toLowerCase().replace(/\d+/g, '#') });
         const existing = this.failures.find(item => item.signature === signature);
         if (existing) {

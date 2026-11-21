@@ -1,5 +1,5 @@
 import os from 'os';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 
 let lastCpuInfo = os.cpus();
 let lastNeuralLoad = { load1: 0, load5: 0, load15: 0 };
@@ -14,8 +14,10 @@ let networkCache = { load: 0, lastTotalBytes: 0, lastTimestamp: 0 };
  */
 const pollHardware = () => {
   // 1. GPU Telemetry (NVIDIA)
-  const gpuCmd = 'nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits';
-  exec(gpuCmd, { windowsHide: true }, (err, stdout) => {
+  execFile('nvidia-smi', [
+    '--query-gpu=utilization.gpu,memory.used,memory.total',
+    '--format=csv,noheader,nounits'
+  ], { windowsHide: true, timeout: 5000 }, (err, stdout) => {
     if (!err && stdout) {
       const rows = stdout.trim().split(/\r?\n/).filter(Boolean);
       const gpus = rows.map(row => {
@@ -34,8 +36,10 @@ const pollHardware = () => {
 
   // 2. Network Telemetry (Windows)
   if (process.platform === 'win32') {
-    const netCmd = 'powershell -NoProfile -Command "Get-NetAdapterStatistics | Select-Object ReceivedBytes, SentBytes | ConvertTo-Json"';
-    exec(netCmd, { windowsHide: true }, (err, stdout) => {
+    execFile('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+      '-Command', 'Get-NetAdapterStatistics | Select-Object ReceivedBytes, SentBytes | ConvertTo-Json'
+    ], { windowsHide: true, timeout: 8000 }, (err, stdout) => {
       if (!err && stdout) {
         try {
           const data = JSON.parse(stdout || '[]');

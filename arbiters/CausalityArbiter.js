@@ -64,6 +64,7 @@ export class CausalityArbiter extends EventEmitter {
    * Initialize the arbiter
    */
   async initialize({ experienceBuffer, metaLearning, mnemonic, mnemonicArbiter } = {}) {
+    if (this._saveTimer) return true;
     this.experienceBuffer = experienceBuffer;
     this.metaLearning = metaLearning;
     // Accept both 'mnemonic' (direct) and 'mnemonicArbiter' (ArbiterLoader standard key)
@@ -97,6 +98,12 @@ export class CausalityArbiter extends EventEmitter {
     console.log(`   🔗 Causal links: ${this.stats.causalLinksDiscovered}`);
 
     return true;
+  }
+
+  async shutdown() {
+    clearInterval(this._saveTimer);
+    this._saveTimer = null;
+    return { success: true };
   }
 
   /**

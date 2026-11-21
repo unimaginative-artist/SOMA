@@ -22,8 +22,8 @@ test('availability respects active lease without exposing its owner or token', a
     assert.ok(!JSON.stringify(state).includes('PRIVATE')); assert.ok(!JSON.stringify(state).includes('private test'));
 });
 
-test('stale leases and authorized standard phases preserve existing resource semantics', async () => {
-    await write(lease({ expiresAt: 1 })); assert.equal((await gate.standardModelResourceAvailability()).available, true);
+test('live owners remain protected past expiry, while dead owners and authorized phases are distinguished', async () => {
+    await write(lease({ expiresAt: 1 })); assert.equal((await gate.standardModelResourceAvailability()).available, false);
     await write(lease({ pid: 2147483647 })); assert.equal((await gate.standardModelResourceAvailability()).available, true);
     const current = lease(); await write(current);
     await gate.withLargeModelLeaseAccess(current, async () => assert.equal((await gate.standardModelResourceAvailability()).available, true));
@@ -35,7 +35,7 @@ test('public generation is blocked before any provider request while a large mod
     t.mock.method(globalThis, 'fetch', async () => { requests++; throw new Error('Unexpected request'); });
     const brain = Object.create(SOMArbiterV2_QuadBrain.prototype); brain.ollamaEndpoint = 'http://localhost:11434';
     await assert.rejects(brain._callOllama('Hi', 'qwen2.5:7b', 0.6, 96, 'Public prompt', [], null, [], '2m', 'human', null, { num_ctx: 4096 }),
-        error => error.code === 'PUBLIC_MODEL_RESOURCE_BUSY');
+        error => error.code === 'MODEL_RESOURCE_BUSY');
     assert.equal(requests, 0);
 });
 
@@ -43,8 +43,9 @@ test('provider cascade preserves busy state rather than fabricating an offline-m
     await write(lease());
     const brain = Object.create(SOMArbiterV2_QuadBrain.prototype);
     brain.ollamaEndpoint = 'http://localhost:11434'; brain.ollamaModel = 'qwen2.5:7b'; brain.lobeModels = {};
+    brain.limbicPolicy = { cognitivePolicy: () => ({ temperature: 0.6 }) };
     brain._getAvailableOllamaModels = async () => ['qwen2.5:7b'];
     brain.auditLogger = { info() {}, warn() {}, error() {} };
     await assert.rejects(brain._callProviderCascade('Hello', { publicContextOnly: true, publicModel: 'qwen2.5:7b', forceLocal: true }),
-        error => error.code === 'PUBLIC_MODEL_RESOURCE_BUSY');
+        error => error.code === 'MODEL_RESOURCE_BUSY');
 });

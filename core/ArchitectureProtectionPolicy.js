@@ -8,9 +8,23 @@ export const CORE_PROTECTED_PATTERNS = [
     /^core\/WorkingMemory\.js$/i,
     /^core\/EmbodimentRuntime\.js$/i,
     /^core\/ASIKernel\.js$/i,
+    /^core\/(?:ArbiterLoader|ArbiterToolbelt|ArbiterSourceReview|MessageBroker)\.(?:js|cjs)$/i,
+    /^server\/(?:BrainBridge\.js|workers\/BrainWorker\.cjs)$/i,
     /^core\/SomaAgenticExecutor\.js$/i,
     /^arbiters\/GoalPlannerArbiter\.cjs$/i,
     /^server\/services\/AutonomousHeartbeat\.cjs$/i,
+    // Security controls, execution policy, and claim verification must not be
+    // removed or rewritten by the autonomous self-modification flow they constrain.
+    /^core\/(?:SecurityProfile|CredentialStorage|LegacyPatchVerification|CommandPolicyEngine|BrainAuthorityPolicy|PathSafety|ToolRegistry|ExecutionProfileRegistry|QwenAuditGate|ConstitutionalCore|SecretSanctum|ArchitectureProtectionPolicy|AgenticExecutionPolicy|SelfModification\w*|SelfRepair\w*|IsolatedCandidateRunner)\.(?:js|cjs)$/i,
+    /^server\/context\/(?:ClaimVerifier|ActionClaimEvidence)\.js$/i,
+    /^server\/security\//i,
+    /^server\/loaders\/(?:authMiddleware|localOnlyGuard|operatorCredential|websocket|routes|tools)\.js$/i,
+    /^server\/routes\/somaRoutes\.js$/i,
+    /^server\/routes\/identityPersonaRoutes\.js$/i,
+    /^config\/personas\/EvidenceReviewer\.js$/i,
+    /^server\/studio\/StudioSessionAuth\.js$/i,
+    /^arbiters\/(?:EngineeringSwarmArbiter|SelfModificationArbiter|GuardianArbiterV2|ImmuneSystemArbiter|ImmuneCortexArbiter|TrustRegistry|IdolSenturianArbiter)\.(?:js|cjs)$/i,
+    /^electron\/main\.js$/i,
 ];
 
 // Owner's trading work is protected as a domain, not as a short hand-curated list.

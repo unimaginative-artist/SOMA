@@ -316,6 +316,7 @@ export class NeocortexSystem1Bridge {
     const child = spawn(venvPython, [daemonScript], {
       cwd: process.cwd(),
       env: { ...process.env, SOMA_SYSTEM1_PORT: String(this.port), SOMA_SYSTEM1_HOST: this.host },
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe']
     });
 

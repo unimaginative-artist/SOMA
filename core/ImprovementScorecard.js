@@ -89,6 +89,10 @@ export class ImprovementScorecard {
             record.acceptedAt = promotion.acceptedAt || record.acceptedAt;
             record.rollbackReason = promotion.rollbackReason || record.rollbackReason;
         }
+        Object.assign(record, { goalId: promotion.goalId || null, asiCycleId: promotion.asiCycleId || null,
+            deployment: promotion.deployment ? structuredClone(promotion.deployment) : null,
+            contractResult: promotion.contractResult || null, comparison: promotion.comparison || null,
+            origin: promotion.origin || 'unclassified' });
         if (persist) await this._persist();
         return record;
     }
@@ -169,6 +173,7 @@ export class ImprovementScorecard {
         if (this._busy) return [];
         this._busy = true;
         try {
+            await this.syncPromotions();
             const results = [];
             for (const record of this.state.records) {
                 if (record.status !== 'accepted' || !record.acceptedAt) continue;
@@ -229,8 +234,20 @@ export class ImprovementScorecard {
     }
 
     getStatus() {
-        const records = this.state.records;
+        const records = this.state.records.map(record => {
+            const live = this.system?.selfModificationGovernance?.records?.find(item => item.id === record.id);
+            return live ? { ...record, status: live.status, deployment: live.deployment || null,
+                contractResult: live.contractResult || null, comparison: live.comparison || null } : record;
+        });
         const accepted = records.filter(item => item.status === 'accepted');
+        const retainedRsi = records.filter(item => item.status === 'accepted' && item.asiCycleId
+            && item.deployment?.status === 'succeeded' && item.deployment.receipt?.status === 'succeeded'
+            && item.contractResult?.passed === true
+            && !['rollback_pending', 'rollback_requested'].includes(item.deployment.status)
+            && this.state.experiments.some(experiment => experiment.cycleId === item.asiCycleId
+                && experiment.promotionIds?.includes(item.id) && experiment.state === 'promoted'
+                && experiment.comparison?.fixedSuite === true && experiment.comparison?.checksPassed === true
+                && experiment.comparison?.executableDelta > 0));
         const survived7d = records.filter(item => item.checkpoints?.some(cp => cp.label === '7d' && cp.passed)).length;
         const survived30d = records.filter(item => item.checkpoints?.some(cp => cp.label === '30d' && cp.passed)).length;
         const feedback = records.reduce((out, item) => {
@@ -242,6 +259,11 @@ export class ImprovementScorecard {
             schemaVersion: 1,
             summary: {
                 totalPromotions: records.length,
+                deploymentPending: records.filter(item => ['prepared', 'pending', 'requested'].includes(item.deployment?.status)).length,
+                deployed: records.filter(item => item.deployment?.status === 'succeeded').length,
+                verifiedRetainedRsi: retainedRsi.length,
+                originUnclassified: records.filter(item => item.origin === 'unclassified').length,
+                operatorAssisted: records.filter(item => item.origin === 'operator_assisted').length,
                 inProbation: records.filter(item => item.status === 'probation').length,
                 accepted: accepted.length,
                 rolledBack: records.filter(item => item.status === 'rolled_back').length,
@@ -253,6 +275,8 @@ export class ImprovementScorecard {
             },
             records: records.slice(-25).reverse(),
             experiments: this.state.experiments.slice(-25).reverse(),
+            retentionEvidence: retainedRsi.map(item => ({ id: item.id, commit: item.commit, asiCycleId: item.asiCycleId,
+                acceptedAt: item.acceptedAt, origin: item.origin })),
             updatedAt: this.state.updatedAt,
         };
     }

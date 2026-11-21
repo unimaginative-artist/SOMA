@@ -100,7 +100,7 @@ CONFIG = {
             "health_url": "http://127.0.0.1:11434/api/tags",
             "port": 11434,
             "boot_grace_s": 45,
-            "start_dir": r"C:\Users\YOUR_USER\Desktop\The Stack\SOMA",
+            "start_dir": r"C:\Users\owner\Desktop\The Stack\SOMA",
             "detect_command": "ollama",
             "start_cmd": ["ollama", "serve"],
             "kill_match": "ollama",
@@ -118,7 +118,7 @@ CONFIG = {
             "port": 3001,
             "boot_grace_s": 240,  # was 130 — SOMA's heavy-system boot + first ML
                                   # warmup can peg CPU well past 2 min; don't kill mid-boot
-            "start_dir": r"C:\Users\YOUR_USER\Desktop\The Stack\SOMA",
+            "start_dir": r"C:\Users\owner\Desktop\The Stack\SOMA",
             "detect_file": "start_production.bat",
             # Recovery uses the LEAN launcher (no WSL/Redis/Siren preamble that
             # can hang) so bringing SOMA back never blocks on optional extras.
@@ -130,7 +130,7 @@ CONFIG = {
             "health_url": "http://127.0.0.1:3100/health",
             "port": 3100,
             "boot_grace_s": 35,
-            "start_dir": r"C:\Users\YOUR_USER\Desktop\The Stack\MAX",
+            "start_dir": r"C:\Users\owner\Desktop\The Stack\MAX",
             "detect_file": "start-local.bat",
             "start_cmd": ["cmd", "/c", "start-local.bat"],
             # Reaper signature: every MAX chat server launches with this exact
@@ -144,7 +144,7 @@ CONFIG = {
             "health_method": "POST",
             "port": 8080,
             "boot_grace_s": 300,
-            "start_dir": r"C:\Users\YOUR_USER\Desktop\The Stack\SOMA",
+            "start_dir": r"C:\Users\owner\Desktop\The Stack\SOMA",
             "detect_file": "start_siren.ps1.disabled",
             "start_cmd": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "start_siren.ps1"],
             "kill_match": "siren-bridge",

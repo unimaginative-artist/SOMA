@@ -23,7 +23,7 @@ public class SomaInput {
 `;
 
 export function powershellInvocation(script) {
-    return { file: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from("$ErrorActionPreference = 'Stop'\n" + script, 'utf16le').toString('base64')] };
+    return { file: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', Buffer.from("$ErrorActionPreference = 'Stop'\n" + script, 'utf16le').toString('base64')] };
 }
 
 export function literalSendKeys(text) {

@@ -6,6 +6,9 @@ const CLAIM_PATTERNS = [
     { type: 'repository_state', pattern: /\b(?:uncommitted|staged|pending)\s+(?:git\s+)?(?:diffs?|changes?)\b|\bsandbox items?\b/i, requiresReceipt: true },
     { type: 'simulation_execution', pattern: /\b(?:I(?:'m| am| have|'ve)?|we(?:'re| are)?)\b.{0,35}\b(?:running|ran|simulating|simulated|modeling|modelling|modeled|modelled)\b/i, requiresReceipt: true },
     { type: 'action_execution', pattern: /\bI(?:'m| am| have|'ve)?\b.{0,35}\b(?:building|built|writing|wrote|updating|updated|adding|added|implementing|implemented|testing|tested|pulling|pulled|researching|started|executing|working on)\b/i, requiresReceipt: true },
+    { type: 'implicit_execution', pattern: /(?:^|\bReflection:\s*|[.!?]\s+)(?:just\s+)?(?:completed|finished)\s+(?:a\s+)?(?:pass|review|test|run|edit)\b/i, requiresReceipt: true },
+    { type: 'implicit_work_in_progress', pattern: /(?:^|\bReflection:\s*|[.!?]\s+)(?:currently\s+|now\s+)?(?:testing|refactoring|streamlining|integrating|editing|modifying|reviewing|inspecting|implementing|working\s+on)\b/i, requiresReceipt: true },
+    { type: 'implicit_code_change', pattern: /(?:^|[.!?]\s+)(?:reduced\s+redundancy|streamlined\s+(?:the\s+)?code|refactored\s+(?:the\s+)?(?:code|function)|patched\s+(?:the\s+)?(?:file|code))\b/i, requiresReceipt: true },
     { type: 'peer_reviewed_paper', pattern: /\b(?:my|I)\b.{0,80}\b(?:peer[-\s]?reviewed|published)\b.{0,50}\bpaper\b/i, requires: ['paper', 'publication'] },
     { type: 'paper_written', pattern: /\b(?:my|I|SOMA)\b.{0,80}\b(?:paper|manuscript|study)\b/i, requires: ['paper', 'manuscript', 'folio', 'research'] },
     { type: 'cure_claim', pattern: /\b(?:cure|cured|found a cure|treats cancer|cancer cure)\b/i, requires: ['medical', 'clinical', 'validated'] },
@@ -34,6 +37,10 @@ function artifactSupports(artifact, required = []) {
 }
 
 function actionEvidenceSupports(claim, item) {
+    if (claim.type === 'implicit_execution') return item.kind === 'goal_receipt' && item.complete === true && item.tools?.length > 0;
+    if (claim.type === 'implicit_work_in_progress') return item.kind === 'goal_receipt' && item.tools?.length > 0;
+    if (claim.type === 'implicit_code_change') return item.kind === 'goal_receipt' && item.complete === true &&
+        item.tools?.some(tool => ['write_file', 'modify_code', 'apply_patch', 'edit_file'].includes(tool));
     if (claim.type === 'simulation_execution') return item.kind === 'simulation_run';
     if (claim.type === 'repository_state') return item.kind === 'goal_receipt' && item.tools?.includes('shell_exec');
     if (claim.type === 'prospective_execution' && /inspect|check|trace/i.test(claim.pattern)) {

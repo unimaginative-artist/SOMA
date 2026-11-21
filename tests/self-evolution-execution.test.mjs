@@ -88,17 +88,18 @@ test('diagnostic completion requires successful real test, write and subsequent 
 test('a sourced research goal reaches its governed patch and real post-change tests without narrative stalling', async t => {
     const dir = await fs.mkdtemp(path.join(process.cwd(), 'data', 'rsi-experiment-test-'));
     t.after(() => fs.rm(dir, { recursive: true, force: true }));
-    const source = path.join(dir, 'value.mjs'), evaluator = path.join(dir, 'value.test.mjs');
+    const source = path.join(process.cwd(), 'core', `rsi_fixture_${Date.now()}_${process.pid}.mjs`), evaluator = path.join(dir, 'value.test.mjs');
+    t.after(() => fs.rm(source, { force: true }));
     const artifact = path.join(dir, 'diagnosis.md');
     await fs.writeFile(source, 'export const value = 1;');
-    await fs.writeFile(evaluator, "import test from 'node:test'; import assert from 'node:assert/strict'; import { value } from './value.mjs'; test('fixed expected value', () => assert.equal(value, 2));");
+    await fs.writeFile(evaluator, `import test from 'node:test'; import assert from 'node:assert/strict'; import { value } from ${JSON.stringify(path.relative(dir, source).replaceAll('\\', '/').startsWith('.') ? path.relative(dir, source).replaceAll('\\', '/') : `./${path.relative(dir, source).replaceAll('\\', '/')}`)}; test('fixed expected value', () => assert.equal(value, 2));`);
     const plan = { id: 'plan', state: 'ready', file: path.relative(process.cwd(), source).replaceAll('\\', '/'), request: 'Apply the measured fixture change', sources: [{ title: 'Fixture primary reference', url: 'https://example.org/reference' }], sourceHash: 'fixture-hash' };
     const director = new SelfEvolutionDirector();
     const goal = { id: `sourced-${Date.now()}`, createdAt: Date.now() - 1000, ...director.buildGoal({ dimension: 'research', score: .5, testFiles: [evaluator] }, {
         cycleId: `fixture-${Date.now()}`, research: plan, baseline: { receipts: { research: { valid: true, exitCode: 1, failed: 1, executableScore: 0 } } },
     }) };
     goal.metadata.expectedArtifact = artifact;
-    goal.allowedWritePaths = [dir]; goal.metadata.allowedWritePaths = [dir]; goal.expectedArtifacts = [artifact];
+    goal.allowedWritePaths = [dir, source]; goal.metadata.allowedWritePaths = [dir, source]; goal.expectedArtifacts = [artifact];
     goal.metadata.asiCycleId = 'fixture-cycle';
     // Match the real planner's normalized criteria, including the next-step
     // requirement that a direct executor-only fixture used to omit.
@@ -168,4 +169,56 @@ test('a sourced research goal reaches its governed patch and real post-change te
     promotion.goalId = goal.id;
     await fs.writeFile(source, 'export const value = 3;');
     await assert.rejects(executor._recoverPublishedResearch(goal, plan, ledger), /source changed/);
+});
+
+test('a rejected research draft with an observation ledger retries without inventing deployment recovery', async t => {
+    const dir = await fs.mkdtemp(path.join(process.cwd(), 'data', 'rsi-draft-retry-'));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    const source = path.join(process.cwd(), 'core', `rsi_retry_fixture_${Date.now()}_${process.pid}.mjs`);
+    t.after(() => fs.rm(source, { force: true }));
+    const evaluator = path.join(dir, 'value.test.mjs');
+    const artifact = path.join(dir, 'diagnosis.md');
+    await fs.writeFile(source, 'export const value = 1;');
+    await fs.writeFile(evaluator, `import test from 'node:test'; import assert from 'node:assert/strict'; import {value} from ${JSON.stringify(path.relative(dir, source).replaceAll('\\', '/').startsWith('.') ? path.relative(dir, source).replaceAll('\\', '/') : `./${path.relative(dir, source).replaceAll('\\', '/')}`)}; test('fixed', () => assert.equal(value, 2));`);
+    const plan = { id: 'retry-plan', state: 'ready', file: path.relative(process.cwd(), source).replaceAll('\\', '/'),
+        request: 'Fix the measured value', sourceHash: createHash('sha256').update(await fs.readFile(source)).digest('hex'),
+        sources: [{ title: 'Fixture', url: 'https://example.org/' }] };
+    const director = new SelfEvolutionDirector();
+    const goal = { id: `draft-retry-${Date.now()}`, createdAt: Date.now() - 1000,
+        ...director.buildGoal({ dimension: 'research', score: .5, testFiles: [evaluator] }, {
+            cycleId: 'retry-cycle', research: plan,
+            baseline: { receipts: { research: { valid: true, exitCode: 1, failed: 1, executableScore: 0 } } },
+        }) };
+    goal.metadata.expectedArtifact = artifact;
+    goal.allowedWritePaths = [dir, source]; goal.metadata.allowedWritePaths = [dir, source]; goal.expectedArtifacts = [artifact];
+    const quality = buildQualityReport(goal);
+    goal.successCriteria = quality.successCriteria;
+    goal.verification = quality.verification;
+    goal.metadata.goalContract = quality.contract;
+    let drafts = 0;
+    const executor = new SomaAgenticExecutor({ maxIterations: 12 });
+    const registry = new ToolRegistry({ qwenAuditGate: { auditProposedChange: async () => ({ approved: true }) } });
+    executor.initialize({ brain: {}, system: { toolRegistry: registry, engineeringSwarm: {},
+        selfModificationGovernance: { records: [] },
+        selfEvolutionResearch: { validatePlan: async () => plan, draft: async () => {
+            drafts++;
+            if (drafts === 1) throw new Error('MAX bounded repair protocol unavailable');
+            return { files: [{ path: plan.file, content: 'export const value = 2;' }] };
+        } }, selfModPipeline: { propose: async () => {
+            await fs.writeFile(source, 'export const value = 2;');
+            return { implemented: true, deploymentPending: true, entry: { promotion: { id: 'retry-promotion' } } };
+        } } } });
+    executor._deliberateSelection = async () => ({ approved: true });
+    executor._recallMemories = async () => [];
+    executor._callDirectAPI = async () => { throw new Error('Deterministic experiment required'); };
+    const first = await executor.execute(goal);
+    assert.equal(first.stopReason, 'research_experiment_rejected');
+    assert.equal(drafts, 1);
+    const second = await executor.execute(goal);
+    assert.notEqual(second.stopReason, 'research_recovery_unverified', JSON.stringify(second));
+    assert.ok(second.toolsUsed.includes('modify_code'));
+    assert.equal(drafts, 2);
+    assert.equal(await fs.readFile(source, 'utf8'), 'export const value = 2;');
+    await fs.rm(path.join(process.cwd(), 'data', 'goal-progress', `${goal.id}.observations.jsonl`), { force: true });
+    await fs.rm(path.join(process.cwd(), 'data', 'goal-progress', `${goal.id}.json`), { force: true });
 });

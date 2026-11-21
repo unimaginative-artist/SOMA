@@ -34,14 +34,15 @@ export class OdinOrchestrator extends EventEmitter {
      * Run one or more passes of recurrent depth reasoning.
      * Returns { response, depth, stability, confidence }.
      */
-    async reasonRecurrent(prompt, lobe = 'logos', complexity = 'standard') {
-        if (complexity === 'simple') return this._directPass(prompt, lobe);
+    async reasonRecurrent(prompt, lobe = 'logos', complexity = 'standard', context = {}) {
+        if (complexity === 'simple') return this._directPass(prompt, lobe, context);
 
         console.log(`🌀 [ODIN] Recurrent Thinking [Lobe: ${lobe}, max: ${this.maxRecurrence}]`);
 
         let currentDepth = 1;
         let lastResponse = '';
         let stabilized   = false;
+        let provider = 'unknown';
 
         while (currentDepth <= this.maxRecurrence && !stabilized) {
             const passPrompt = currentDepth === 1
@@ -51,7 +52,8 @@ Previous Insight: ${lastResponse.substring(0, 2000)}
 Task: Refine the above. Increase technical precision. Eliminate generic filler. If it is already optimal, repeat the key conclusion exactly to signal stability. 
 IMPORTANT: NEVER use em-dashes (—).`;
 
-            const brainResponse   = await this._callBrain(passPrompt, lobe);
+            const brainResponse   = await this._callBrain(passPrompt, lobe, context);
+            provider = brainResponse.provider || 'unknown';
             const currentResponse = brainResponse.text || brainResponse.response || '';
 
             const similarity = this._wordJaccard(lastResponse, currentResponse);
@@ -72,6 +74,7 @@ IMPORTANT: NEVER use em-dashes (—).`;
 
         return {
             response:   lastResponse,
+            provider,
             depth:      currentDepth - 1,
             stability:  stabilized ? 'stable' : 'forced_exit',
             confidence: this._wordJaccard(prompt, lastResponse), // rough measure
@@ -86,22 +89,23 @@ IMPORTANT: NEVER use em-dashes (—).`;
      *   A) new OdinOrchestrator({ system: this })       — inside QuadBrain
      *   B) new OdinOrchestrator({ system: config.system }) — inside BiotechArbiter etc.
      */
-    async _callBrain(prompt, lobe) {
+    async _callBrain(prompt, lobe, context = {}) {
         const s = this.system;
         if (!s) throw new Error('OdinOrchestrator: system is null');
 
         // Pattern A: system IS QuadBrain (_callProviderCascade directly on it)
         if (typeof s._callProviderCascade === 'function') {
-            return s._callProviderCascade(prompt, { activeLobe: lobe });
+            return s._callProviderCascade(prompt, { ...context, activeLobe: lobe });
         }
 
         // Pattern B: system has quadBrain property
         if (s.quadBrain && typeof s.quadBrain._callProviderCascade === 'function') {
-            return s.quadBrain._callProviderCascade(prompt, { activeLobe: lobe });
+            return s.quadBrain._callProviderCascade(prompt, { ...context, activeLobe: lobe });
         }
 
         // Pattern C: bootstrap has the reasoning surface under another common brain key.
         const candidates = [
+            s.quadBrain,
             s.brain,
             s.somArbiter,
             s.somaArbiter,
@@ -111,10 +115,10 @@ IMPORTANT: NEVER use em-dashes (—).`;
         ];
         for (const candidate of candidates) {
             if (candidate && typeof candidate._callProviderCascade === 'function') {
-                return candidate._callProviderCascade(prompt, { activeLobe: lobe });
+                return candidate._callProviderCascade(prompt, { ...context, activeLobe: lobe });
             }
             if (candidate && typeof candidate.reason === 'function') {
-                return candidate.reason(prompt, { activeLobe: lobe, preferredBrain: lobe });
+                return candidate.reason(prompt, { ...context, activeLobe: lobe, preferredBrain: lobe });
             }
         }
 
@@ -128,20 +132,21 @@ IMPORTANT: NEVER use em-dashes (—).`;
         ].filter(Boolean);
         for (const candidate of registryCandidates) {
             if (typeof candidate._callProviderCascade === 'function') {
-                return candidate._callProviderCascade(prompt, { activeLobe: lobe });
+                return candidate._callProviderCascade(prompt, { ...context, activeLobe: lobe });
             }
             if (typeof candidate.reason === 'function') {
-                return candidate.reason(prompt, { activeLobe: lobe, preferredBrain: lobe });
+                return candidate.reason(prompt, { ...context, activeLobe: lobe, preferredBrain: lobe });
             }
         }
 
-        throw new Error('OdinOrchestrator: no _callProviderCascade found on system or system.quadBrain');
+        throw new Error('OdinOrchestrator: no reasoning method found on the configured brain');
     }
 
-    async _directPass(prompt, lobe) {
-        const raw = await this._callBrain(prompt, lobe);
+    async _directPass(prompt, lobe, context = {}) {
+        const raw = await this._callBrain(prompt, lobe, context);
         return {
             response:   raw.text || raw.response || '',
+            provider: raw.provider || 'unknown',
             depth:      0,
             stability:  'direct',
             confidence: 1.0,

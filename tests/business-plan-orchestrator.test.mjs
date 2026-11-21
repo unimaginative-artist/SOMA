@@ -40,11 +40,20 @@ async function waitForRevision(orchestrator, jobId, revisionId) {
 test('business plan orchestrator fans out specialists, red-teams, synthesizes, and persists', async () => {
   const jobDir = await fs.mkdtemp(path.join(os.tmpdir(), 'soma-business-plan-'));
   let calls = 0;
+  let reviewPrompt;
+  let finalPrompt;
   const brain = {
     async reason(prompt) {
       calls += 1;
+      if (/Audit the proposed business plan/.test(prompt)) {
+        reviewPrompt = prompt;
+        return { text: 'Fixture review: qualify the market estimate until there is customer evidence.' };
+      }
       if (/business-model calibration council/.test(prompt)) return { text:JSON.stringify({ summary:'Use the linked market source and retain unverified pricing as assumptions.', marketAssumptions:{ totalPotentialCustomers:10000, annualSpendPerCustomer:1200, serviceableGeographyPct:50, targetSegmentPct:20, year3ObtainableSharePct:2, annualMarketGrowthPct:4, sourceRefs:{ totalPotentialCustomers:['S1'], annualSpendPerCustomer:['S1'], annualMarketGrowthPct:['S1'] } }, pricingTiers:[{ id:'core', name:'Core', price:120, materialCost:15, laborCost:10, fulfillmentCost:5, commissionPct:5, warrantyReservePct:2, monthlyVolume:25 }], unresolved:['Validate willingness to pay with customer commitments.'] }) };
-      if (/managing partner/.test(prompt)) return { text: '# Northstar\n\n## Executive Summary\nA grounded final plan.' };
+      if (/managing partner/.test(prompt)) {
+        finalPrompt = prompt;
+        return { text: '# Northstar\n\n## Executive Summary\nA grounded final plan.' };
+      }
       return { text: `memo-${calls}` };
     },
   };
@@ -75,6 +84,11 @@ test('business plan orchestrator fans out specialists, red-teams, synthesizes, a
   assert.ok(completed.stages.every(stage => stage.status === 'completed'));
   assert.ok(completed.participants.some(person => person.role === 'adversarial reviewer'));
   assert.ok(completed.participants.some(person => person.role === 'causal synthesis'));
+  assert.ok(completed.participants.some(person => person.role === 'evidence reviewer'));
+  assert.deepEqual(completed.qualityReview, { persona: 'Evidence Reviewer', version: 'evidence-reviewer-v1',
+    status: 'advisory_memo_returned', independentlyVerified: false });
+  assert.match(reviewPrompt, /SPECIALIST PERSONA[\s\S]*denominators, units, sample limits[\s\S]*EVIDENCE PACKET[\s\S]*DETERMINISTIC MODEL/);
+  assert.match(finalPrompt, /QUALITY-GATE MEMO[\s\S]*Fixture review: qualify the market estimate/);
   assert.equal(completed.evidence.sources.length, 1, 'duplicate source URLs are consolidated into one ledger entry');
   assert.equal(completed.evidence.sources[0].id, 'S1');
   assert.ok(completed.financialModel.scenarios.base.monthly.length === 36);

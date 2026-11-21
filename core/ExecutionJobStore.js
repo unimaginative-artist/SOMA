@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { atomicWriteJson, readJsonWithRecovery } from './AtomicJsonStore.cjs';
+import { redactText } from './RedactionUtils.js';
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'blocked', 'cancelled', 'incomplete']);
 
@@ -52,7 +53,7 @@ export class ExecutionJobStore {
     } = {}) {
         const id = sanitizeId(jobId || crypto.randomUUID());
         const now = Date.now();
-        const safeMode = ['inspect', 'modify', 'general', 'paper_backtest', 'image_generation'].includes(mode) ? mode : 'inspect';
+        const safeMode = ['inspect', 'research', 'modify', 'general', 'paper_backtest', 'image_generation'].includes(mode) ? mode : 'inspect';
 
         const record = {
             jobId: id,
@@ -303,7 +304,18 @@ export class ExecutionJobStore {
     }
 
     async dispatchOutboxEntry(entry, system = {}) {
+        this._dispatches ||= new Map();
+        if (this._dispatches.has(entry.id)) return this._dispatches.get(entry.id);
+        const run = this._dispatchOutboxEntry(entry, system);
+        this._dispatches.set(entry.id, run);
+        try { return await run; } finally { this._dispatches.delete(entry.id); }
+    }
+
+    async _dispatchOutboxEntry(entry, system = {}) {
         const filePath = this._outboxPath(entry.id);
+        const saved = readJsonWithRecovery(filePath, null)?.value;
+        if (saved?.status === 'delivered') return { delivered: true, deduplicated: true };
+        entry = saved || entry;
         const now = Date.now();
         entry.lastAttemptAt = now;
         entry.attempts = (entry.attempts || 0) + 1;
@@ -396,9 +408,38 @@ export class ExecutionJobStore {
                 }
             }
 
-            // Channel 4: Discord
-            if (system.discordBot || system.discord) {
-                discordStatus = system.discordBot?.isReady?.() ? 'delivered' : 'not_configured';
+            // Discord-originated work requires actual delivery to its originating
+            // channel. A healthy gateway or successful SSE publish is not proof.
+            const job = this.getJob(entry.jobId);
+            const channelId = job?.metadata?.sourceChannelId;
+            const terminal = ['execution_complete', 'execution_failed', 'execution_blocked', 'execution_incomplete', 'execution_cancelled'].includes(entry.eventType);
+            const discordOrigin = String(job?.source || '').startsWith('discord') || String(job?.metadata?.source || '').startsWith('discord');
+            if (channelId && terminal && discordOrigin) {
+                channelAttempted = true;
+                if (job.discordFinal?.eventType === entry.eventType && job.reporting?.discord === 'delivered' && job.reporting.discordMessageId)
+                    entry.discordMessageId ||= job.reporting.discordMessageId;
+                discordStatus = entry.discordMessageId ? 'delivered' : 'failed';
+                try {
+                    if (!entry.discordMessageId) {
+                        const discord = system.discordArbiter;
+                        if (!discord?.connected || !discord.client?.channels?.fetch) throw new Error('Discord gateway unavailable; result retained for delivery');
+                        const channel = await discord.client.channels.fetch(channelId);
+                        if (!channel?.send) throw new Error('Originating Discord channel is unavailable');
+                        const verified = job.status === 'completed' && job.verification?.passed === true && job.evidence?.length > 0;
+                        const status = job.status === 'completed' && !verified ? 'incomplete (missing verified evidence)' : job.status;
+                        const final = job.metadata?.interactiveExecution && job.discordFinal?.eventType === entry.eventType ? job.discordFinal : null;
+                        const content = final ? final.content : redactText(`Job ${job.jobId}: ${status}.\n${job.summary || job.stopReason || 'No verified result.'}`).slice(0, 1850);
+                        const origin = job.metadata?.interactiveExecution && job.metadata.sourceMessageId;
+                        const sent = await channel.send({ content, allowedMentions: { parse: [], ...(origin ? {repliedUser:true} : {}) },
+                            ...(origin ? {reply:{ messageReference:origin, failIfNotExists:false }} : {}),
+                            nonce: crypto.createHash('sha256').update(entry.id).digest('hex').slice(0, 24), enforceNonce: true });
+                        if (!sent?.id) throw new Error('Discord did not return a message receipt');
+                        entry.discordMessageId = sent.id;
+                        atomicWriteJson(filePath, entry, { backup: false });
+                    }
+                    discordStatus = 'delivered';
+                } catch (error) { lastError = error.message; }
+                delivered = discordStatus === 'delivered';
             }
 
             // If no channels were configured, mark delivered so standalone/test callers don't block
@@ -432,7 +473,8 @@ export class ExecutionJobStore {
                     websocket: wsStatus !== 'not_configured' ? wsStatus : (job.reporting?.websocket || 'not_configured'),
                     sse: sseStatus !== 'not_configured' ? sseStatus : (job.reporting?.sse || 'not_configured'),
                     notifier: notifStatus !== 'not_configured' ? notifStatus : (job.reporting?.notifier || 'not_configured'),
-                    discord: discordStatus !== 'not_configured' ? discordStatus : (job.reporting?.discord || 'not_configured')
+                    discord: discordStatus !== 'not_configured' ? discordStatus : (job.reporting?.discord || 'not_configured'),
+                    ...(entry.discordMessageId ? {discordMessageId:entry.discordMessageId} : {})
                 };
                 this.updateJob(entry.jobId, { reporting });
                 this.appendEvent(entry.jobId, {
@@ -478,6 +520,11 @@ export class ExecutionJobStore {
                     const loaded = readJsonWithRecovery(filePath, null);
                     const job = loaded?.value;
                     if (!job) continue;
+                    // Restart between saving the final reply and getting Discord's acknowledgement.
+                    if (TERMINAL_STATUSES.has(job.status) && job.metadata?.interactiveExecution && job.discordFinal?.eventType &&
+                        !job.reporting?.discordMessageId && !fs.existsSync(this._outboxPath(job.jobId + '_' + job.discordFinal.eventType))) {
+                        this.queueNotification(job.jobId, job.discordFinal.eventType, {status:job.status});
+                    }
 
                     const isActiveInMemory = this._activeJobIds.has(job.jobId);
                     const isPendingState = ['running', 'queued', 'executing', 'planning', 'verifying'].includes(job.status);

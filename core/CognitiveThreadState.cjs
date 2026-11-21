@@ -34,6 +34,22 @@ function isUnsupportedCrossDomainTheater(value = '') {
   return speculativeScience && softwareTarget && unsupportedAction;
 }
 
+const CODE_WORK_FILENAME_OR_PATH = /\b[A-Za-z0-9_$-]+\.(?:[cm]?jsx?|tsx?|py)\b|(?<!\/)\b(?:core|server|arbiters|frontend|cognitive|scripts|tests)\/[A-Za-z0-9_./-]+\b/;
+const CODE_CAMEL_IDENTIFIER = /\b[a-z_]{2,}[A-Z][a-z0-9_]{2,}\w*\b/;
+const PROMPT_DIRECTIVE_HEADER = /(?:^|\n|\s)(?:FILE|INSTRUCTION):\s*\S/;
+
+function isUnverifiedWorkNarrative(value = '') {
+  const raw = String(value || '');
+  return /\b(?:just|recently)\s+(?:completed|finished|ran|tested|implemented|refactored|patched|deployed|committed)\b|\b(?:currently|now)\s+(?:testing|refactoring|streamlining|integrating|editing|modifying|reviewing|inspecting|implementing)\b|\b(?:reduced redundancy|streamlined (?:the )?code|streamlining\s+[`\w]|testing\s+refactors)\b|\b(?:streamlin(?:ing|ed)|integrat(?:ing|ed)|refin(?:ing|ed)|refactor(?:ing|ed))\b.{0,50}\b(?:code|function|handler|intent|routing|lookup|execution|logic|module|arbiter|script|parser|classifier|prompt|workflow|pipeline|file|method)\b|\bKnown data so far:|\[ACTIVE ATTENTION THREADS\]/i.test(raw)
+    || PROMPT_DIRECTIVE_HEADER.test(raw)
+    || CODE_WORK_FILENAME_OR_PATH.test(raw)
+    || CODE_CAMEL_IDENTIFIER.test(raw);
+}
+
+function isPoisonedThreadContent(value = '') {
+  return isUnsupportedCrossDomainTheater(value) || isUnverifiedWorkNarrative(value);
+}
+
 function readState() {
   try {
     if (fs.existsSync(STATE_FILE)) {
@@ -43,8 +59,8 @@ function readState() {
         const history = Array.isArray(parsed.history) ? parsed.history : [];
         return {
           version: 1,
-          activeThreads: activeThreads.filter(thread => !isUnsupportedCrossDomainTheater(activeText(thread))),
-          history: history.filter(item => !isUnsupportedCrossDomainTheater(`${item.focus || ''} ${item.text || ''}`)),
+          activeThreads: activeThreads.filter(thread => !isPoisonedThreadContent(activeText(thread))),
+          history: history.filter(item => !isPoisonedThreadContent(`${item.focus || ''} ${item.text || ''}`)),
           affect: parsed.affect && typeof parsed.affect === 'object' ? parsed.affect : {},
           lastDecision: parsed.lastDecision || null
         };
@@ -199,6 +215,17 @@ function decide({ rawText = '', groundedText = '', stimulus = '', personality = 
   const state = readState();
   const timestamp = now();
   const text = String(groundedText || rawText || '').trim();
+  if (isPoisonedThreadContent(text)) {
+    writeState(state);
+    return {
+      shouldSpeak: false,
+      reason: 'poisoned_unverified_work_narrative',
+      state,
+      novelty: 0,
+      affect: state.affect?.label ? state.affect : { label: 'focused', valence: 0, arousal: 0.35 },
+      actionHint: null
+    };
+  }
   const textTokens = tokens(text);
   const stimulusTokens = tokens(stimulus);
   const combinedTokens = new Set([...textTokens, ...stimulusTokens]);
@@ -340,7 +367,9 @@ function decide({ rawText = '', groundedText = '', stimulus = '', personality = 
 }
 
 function buildContextBlock(state = readState()) {
-  const active = (state.activeThreads || []).slice(0, MAX_ACTIVE_THREADS);
+  const active = (state.activeThreads || [])
+    .filter(thread => !isPoisonedThreadContent(activeText(thread)))
+    .slice(0, MAX_ACTIVE_THREADS);
   if (!active.length) return '';
   return `[ACTIVE ATTENTION THREADS]\n${active.map(thread => {
     const ageMin = Math.max(0, Math.round((now() - (thread.startedAt || now())) / 60000));
@@ -362,6 +391,8 @@ module.exports = {
   decide,
   buildContextBlock,
   isUnsupportedCrossDomainTheater,
+  isUnverifiedWorkNarrative,
+  isPoisonedThreadContent,
   tokens,
   jaccard
 };

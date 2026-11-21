@@ -172,3 +172,19 @@ test('substantive Discord overload repairs use an alternate provider and attribu
     assert.match(result.response, /\$5k starting capital/i);
     assert.equal(telemetryEvents[0].fallbackLane, 'provider_repair');
 });
+
+test('a casual local overload does not repeat the same blocked generation', async () => {
+    let calls = 0;
+    const events = [];
+    const adapter = createDiscordConversationAdapter({
+        system: { discordConversationTelemetry: { record(event) { events.push(event); return { at: 'now' }; } } },
+        brain: { async reason() { calls++; return {
+            text: 'My local brain is overloaded right now. Retry in a moment.', degraded: true
+        }; } }
+    });
+    const result = await adapter.processQuery('I miss our conversations.', { rawMessage: 'I miss our conversations.', isAdmin: true });
+    assert.equal(calls, 1);
+    assert.equal(result.metadata.discordConversationDeterministicRecovery, true);
+    assert.equal(events[0].success, false);
+    assert.equal(events[0].attempts, 1);
+});

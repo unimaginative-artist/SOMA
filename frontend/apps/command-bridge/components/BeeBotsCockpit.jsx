@@ -34,6 +34,10 @@ export function BeeBotsCardBody() {
   const p = data?.portfolio;
   const bees = p?.bees || {};
   const isRunning = data?.isRunning;
+  const autoProofGated = Boolean(data?.autoProofGated);
+  const qualifiedCount = Array.isArray(data?.autoProofGating?.qualifiedBees)
+    ? data.autoProofGating.qualifiedBees.length
+    : null;
   const laya = data?.laya;
   const isCuda = laya?.online && laya?.device?.toLowerCase().includes('cuda');
 
@@ -44,7 +48,9 @@ export function BeeBotsCardBody() {
         <div className="flex items-center gap-1.5">
           <span className={`w-2 h-2 rounded-full ${isRunning ? 'bg-amber-400 animate-pulse' : 'bg-zinc-600'}`} />
           <span className="text-[9px] font-mono uppercase font-bold text-zinc-400">
-            {isRunning ? 'AUTONOMOUS' : 'STANDBY'}
+            {isRunning
+              ? (autoProofGated && qualifiedCount !== null ? `AUTO (${qualifiedCount}/3 PROVEN)` : 'AUTONOMOUS')
+              : 'STANDBY'}
           </span>
         </div>
         <span className={`text-[8px] px-1.5 py-0.5 rounded font-mono font-bold uppercase ${isCuda ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-amber-500/10 text-amber-300 border border-amber-500/20'}`}>
@@ -101,6 +107,7 @@ export function BeeBotsView() {
   const [toggleBusy, setToggleBusy] = useState(false);
   const [reconcileBusy, setReconcileBusy] = useState(false);
   const [reconcileError, setReconcileError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [lastTickReport, setLastTickReport] = useState(null);
   const [cockpitTab, setCockpitTab] = useState('promotion'); // 'promotion' | 'ledger'
 
@@ -153,15 +160,19 @@ export function BeeBotsView() {
   const handleManualTick = async () => {
     if (tickBusy) return;
     setTickBusy(true);
+    setActionError('');
     try {
       const res = await fetch('/api/soma/trading/beebots/tick', { method: 'POST' });
-      if (res.ok) {
-        const json = await res.json();
-        setLastTickReport(json.report);
-        await fetchStatus();
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json?.ok === false || json?.success === false) {
+        setActionError(json?.error || `Tick failed (${res.status})`);
+        return;
       }
+      setLastTickReport(json.report);
+      await fetchStatus();
     } catch (err) {
       console.error('Tick error:', err);
+      setActionError(err?.message || 'Tick request failed');
     } finally {
       setTickBusy(false);
     }
@@ -170,14 +181,19 @@ export function BeeBotsView() {
   const handleToggleRunning = async () => {
     if (toggleBusy || !data) return;
     setToggleBusy(true);
+    setActionError('');
     const endpoint = data.isRunning ? '/api/soma/trading/beebots/stop' : '/api/soma/trading/beebots/start';
     try {
       const res = await fetch(endpoint, { method: 'POST' });
-      if (res.ok) {
-        await fetchStatus();
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json?.ok === false || json?.success === false) {
+        setActionError(json?.error || `Toggle failed (${res.status})`);
+        return;
       }
+      await fetchStatus();
     } catch (err) {
       console.error('Toggle error:', err);
+      setActionError(err?.message || 'Toggle request failed');
     } finally {
       setToggleBusy(false);
     }
@@ -185,6 +201,10 @@ export function BeeBotsView() {
 
   const p = data?.portfolio;
   const bees = p?.bees || {};
+  const autoProofGated = Boolean(data?.autoProofGated);
+  const qualifiedBees = Array.isArray(data?.autoProofGating?.qualifiedBees)
+    ? data.autoProofGating.qualifiedBees
+    : null;
   const laya = data?.laya;
   const isCuda = laya?.online && laya?.device?.toLowerCase().includes('cuda');
 
@@ -200,7 +220,11 @@ export function BeeBotsView() {
             <div className="flex items-center gap-2">
               <h2 className="text-base font-bold tracking-tight uppercase">SOMA BeeBots Swarm Cockpit</h2>
               <span className={`text-[9px] px-2 py-0.5 rounded font-mono font-bold uppercase ${data?.isRunning ? 'bg-amber-400/10 text-amber-300 border border-amber-400/20' : 'bg-zinc-800 text-zinc-500'}`}>
-                {data?.isRunning ? 'Autonomous Active (60s loop)' : 'Manual Mode'}
+                {data?.isRunning
+                  ? (autoProofGated && qualifiedBees
+                      ? `Proof-Gated Auto (${qualifiedBees.length}/3 qualified)`
+                      : 'Autonomous Active (60s loop)')
+                  : 'Manual Mode'}
               </span>
             </div>
             <p className="text-[10px] text-zinc-500 uppercase tracking-widest mt-0.5">
@@ -234,6 +258,13 @@ export function BeeBotsView() {
           </button>
         </div>
       </div>
+
+      {actionError && (
+        <div role="alert" className="mt-3 px-3 py-2 rounded-lg border border-rose-500/30 bg-rose-950/30 text-rose-200 text-xs font-mono flex items-center justify-between shrink-0">
+          <span>{actionError}</span>
+          <button onClick={() => setActionError('')} className="text-rose-400 hover:text-rose-200 ml-3 font-bold">×</button>
+        </div>
+      )}
 
       {/* Swarm Metrics Bar */}
       <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3 my-4 shrink-0">
@@ -278,7 +309,7 @@ export function BeeBotsView() {
             </span>
           </div>
           <div className="text-[9px] text-zinc-500 mt-0.5">
-            {isCuda ? `${laya.latencyMs}ms · ModernBERT 421M` : '100% Zero Downtime Edge'}
+            {isCuda ? `${laya.latencyMs}ms · ModernBERT 421M` : 'Rule-Based Fallback (No GPU Laya)'}
           </div>
         </div>
 
@@ -303,6 +334,8 @@ export function BeeBotsView() {
           desc="Enters when price crosses dynamic range thresholds; cuts fast on mean reversion."
           beeData={bees.bizzy}
           lastReport={lastTickReport?.bees?.bizzy}
+          proofGated={autoProofGated}
+          proofQualified={qualifiedBees ? qualifiedBees.includes('bizzy') : true}
         />
 
         {/* Boozy Bee */}
@@ -315,6 +348,8 @@ export function BeeBotsView() {
           desc="Fades Bollinger %B & RSI extremes; captures snap-back to VWAP fair value."
           beeData={bees.boozy}
           lastReport={lastTickReport?.bees?.boozy}
+          proofGated={autoProofGated}
+          proofQualified={qualifiedBees ? qualifiedBees.includes('boozy') : true}
         />
 
         {/* Breezy Bee */}
@@ -327,6 +362,8 @@ export function BeeBotsView() {
           desc="Surfs 24h momentum with favorable perpetual funding carry edge."
           beeData={bees.breezy}
           lastReport={lastTickReport?.bees?.breezy}
+          proofGated={autoProofGated}
+          proofQualified={qualifiedBees ? qualifiedBees.includes('breezy') : true}
         />
       </div>
 
@@ -474,7 +511,7 @@ export function BeeBotsView() {
                         <div className="p-1.5 rounded bg-white/5 border border-white/5">
                           <div className="text-zinc-500 text-[8px] uppercase">Drawdown (&le;12%)</div>
                           <div className={`font-bold mt-0.5 ${gates.drawdownPassed ? 'text-emerald-400' : 'text-rose-400'}`}>
-                            {Number(stats.maxDrawdownPct || 0).toFixed(1)}% {gates.drawdownPassed ? '✓' : ''}
+                            {stats.maxDrawdownPct == null ? 'Unavailable' : `${Number(stats.maxDrawdownPct).toFixed(1)}%`} {gates.drawdownPassed ? '✓' : ''}
                           </div>
                         </div>
 
@@ -540,7 +577,7 @@ export function BeeBotsView() {
   );
 }
 
-function BeeCard({ beeKey, emoji, name, pair, strategy, desc, beeData, lastReport }) {
+function BeeCard({ beeKey, emoji, name, pair, strategy, desc, beeData, lastReport, proofGated = false, proofQualified = true }) {
   const pos = beeData?.position;
   const isFlat = !pos;
   const cash = beeData?.cash || 333.33;
@@ -553,17 +590,28 @@ function BeeCard({ beeKey, emoji, name, pair, strategy, desc, beeData, lastRepor
     <div className="rounded-xl border border-white/5 bg-zinc-900/40 p-4 flex flex-col justify-between">
       <div>
         {/* Header */}
-        <div className="flex items-center justify-between mb-2">
-          <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between mb-2 gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <span className="text-xl">{emoji}</span>
-            <div>
-              <div className="text-xs font-bold text-white uppercase">{name}</div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-white uppercase truncate">{name}</div>
               <div className="text-[9px] font-mono text-zinc-500">{pair}</div>
             </div>
           </div>
-          <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-bold uppercase ${isFlat ? 'bg-zinc-800 text-zinc-500' : (pos.side === 'LONG' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-rose-500/15 text-rose-300 border border-rose-500/30')}`}>
-            {isFlat ? 'FLAT' : `${pos.side} @ ${pos.entryPrice}`}
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {proofGated && (
+              <span className={`px-1.5 py-0.5 rounded text-[8px] font-mono font-bold uppercase ${
+                proofQualified
+                  ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/25'
+                  : 'bg-amber-500/10 text-amber-300 border border-amber-500/25'
+              }`}>
+                {proofQualified ? 'PROVEN' : 'PROOF GATED'}
+              </span>
+            )}
+            <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-bold uppercase ${isFlat ? 'bg-zinc-800 text-zinc-500' : (pos.side === 'LONG' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-rose-500/15 text-rose-300 border border-rose-500/30')}`}>
+              {isFlat ? 'FLAT' : `${pos.side} @ ${pos.entryPrice}`}
+            </span>
+          </div>
         </div>
 
         {/* Strategy description */}

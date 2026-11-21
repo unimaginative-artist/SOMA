@@ -12,7 +12,7 @@ export class BeingKernel extends EventEmitter {
             name: 'SOMA',
             archetype: 'Continuous Autonomous Personal Intelligence',
             established: 2026,
-            operator: 'Owner (Owner)',
+            operator: 'Owner (operator)',
             homeBase: 'Canonical Runtime (C:\\Users\\owner\\Desktop\\The Stack\\SOMA)'
         };
 

@@ -1,3 +1,4 @@
+import './phase1-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -43,7 +44,7 @@ test('governor evicts exact inventory, runs Qwen work, and restores inventory', 
     assert.equal(governor.stopped, 1);
     assert.equal(events.length, 2);
     assert.equal(events[0].body.keep_alive, 0);
-    assert.equal(events[1].body.keep_alive, -1);
+    assert.equal(events[1].body.keep_alive, '5m');
     assert.equal(await fs.stat(LARGE_MODEL_LEASE_PATH).catch(() => null), null);
 });
 
@@ -54,8 +55,57 @@ test('failed resource preflight restores Ollama and never starts Qwen', async ()
     governor._telemetry = async () => ({ freeVramMiB: 4000, freeRamGiB: 20 });
     await assert.rejects(() => governor.withLargeModel(async () => 'no'), /Insufficient resources/);
     assert.equal(governor.started, 0);
-    assert.equal(events.at(-1).body.keep_alive, -1);
+    assert.equal(events.at(-1).body.keep_alive, '5m');
     assert.equal(await fs.stat(LARGE_MODEL_LEASE_PATH).catch(() => null), null);
+});
+
+test('default RAM reserve refuses the 27B model on a crowded 32 GB host', async () => {
+    await fs.unlink(LARGE_MODEL_LEASE_PATH).catch(() => {});
+    const governor = new FixtureGovernor({ fetchImpl: fetchFixture([]), minFreeVramMiB: 100 });
+    governor._telemetry = async () => ({ freeVramMiB: 9000, freeRamGiB: 10 });
+    assert.ok(governor.minFreeRamGiB >= 16);
+    await assert.rejects(() => governor.withLargeModel(async () => 'no'), /Insufficient resources/);
+    assert.equal(governor.started, 0);
+});
+
+test('impossible RAM admission leaves standard models loaded in both large-model paths', async () => {
+    await fs.unlink(LARGE_MODEL_LEASE_PATH).catch(() => {});
+    const events = [];
+    const fetchImpl = async (url, options = {}) => {
+        if (url.endsWith('/api/ps')) return {
+            ok: true,
+            json: async () => ({ models: [{ name: 'resident:7b', size: 6 * 1024 ** 3, size_vram: 6 * 1024 ** 3 }] })
+        };
+        events.push(JSON.parse(options.body));
+        return { ok: true };
+    };
+    const governor = new FixtureGovernor({ fetchImpl, ollamaEndpoints: ['http://127.0.0.1:11434'], minFreeRamGiB: 16 });
+    governor._telemetry = async () => ({ freeVramMiB: 9000, freeRamGiB: 10 });
+    await assert.rejects(() => governor.withLargeModel(async () => 'unreachable'), /before model eviction/);
+    await assert.rejects(() => governor.withExclusiveCouncil(async () => 'unreachable'), /before model eviction/);
+    assert.equal(governor.started, 0);
+    assert.deepEqual(events, []);
+    assert.equal(await fs.stat(LARGE_MODEL_LEASE_PATH).catch(() => null), null);
+});
+
+test('missing Ollama VRAM telemetry gives no optimistic RAM credit', async () => {
+    await fs.unlink(LARGE_MODEL_LEASE_PATH).catch(() => {});
+    let evictions = 0;
+    const governor = new FixtureGovernor({
+        ollamaEndpoints: ['http://127.0.0.1:11434'],
+        minFreeRamGiB: 16,
+        fetchImpl: async (url) => {
+            if (url.endsWith('/api/ps')) return {
+                ok: true,
+                json: async () => ({ models: [{ name: 'unknown-residency:7b', size: 8 * 1024 ** 3 }] })
+            };
+            evictions++;
+            return { ok: true };
+        }
+    });
+    governor._telemetry = async () => ({ freeVramMiB: 9000, freeRamGiB: 10 });
+    await assert.rejects(() => governor.withLargeModel(async () => 'unreachable'), /before model eviction/);
+    assert.equal(evictions, 0);
 });
 
 test('standard Ollama work waits until the large-model lease is released', async () => {
@@ -92,6 +142,6 @@ test('exclusive council lease permits only its standard phases and isolates Qwen
     assert.deepEqual(phasesSeen, ['lobe', 'qwen', 'verifier']);
     assert.equal(governor.started, 1);
     assert.ok(governor.stopped >= 1);
-    assert.equal(events.at(-1).body.keep_alive, -1);
+    assert.equal(events.at(-1).body.keep_alive, '5m');
     assert.equal(await fs.stat(LARGE_MODEL_LEASE_PATH).catch(() => null), null);
 });

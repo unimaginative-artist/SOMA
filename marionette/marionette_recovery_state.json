@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "boot_id": "a190bae2-664c-4693-8346-dfe9331b0181",
-  "updated_at": "2026-10-07T08:58:25.656660+00:00",
-  "supervisor_pid": 22432,
+  "boot_id": "271ef27b-edbb-476d-9e7f-6cd46e719f74",
+  "updated_at": "2026-11-21T23:10:21.771600+00:00",
+  "supervisor_pid": 20272,
   "large_model_lease_active": false,
   "services": {
     "ollama": {
@@ -31,7 +31,7 @@
       "deploy_state": "idle",
       "consecutive_fails": 0,
       "last_healthy_age_s": 0.0,
-      "total_restarts": 18,
+      "total_restarts": 13,
       "restarts_in_window": 1,
       "circuit_open": false,
       "circuit_reopen_in_s": 0,

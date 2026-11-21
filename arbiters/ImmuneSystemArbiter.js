@@ -1,18 +1,18 @@
 /**
- * ImmuneSystemArbiter.js (Production Grade)
+ * ImmuneSystemArbiter.js (legacy healing coordinator)
  * 
  * The Auto-Immune System for SOMA.
  * Components:
  * - Watchdog (Goku): Monitors system health (memory, CPU, stability).
  * - Guardian (Superman): Analyzes crashes and generates safe patches.
- * - Antibodies (Clones): Isolated VM2 sandboxes to verify patches before deployment.
+ * - Antibodies: static syntax inspection; legacy automatic deployment is blocked.
  * 
  * Capabilities:
  * - Automatically detects runtime errors in arbiters.
- * - Clones the failing code into a secure sandbox.
+ * - Stages candidate source for static inspection without running it.
  * - Applies defensive patches (try/catch wrapping, null checks).
- * - Verifies the fix actually works and doesn't crash.
- * - Hot-swaps the fixed code into production (via file overwrite + reload).
+ * - Does not claim functional verification from syntax or module loading.
+ * - Legacy automatic promotion is blocked pending governed isolated verification.
  */
 
 import BaseArbiterV4 from './BaseArbiter.js';
@@ -21,7 +21,7 @@ import { existsSync, mkdirSync } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import os from 'os';
-import { NodeVM } from 'vm2';
+import { inspectLegacyPatch } from '../core/LegacyPatchVerification.js';
 
 const TMP_DIR = path.join(process.cwd(), '.soma', 'immune_system_tmp');
 if (!existsSync(TMP_DIR)) mkdirSync(TMP_DIR, { recursive: true });
@@ -204,27 +204,7 @@ class AntibodyClone {
     try {
       const code = await fs.readFile(this.patchedPath, 'utf8');
       
-      const vm = new NodeVM({
-        console: 'inherit',
-        sandbox: {},
-        require: {
-          external: true, // Allow external modules
-          builtin: ['*'],
-          root: process.cwd() // Allow loading project modules
-        },
-        wrapper: 'commonjs',
-        timeout: timeoutMs
-      });
-
-      // Try to load the module
-      const exported = vm.run(code, this.patchedPath);
-      
-      // Basic verification: Did it export something?
-      if (!exported) throw new Error('Module exported nothing');
-      if (exported.status === 'crashed') throw new Error(exported.error || 'Module reported crash');
-
-      console.log(`[Antibody ${this.id}] ✅ Verification SUCCESS`);
-      return { success: true };
+      return inspectLegacyPatch(code);
 
     } catch (err) {
       console.warn(`[Antibody ${this.id}] ❌ Verification FAILED: ${err.message}`);

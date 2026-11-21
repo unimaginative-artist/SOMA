@@ -238,54 +238,13 @@ class SelfHealingEngine {
    * Apply a healing attempt
    */
   async applyFix(attempt: HealingAttempt): Promise<boolean> {
-    console.log('[SelfHealing] 🚀 Applying fix...');
-
-    try {
-      // Apply file changes via PulseArbiter
-      for (const file of attempt.proposedFix.files) {
-        await pulseClient.call('/arbiter/modify-code', {
-          method: 'POST',
-          body: JSON.stringify({
-            filepath: file.path,
-            request: file.content,
-            context: { healing: true }
-          })
-        });
-      }
-
-      attempt.applied = true;
-      
-      // Wait for verification (give time for preview to reload)
-      await new Promise(resolve => setTimeout(resolve, 3000));
-
-      // Assume success if no new error in 3 seconds
-      // (Real implementation would monitor preview pane)
-      const success = true; // TODO: Actual error monitoring
-      
-      attempt.successful = success;
-      
-      if (success) {
-        console.log('[SelfHealing] ✅ Fix applied successfully!');
-        this.consecutiveFailures = 0;
-        this.learnFromSuccess(attempt);
-      } else {
-        console.log('[SelfHealing] ❌ Fix did not resolve the issue');
-        this.consecutiveFailures++;
-        this.learnFromFailure(attempt);
-      }
-
-      this.onHealingComplete?.(attempt, success);
-
-      // Send to learning pipeline
-      await this.sendToLearning(attempt, success);
-
-      return success;
-    } catch (err) {
-      console.error('[SelfHealing] Failed to apply fix:', err);
-      attempt.successful = false;
-      this.consecutiveFailures++;
-      return false;
-    }
+    // A proposed patch is not evidence that it was applied or fixed the error.
+    // The old direct-write route is retired; the isolated task runner owns edits,
+    // test evidence, and terminal receipts. This legacy helper cannot claim success.
+    attempt.applied = false;
+    attempt.successful = false;
+    this.onHealingComplete?.(attempt, false);
+    return false;
   }
 
   /**

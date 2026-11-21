@@ -9,13 +9,17 @@ import messageBroker from '../../core/MessageBroker.js';
 import outboundAutonomyGate from '../../core/OutboundAutonomyGate.js';
 import { TradingNotificationDigest } from './TradingNotificationDigest.js';
 import tradeLogger from '../finance/TradeLogger.js';
-import performanceCalculator from '../finance/PerformanceCalculator.js';
-import { eligiblePaperTrade, isBeeStrategy } from '../finance/TradeEvidenceScope.js';
+import { buildPaperIntegrityReport, dailyPaperReportMessage } from '../finance/PaperIntegrityReport.js';
 
 const SETTINGS_FILE = path.join(process.cwd(), '.soma', 'notifications.json');
 
 export class NotificationService {
-    constructor({ digest = null, broker = messageBroker, gate = outboundAutonomyGate } = {}) {
+    constructor({ digest = null, broker = messageBroker, gate = outboundAutonomyGate,
+        settingsPath = SETTINGS_FILE, now = () => new Date(), setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+        this.settingsPath = settingsPath;
+        this.now = now;
+        this.setTimer = setTimer;
+        this.clearTimer = clearTimer;
         this.settings = {
             discordWebhookUrl: null
         };
@@ -27,21 +31,25 @@ export class NotificationService {
 
     loadSettings() {
         try {
-            if (fs.existsSync(SETTINGS_FILE)) {
-                const data = fs.readFileSync(SETTINGS_FILE, 'utf8');
+            if (fs.existsSync(this.settingsPath)) {
+                const data = fs.readFileSync(this.settingsPath, 'utf8');
                 this.settings = JSON.parse(data);
             }
         } catch (e) {
+            this.settings.dailyReview = { enabled: false, hour: 9, minute: 0 };
             console.error('[Notifications] Failed to load settings:', e.message);
         }
     }
 
     saveSettings(newSettings) {
-        this.settings = { ...this.settings, ...newSettings };
+        const updated = { ...this.settings, ...newSettings };
         try {
-            const dir = path.dirname(SETTINGS_FILE);
+            const dir = path.dirname(this.settingsPath);
             if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-            fs.writeFileSync(SETTINGS_FILE, JSON.stringify(this.settings, null, 2));
+            const temporary = `${this.settingsPath}.${process.pid}.tmp`;
+            fs.writeFileSync(temporary, JSON.stringify(updated, null, 2));
+            fs.renameSync(temporary, this.settingsPath);
+            this.settings = updated;
             return true;
         } catch (e) {
             console.error('[Notifications] Failed to save settings:', e.message);
@@ -62,9 +70,9 @@ export class NotificationService {
      * subscribes to soma_proactive and DMs the master). Used whenever no
      * webhook URL is configured.
      */
-    async _publishToBot(text, gateReceipt, kind = 'trading_alert') {
+    async _publishToBot(text, gateReceipt, kind = 'trading_alert', deliveryKey = null, eventIdentity = null) {
         try {
-            const payload = { message: text, source: 'trading_notifications', kind, gateReceipt, deliveryAckRequested: true };
+            const payload = { message: text, source: 'trading_notifications', kind, gateReceipt, deliveryKey, eventIdentity, deliveryAckRequested: true };
             await this.broker.publish('soma_proactive', {
                 from: 'NotificationService',
                 to: 'broadcast',
@@ -84,9 +92,10 @@ export class NotificationService {
         eventType = 'trading_alert',
         dedupeKey = null,
         dedupeMs = 6 * 60 * 60_000,
-        data = null
+        data = null,
+        eventIdentity = null
     } = {}) {
-        const event = { title, description, eventType, dedupeKey, data };
+        const event = { title, description, eventType, dedupeKey, data, eventIdentity };
         if (delivery === 'digest') {
             const queued = this.digest.queue(event);
             return { sent: false, queued: true, delivery: 'digest', key: queued.key, count: queued.count };
@@ -95,34 +104,43 @@ export class NotificationService {
             return { sent: false, suppressed: true, reason: 'structured_event_duplicate', dedupeKey };
         }
         const fieldText = fields.length ? '\n' + fields.map(f => `${f.name}: ${f.value}`).join(' · ') : '';
-        const text = `${title}\n${description || ''}${fieldText}`;
+        const text = `${title}\n${description || ''}${fieldText}${eventIdentity ? `\nReport: ${eventIdentity.eventId}` : ''}`;
         const kind = eventType === 'trading_daily' || /Daily Promotion Gate|Trading Activity Digest/i.test(title) ? 'trading_daily'
             : /Engine Auto-Resumed/i.test(title) ? 'trading_resume'
             : 'trading_alert';
         const gated = this.gate.evaluate({ message: text, source: 'trading_notifications', kind, verified: true, evidence: { title } });
         if (!gated.allowed) return { sent: false, suppressed: true, reason: gated.receipt.reason };
+        if (eventIdentity && !this.digest.reserveReport(eventIdentity)) {
+            this.gate.revokeUndeliveredReceipt(gated.receipt);
+            return { sent: false, suppressed: true, reason: 'report_event_already_reserved', eventIdentity };
+        }
         if (!this.settings.discordWebhookUrl) {
-            const result = await this._publishToBot(gated.text, gated.receipt, kind);
+            const result = await this._publishToBot(gated.text, gated.receipt, kind, dedupeKey, eventIdentity);
             if (!result.sent) this.gate.revokeUndeliveredReceipt(gated.receipt);
             if (dedupeKey && result.sent) this.digest.markDelivered(event);
-            return result;
+            if (eventIdentity) this.digest.finishReport(eventIdentity, result);
+            return { ...result, ...(eventIdentity ? { eventIdentity } : {}) };
         }
         try {
             const response = await fetch(this.settings.discordWebhookUrl, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    embeds: [{ title, description, color, fields, timestamp: new Date().toISOString() }]
+                    embeds: [{ title, description, color, fields, timestamp: new Date().toISOString(),
+                        ...(eventIdentity ? { footer: { text: eventIdentity.eventId } } : {}) }]
                 })
             });
             if (!response.ok) {
                 this.gate.revokeUndeliveredReceipt(gated.receipt);
+                if (eventIdentity) this.digest.finishReport(eventIdentity, { sent: false, reason: `webhook_http_${response.status}` });
                 return { sent: false, reason: `webhook_http_${response.status}` };
             }
             if (dedupeKey) this.digest.markDelivered(event);
+            if (eventIdentity) this.digest.finishReport(eventIdentity, { sent: true, path: 'webhook' });
             return { sent: true, path: 'webhook', accepted: true };
         } catch (e) {
             this.gate.revokeUndeliveredReceipt(gated.receipt);
+            if (eventIdentity) this.digest.finishReport(eventIdentity, { sent: false, reason: e.message });
             console.error('[Notifications] Discord webhook failed:', e.message);
             return { sent: false, reason: e.message };
         }
@@ -162,46 +180,28 @@ export class NotificationService {
         try {
             await this.flushTradingDigest();
             if (!tradeLogger.db) tradeLogger.initialize();
-            const recorded = tradeLogger.getClosedTrades();
-            const verified = recorded.filter(eligiblePaperTrade);
-            const rolling = tradeLogger.getClosedTrades(30).filter(eligiblePaperTrade);
-            const report = performanceCalculator.calculateReport(rolling, tradeLogger.getEquityCurve(30));
-            const bee = verified.filter(isBeeStrategy);
-            const pnl = verified.reduce((total, trade) => total + Number(trade.pnl || 0), 0);
-            const excludedBee = recorded.filter(trade => isBeeStrategy(trade) && !eligiblePaperTrade(trade)).length;
             let beeLedger = null;
-            let cycle = null;
-            let mission = null;
+            let cycles = null;
             try { beeLedger = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'data/trading/soma_bee_ledger.json'), 'utf8')); } catch {}
-            try { cycle = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'server/.soma/asi_cycles.json'), 'utf8')).at(-1); } catch {}
-            try { mission = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'data/trading/mission-autopilot.json'), 'utf8')); } catch {}
-            const m = report.metrics || {};
-            const gates = [
-                ['Closed trades (30d)', `${m.totalTrades ?? 0} / 100`, (m.totalTrades ?? 0) >= 100],
-                ['Win rate (30d)', `${(m.winRate ?? 0).toFixed(1)}% / 60%`, (m.winRate ?? 0) >= 60],
-                ['Profit factor (30d)', `${(m.profitFactor ?? 0).toFixed(2)} / 1.4`, (m.profitFactor ?? 0) >= 1.4],
-                ['Max drawdown (30d)', `${(m.maxDrawdownPct ?? 0).toFixed(1)}% / 12%`, (m.maxDrawdownPct ?? 0) <= 12]
-            ];
+            try {
+                const loaded = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'server/.soma/asi_cycles.json'), 'utf8'));
+                if (Array.isArray(loaded)) cycles = loaded;
+            } catch {}
             const beeCount = beeLedger?.bees ? Object.values(beeLedger.bees).reduce((total, row) => total + Number(row.tradesCount || 0), 0) : null;
-            const beeAge = Date.now() - Date.parse(beeLedger?.lastUpdated || '');
-            const localBeeLine = beeCount === null ? 'BeeBots local ledger unavailable.'
-                : `BeeBots local ledger: ${beeCount} closes as of ${beeLedger.lastUpdated || 'unknown'}${Number.isFinite(beeAge) && beeAge > 30 * 60_000 ? ' (stale)' : ''}.`;
-            const rsiLine = cycle ? `RSI latest cycle ${cycle.id}: ${cycle.result || 'unknown'} at ${cycle.startedAt || 'unknown'}; no retained gain is established by this cycle.`
-                : 'RSI cycle evidence unavailable.';
+            const now = this.now();
+            const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-');
+            const report = buildPaperIntegrityReport({ rows: tradeLogger.getClosedTrades(), pending: cycles, now: now.getTime(),
+                openPositions: tradeLogger.getOpenTrades().length, localBeeCloses: beeCount });
+            const { description, fields, ...eventIdentity } = dailyPaperReportMessage(report, { runId: `daily:${date}`, cycle: cycles?.at(-1) });
             return await this.sendAlert(
-                '📊 Daily Trading and RSI Review',
-                [
-                    `Central verified paper ledger: ${verified.length} lifetime closes, $${pnl.toFixed(2)} realized P&L, ${tradeLogger.getOpenTrades().length} open positions. Gate metrics below use a rolling 30-day window.`,
-                    `Verified BeeBots: ${bee.length} central closes; ${excludedBee} legacy Bee rows excluded for missing paper provenance. ${localBeeLine}`,
-                    `Paper mission: ${mission?.phase || 'unknown'} — ${mission?.message || 'no verified mission update'}`,
-                    rsiLine,
-                ].join('\n'),
+                'Daily Paper Trading and RSI Integrity Review',
+                description,
                 {
-                    color: gates.every(g => g[2]) ? 3581519 : 15844367,
+                    color: 15844367,
                     eventType: 'trading_daily',
-                    dedupeKey: `daily-review:${new Date().toLocaleDateString('en-CA')}`,
+                    dedupeKey: eventIdentity.eventId,
                     dedupeMs: 20 * 60 * 60_000,
-                    fields: gates.map(([name, value, pass]) => ({ name: `${pass ? '✅' : '❌'} ${name}`, value, inline: true }))
+                    fields, eventIdentity
                 }
             );
         } catch (e) {
@@ -210,23 +210,61 @@ export class NotificationService {
         }
     }
 
-    /** Schedule at local 9:00 AM each day, including daylight-saving transitions. */
+    getDailySummaryScheduleStatus() {
+        const schedule = this.settings.dailyReview || { enabled: true, hour: 9, minute: 0 };
+        return { ...schedule, nextRunAt: this.nextDailyReviewAt || null,
+            timerScheduled: Boolean(this._dailyTimer), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            lastDelivery: this.lastDailyReviewDelivery || null };
+    }
+
+    configureDailySummary({ enabled = true, hour = 9, minute = 0, requestedBy = null } = {}) {
+        if (!Number.isInteger(hour) || hour < 0 || hour > 23 || !Number.isInteger(minute) || minute < 0 || minute > 59) {
+            throw new Error('Daily review requires a valid local hour and minute');
+        }
+        if (!this.saveSettings({ dailyReview: { enabled: enabled === true, hour, minute, requestedBy } })) {
+            throw new Error('Daily review settings could not be persisted; existing schedule was preserved');
+        }
+        this.stopDailySummarySchedule();
+        this.startDailySummarySchedule();
+        return this.getDailySummaryScheduleStatus();
+    }
+
+    stopDailySummarySchedule() {
+        this._dailyScheduleGeneration = (this._dailyScheduleGeneration || 0) + 1;
+        if (this._dailyTimer) this.clearTimer(this._dailyTimer);
+        this._dailyTimer = null;
+        this.nextDailyReviewAt = null;
+    }
+
+    /** Reconstruct the persisted local-time schedule, including daylight-saving transitions. */
     startDailySummarySchedule() {
-        if (this._dailyTimer) return;
+        if (this._dailyTimer) return this.getDailySummaryScheduleStatus();
+        const generation = this._dailyScheduleGeneration || 0;
         const scheduleNext = () => {
-            const now = new Date();
+            const schedule = this.settings.dailyReview || { enabled: true, hour: 9, minute: 0 };
+            if (schedule.enabled !== true) return;
+            if (!Number.isInteger(schedule.hour) || schedule.hour < 0 || schedule.hour > 23 ||
+                !Number.isInteger(schedule.minute) || schedule.minute < 0 || schedule.minute > 59) return;
+            const now = this.now();
             const next = new Date(now);
-            next.setHours(9, 0, 0, 0);
+            next.setHours(schedule.hour, schedule.minute, 0, 0);
             if (next <= now) next.setDate(next.getDate() + 1);
             this.nextDailyReviewAt = next.toISOString();
-            this._dailyTimer = setTimeout(async () => {
-                try { await this.sendDailyGateSummary(); }
-                finally { this._dailyTimer = null; scheduleNext(); }
+            this._dailyTimer = this.setTimer(async () => {
+                try { this.lastDailyReviewDelivery = await this.sendDailyGateSummary(); }
+                catch (error) { this.lastDailyReviewDelivery = { sent: false, reason: error.message }; }
+                finally {
+                    if (generation === (this._dailyScheduleGeneration || 0)) {
+                        this._dailyTimer = null;
+                        scheduleNext();
+                    }
+                }
             }, next - now);
             this._dailyTimer.unref?.();
             console.log(`[Notifications] Daily trading and RSI review scheduled for ${next.toLocaleString()}`);
         };
         scheduleNext();
+        return this.getDailySummaryScheduleStatus();
     }
 
     /**

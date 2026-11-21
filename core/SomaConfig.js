@@ -12,6 +12,18 @@ function getAutoRole() {
   return process.env.SOMA_ROLE || 'coordinator';
 }
 
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const SOMA_ROOT = path.resolve(__dirname, '..');
+
+export const SOMA_MEMORY_DB_PATH = process.env.SOMA_MEMORY_DB_PATH || path.join(SOMA_ROOT, 'SOMA', 'soma-memory.db');
+export const SOMA_VECTOR_SQLITE_PATH = process.env.SOMA_VECTOR_SQLITE_PATH || path.join(SOMA_ROOT, 'SOMA', 'soma-vectors.db');
+export const SOMA_VECTOR_JSON_PATH = process.env.SOMA_VECTOR_JSON_PATH || path.join(SOMA_ROOT, 'soma-vectors.json');
+export const SOMA_VECTOR_DB_PATH = process.env.SOMA_VECTOR_DB_PATH || SOMA_VECTOR_SQLITE_PATH;
+
 export const CONFIG = {
   mode: process.env.SOMA_MODE || 'cluster',
   role: getAutoRole(),
@@ -29,5 +41,10 @@ export const CONFIG = {
   enableContinuousLearning: true,
   enableDashboard: true,
   enableFileWatch: true,
+  memoryDbPath: SOMA_MEMORY_DB_PATH,
+  vectorDbPath: SOMA_VECTOR_DB_PATH,
+  vectorSqlitePath: SOMA_VECTOR_SQLITE_PATH,
+  vectorJsonPath: SOMA_VECTOR_JSON_PATH,
   graphifyPath: "C:\\Users\\owner\\AppData\\Local\\Packages\\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\\LocalCache\\local-packages\\Python313\\Scripts\\graphify.exe"
 };
+

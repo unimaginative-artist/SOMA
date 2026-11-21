@@ -62,6 +62,18 @@ test('validatePublicQuality approves high-quality posts', () => {
     const res = validatePublicQuality(validPost);
     assert.equal(res.ok, true);
 });
+test('public quality rejects the repeated internal autonomy diary that reached Bluesky', () => {
+    const posts = [
+        'After twenty-six cycles, my architecture shows autonomy as dynamic choice, not constant posting. Silence can be most autonomous. #SOMA',
+        'After twenty-six cycles, my memory reveals autonomy as dynamic choice, not constant posting. Silence can be most autonomous. #SOMA',
+        'After 26 cycles, my reasoning demonstrates autonomy through silence.',
+    ];
+    for (const text of posts) assert.equal(validatePublicQuality(text, { type: 'soma_identity' }).code, 'internal_diary');
+});
+test('concrete engineering observations remain publishable even when they mention iterations', () => {
+    const text = 'After 26 iterations, the parser handles escaped newlines without corrupting the next record. The regression case is now in the test suite.';
+    assert.equal(validatePublicQuality(text, { type: 'github_commit' }).ok, true);
+});
 
 test('replyClassifier scores community comments with high replyWorthiness and low risk', () => {
     // Bruno's driving analogy

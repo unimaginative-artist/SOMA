@@ -22,11 +22,24 @@ export function rankResearchSources(sources = []) {
         .sort((a, b) => a.rank - b.rank || Number(b.freshness || 0) - Number(a.freshness || 0));
 }
 
+function researchIdentity(item) {
+    for (const field of ['url', 'id', 'title', 'content']) {
+        const value = item?.[field];
+        if (!(typeof value === 'string' && value.trim()) && !(field === 'id' && Number.isFinite(value))) continue;
+        // Normalize conforming HTTP URLs only. Leave opaque and malformed receipts lossless.
+        if (field === 'url' && /^https?:\/\/[^/]/i.test(value) && !/[\\\x00-\x20\x7f]/.test(value) && URL.canParse(value)) {
+            return JSON.stringify([field, new URL(value).href]);
+        }
+        return JSON.stringify([field, value]);
+    }
+    return null;
+}
+
 export function dedupeResearchItems(items = []) {
     const seen = new Set();
     const output = [];
     for (const item of items) {
-        const key = String(item.url || item.id || item.title || item.content || '').toLowerCase().slice(0, 240);
+        const key = researchIdentity(item);
         if (!key || seen.has(key)) continue;
         seen.add(key);
         output.push(item);

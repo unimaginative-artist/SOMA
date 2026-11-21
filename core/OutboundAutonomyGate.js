@@ -8,8 +8,16 @@ const REPOSITORY_CLAIM = /\b(?:git diff|files?|memory_store|source code|my code|
 const FUTURE_WORK = /(?:\b(?:i (?:will|want to|need to|am going to)|going to)\s+|^\s*will\s+)(?:inspect|rewrite|change|test|look|check|trace|explore|analyze|analyse|optimi[sz]e)\b/i;
 // Curiosity messages may ask what Owner is working on; they may not claim SOMA did work.
 const FIRST_PERSON_ACTION = /\bI(?:(?:'|’)m| am| have|(?:'|’)ve)?\s+(?:just\s+|already\s+)?(?:pushed|changed|modified|rewrote|rewritten|fixed|tested|ran|deployed|implemented|built|created|patched|refactored|working on|debugging|optimi[sz]ing|building|implementing)\b/i;
+// Models also omit "I": "Just completed a pass... Reduced redundancy..." is
+// still a claim of completed work, even when labeled as a reflection.
+const IMPLICIT_WORK_COMPLETION = /(?:^|\bReflection:\s*|[.!?]\s+)(?:just\s+)?(?:completed|finished|ran|tested|implemented|refactored|patched|deployed|committed|reduced|streamlined)\b/i;
+const IMPLICIT_WORK_IN_PROGRESS = /(?:^|\bReflection:\s*|[.!?]\s+)(?:currently\s+|now\s+)?(?:testing|refactoring|streamlining|integrating|editing|modifying|reviewing|inspecting|analy[sz]ing|implementing|working\s+on)\b/i;
+const CODE_ARTIFACT_REFERENCE = /\b[A-Za-z_$][\w$]*\.(?:[cm]?js|jsx|tsx?|py)\b|\b[a-z_]{2,}[A-Z][a-z0-9_]{2,}\w*\b/;
 const CURIOSITY_KINDS = new Set(['curiosity_share', 'social_checkin']);
 const REFLECTION_PREFIX = 'Reflection: ';
+const INTERNAL_PROMPT_DIRECTIVE = /(?:^|\n|\s)(?:FILE|INSTRUCTION):\s*\S/;
+const INTERNAL_PROMPT_TEXT = /(?:Voice rules:|Recent verified work:|Known data so far:|GoalPlanner:\s*You are|Work on this goal:|\[ACTIVE THOUGHTS\]|\[ACTIVE ATTENTION THREADS\]|\[INTERNAL NARRATIVE\]|\[SOMA IDENTITY\]|\[Who am I talking to\??|\[CURRENTLY CURIOUS ABOUT\]|\[RECENT REFLECTIONS\]|\[COGNITIVE STATE\]|\[WHAT SOMA (?:KNOWS|RECENTLY SHARED)[^\]]*\]|\[NARRATIVE THREAD[^\]]*\]|\[CURRENT (?:SELF|SOCIAL) CONTEXT\]|\bYou are SOMA\b|\bGOAL:\s*["']|Write the update now:|CRITICAL RESPONSE & AUTONOMOUS REMEDIATION CONTRACT)/i;
+const NAVEL_GAZING_META = /\b(?:gathering (?:more )?(?:direct )?feedback|evolving interests and priorities|what new insights or connections am i currently exploring|most pressing question on my mind|simmering in that head|converging on today|dive into whatever['’]?s on your mind|what['’]?s really on your mind|what['’]?s been cooking|cooking in your mind|warming up the gears|machinery['’]?s?\s+(?:hum|idling|revving)|bake a cake without a recipe|fun to play along|playing along|overcast out here|didn['’]?t really care about|if that makes sense right now)\b|\bcoffee beans\b.{0,30}\broast\b/i;
 const { isRuntimeFailureText } = modelResultGuard;
 
 function normalize(text) {
@@ -39,6 +47,10 @@ export class OutboundAutonomyGate {
     evaluate({ message, source = 'unknown', kind = 'unknown', verified = false, evidence = null, operatorWorkPending = false } = {}) {
         const text = String(message || '').trim();
         if (!text) return this._deny('empty_message', { text, source, kind });
+        if (INTERNAL_PROMPT_TEXT.test(text) || INTERNAL_PROMPT_DIRECTIVE.test(text)) return this._deny('internal_prompt_leak', { text, source, kind });
+        if ((kind === 'reflection' || kind === 'social_checkin') && (NAVEL_GAZING_META.test(text) || /"\s*\[/.test(text))) {
+            return this._deny('reflection_low_signal_meta', { text, source, kind });
+        }
         const now = this.now();
         this._prune(now);
 
@@ -47,14 +59,14 @@ export class OutboundAutonomyGate {
         if (kind === 'reflection' && isRuntimeFailureText(text)) return this._deny('reflection_contains_runtime_failure', { text, source, kind });
 
         if (kind === 'verified_work' && (!verified || !evidence)) return this._deny('verified_work_missing_receipt', { text, source, kind });
-        if (kind === 'reflection' && (ACTION_CLAIM.test(text) || REPOSITORY_CLAIM.test(text) || FUTURE_WORK.test(text))) {
+        if (kind === 'reflection' && (ACTION_CLAIM.test(text) || REPOSITORY_CLAIM.test(text) || FUTURE_WORK.test(text) || IMPLICIT_WORK_COMPLETION.test(text) || IMPLICIT_WORK_IN_PROGRESS.test(text) || CODE_ARTIFACT_REFERENCE.test(text))) {
             return this._deny('reflection_contains_work_or_repository_claim', { text, source, kind });
         }
         if (CURIOSITY_KINDS.has(kind)) {
             if (!evidence) return this._deny('curiosity_message_missing_evidence', { text, source, kind });
             if (FIRST_PERSON_ACTION.test(text) || isRuntimeFailureText(text)) return this._deny('curiosity_message_claims_work', { text, source, kind });
         }
-        if (!verified && kind !== 'trading_alert' && (ACTION_CLAIM.test(text) || REPOSITORY_CLAIM.test(text))) {
+        if (!verified && kind !== 'trading_alert' && (ACTION_CLAIM.test(text) || REPOSITORY_CLAIM.test(text) || IMPLICIT_WORK_COMPLETION.test(text) || IMPLICIT_WORK_IN_PROGRESS.test(text))) {
             return this._deny('unsupported_action_claim', { text, source, kind });
         }
 

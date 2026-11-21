@@ -387,11 +387,12 @@ export class SocialIntelDaemon extends BaseDaemon {
             try {
                 const post   = await this.persona.generatePost('aurora_story', {}, 'bluesky');
                 const fireAt = todayAt8pm();
-                const image = latestAuroraStoryImage();
+                const image = post.image || null;
                 socialQueue.push({
                     platform: 'bluesky',
                     text: post.text,
                     type: 'aurora_story',
+                    metadata: { editorial: post.editorial },
                     socialIntent: 'publish_story',
                     scheduledFor: fireAt,
                     images: image ? [image] : [],

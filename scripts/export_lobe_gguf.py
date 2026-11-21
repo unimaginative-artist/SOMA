@@ -58,23 +58,24 @@ def merge_lora(lobe_dir: Path, base_model: str, merged_dir: Path):
 
     # llama.cpp's nemotron converter needs tokenizer.model (SentencePiece file).
     # HuggingFace save_pretrained only writes tokenizer.json; copy the .model from cache.
-    tm_dest = merged_dir / 'tokenizer.model'
-    if not tm_dest.exists():
-        import shutil
-        tm_src = getattr(tokenizer, 'vocab_file', None)
-        if tm_src and Path(tm_src).exists():
-            shutil.copy2(tm_src, tm_dest)
-            print(f"  Copied tokenizer.model from: {tm_src}")
-        elif (lobe_dir / 'tokenizer.model').exists():
-            shutil.copy2(lobe_dir / 'tokenizer.model', tm_dest)
-            print(f"  Copied tokenizer.model from lobe_dir: {lobe_dir / 'tokenizer.model'}")
-        else:
-            lineage_candidates = list((Path.cwd() / 'SOMA' / 'models').glob('lobe-*-merged/tokenizer.model'))
-            if lineage_candidates:
-                shutil.copy2(lineage_candidates[0], tm_dest)
-                print(f"  Reused tokenizer.model from verified model lineage: {lineage_candidates[0]}")
+    if 'nemotron' in str(base_model).lower():
+        tm_dest = merged_dir / 'tokenizer.model'
+        if not tm_dest.exists():
+            import shutil
+            tm_src = getattr(tokenizer, 'vocab_file', None)
+            if tm_src and Path(tm_src).exists():
+                shutil.copy2(tm_src, tm_dest)
+                print(f"  Copied tokenizer.model from: {tm_src}")
+            elif (lobe_dir / 'tokenizer.model').exists():
+                shutil.copy2(lobe_dir / 'tokenizer.model', tm_dest)
+                print(f"  Copied tokenizer.model from lobe_dir: {lobe_dir / 'tokenizer.model'}")
             else:
-                raise FileNotFoundError('tokenizer.model is required for Nemotron GGUF conversion')
+                lineage_candidates = list((Path.cwd() / 'SOMA' / 'models').glob('lobe-*-merged/tokenizer.model'))
+                if lineage_candidates:
+                    shutil.copy2(lineage_candidates[0], tm_dest)
+                    print(f"  Reused tokenizer.model from verified model lineage: {lineage_candidates[0]}")
+                else:
+                    raise FileNotFoundError('tokenizer.model is required for Nemotron GGUF conversion')
 
     print("  Merge complete.")
     return merged_dir

@@ -52,8 +52,11 @@ class ASIOrchestrator extends BaseArbiter {
 
     // Performance tracking
     this.performanceMetrics = {
-      learningVelocity: 0,
-      codeOptimizations: 0,
+      learningVelocity: null,
+      codeOptimizations: null,
+      codeOptimizationStatus: 'not_measured',
+      engineeringTasksCompleted: null,
+      workerPropagationStatus: 'not_implemented',
       systemHealth: 100,
       agentCoordination: 0,
       uptimeMs: 0
@@ -62,7 +65,7 @@ class ASIOrchestrator extends BaseArbiter {
     // ASI coordination
     this.coordinationRules = this.buildCoordinationRules();
     this.synergies = new Map();
-    this.optimizationCycles = 0;
+    this.monitoringCycles = 0;
 
     // Monitoring
     this.monitoringInterval = null;
@@ -476,7 +479,7 @@ class ASIOrchestrator extends BaseArbiter {
     return {
       // When learning velocity drops, trigger self-optimization
       velocityDrop: {
-        condition: (metrics) => metrics.learningVelocity < 1.5,
+        condition: (metrics) => Number.isFinite(metrics.learningVelocity) && metrics.learningVelocity < 1.5,
         action: async () => {
           this.logger.info(`[${this.name}] 🔧 Learning velocity drop detected - triggering self-optimization`);
           await this.triggerSelfOptimization();
@@ -490,24 +493,15 @@ class ASIOrchestrator extends BaseArbiter {
           this.logger.info(`[${this.name}] 🏥 System health degradation - running diagnostics`);
           await this.runSystemDiagnostics();
         }
-      },
-
-      // When optimizations succeed, apply to edge workers
-      optimizationSuccess: {
-        condition: (metrics) => metrics.codeOptimizations > 0,
-        action: async () => {
-          this.logger.info(`[${this.name}] 📈 Optimizations available - propagating to workers`);
-          await this.propagateOptimizations();
-        }
       }
     };
   }
 
   async triggerSelfOptimization() {
-    if (!this.systems.selfModification.arbiter) return;
+    if (!this.systems.selfModification.arbiter) return 'unavailable';
 
     try {
-      await messageBroker.sendMessage({
+      const response = await messageBroker.sendMessage({
         from: this.name,
         to: 'EngineeringSwarmArbiter',
         type: 'optimize_function',
@@ -517,8 +511,10 @@ class ASIOrchestrator extends BaseArbiter {
           strategy: 'parallelization'
         }
       });
+      return response === true || response?.success === true ? 'request_acknowledged' : 'request_unconfirmed';
     } catch (err) {
       this.logger.error(`[${this.name}] Self-optimization failed: ${err.message}`);
+      return 'request_failed';
     }
   }
 
@@ -541,8 +537,7 @@ class ASIOrchestrator extends BaseArbiter {
   }
 
   async propagateOptimizations() {
-    // In a real implementation, this would deploy optimized code to workers
-    this.logger.info(`[${this.name}] 🚀 Propagating optimizations to edge workers...`);
+    return { success: false, status: 'not_implemented', workersUpdated: 0 };
   }
 
   // ═══════════════════════════════════════════════════════════
@@ -558,6 +553,7 @@ class ASIOrchestrator extends BaseArbiter {
     this.performanceMetrics.uptimeMs = Date.now() - this.startTime;
 
     // Query learning velocity
+    this.performanceMetrics.learningVelocity = null;
     if (this.systems.distributedLearning.velocityTracker) {
       try {
         const velocityData = await messageBroker.sendMessage({
@@ -567,7 +563,7 @@ class ASIOrchestrator extends BaseArbiter {
           payload: {}
         });
 
-        if (velocityData && velocityData.currentVelocity) {
+        if (Number.isFinite(velocityData?.currentVelocity)) {
           this.performanceMetrics.learningVelocity = velocityData.currentVelocity;
         }
       } catch (err) {
@@ -575,7 +571,8 @@ class ASIOrchestrator extends BaseArbiter {
       }
     }
 
-    // Query self-modification metrics
+    // A completed engineering task is not proof of an improvement.
+    this.performanceMetrics.engineeringTasksCompleted = null;
     if (this.systems.selfModification.arbiter) {
       try {
         const modData = await messageBroker.sendMessage({
@@ -585,11 +582,9 @@ class ASIOrchestrator extends BaseArbiter {
           payload: {}
         });
 
-        // modData.status.metrics.modificationsSucceeded (or similar)
-        // EngineeringSwarm doesn't have 'modificationsAttempted' in the same structure as SelfModificationArbiter yet
-        // We'll mock it or use what's available
-        if (modData && modData.status && modData.status.metrics) {
-             this.performanceMetrics.codeOptimizations = modData.status.metrics.tasksCompleted || 0;
+        const count = modData?.status?.metrics?.tasksCompleted;
+        if (Number.isSafeInteger(count) && count >= 0) {
+          this.performanceMetrics.engineeringTasksCompleted = count;
         }
       } catch (err) {
         // Silent fail
@@ -603,7 +598,7 @@ class ASIOrchestrator extends BaseArbiter {
       }
     }
 
-    this.optimizationCycles++;
+    this.monitoringCycles++;
   }
 
   async optimizeASI(payload = {}) {
@@ -616,7 +611,7 @@ class ASIOrchestrator extends BaseArbiter {
       optimizations.push({
         system: 'learning',
         action: 'velocity_optimization',
-        triggered: true
+        status: 'tracker_available_no_action'
       });
     }
 
@@ -625,9 +620,8 @@ class ASIOrchestrator extends BaseArbiter {
       optimizations.push({
         system: 'self-modification',
         action: 'code_optimization',
-        triggered: true
+        status: await this.triggerSelfOptimization()
       });
-      await this.triggerSelfOptimization();
     }
 
     // Run Meta-Learning Cycle
@@ -644,7 +638,7 @@ class ASIOrchestrator extends BaseArbiter {
     return {
       success: true,
       optimizations,
-      cycle: this.optimizationCycles
+      monitoringCycle: this.monitoringCycles
     };
   }
 
@@ -695,7 +689,7 @@ class ASIOrchestrator extends BaseArbiter {
         integrationComplete: this.integrationComplete,
         systemsOnline: `${this.systemsOnline}/${this.totalSystems}`,
         uptime: `${uptimeHours} hours`,
-        optimizationCycles: this.optimizationCycles
+        monitoringCycles: this.monitoringCycles
       },
       performance: this.performanceMetrics,
       synergies: Array.from(this.synergies.values()),
@@ -714,7 +708,7 @@ class ASIOrchestrator extends BaseArbiter {
 
     this.logger.info(`[${this.name}] 🧠 ASI Orchestrator shutdown`);
     this.logger.info(`[${this.name}] 📊 Systems integrated: ${this.systemsOnline}/${this.totalSystems}`);
-    this.logger.info(`[${this.name}] 🔄 Optimization cycles: ${this.optimizationCycles}`);
+    this.logger.info(`[${this.name}] Monitoring cycles: ${this.monitoringCycles}`);
 
     await super.shutdown();
   }

@@ -31,4 +31,16 @@ export function diagnoseResearchStagnation({ consecutiveNoQualified = 0, rejecti
     };
 }
 
+export function planResearchCycle({ stagnation, lastExplorationAt, candidateCount = 0,
+    now = Date.now(), explorationIntervalMs = 7 * 86400_000 } = {}) {
+    if (!['accumulate_prospective_evidence', 'change_hypothesis_family'].includes(stagnation?.phase)
+        || candidateCount <= 0)
+        return { mode: 'explore', reason: 'fresh_hypothesis_search_needed' };
+    const elapsed = now - Date.parse(lastExplorationAt || '');
+    if (!Number.isFinite(elapsed) || elapsed >= explorationIntervalMs)
+        return { mode: 'explore', reason: 'scheduled_hypothesis_refresh' };
+    return { mode: 'observe', reason: 'recheck_frozen_candidates_on_new_market_data',
+        nextExplorationAt: new Date(Date.parse(lastExplorationAt) + explorationIntervalMs).toISOString() };
+}
+
 export default diagnoseResearchStagnation;

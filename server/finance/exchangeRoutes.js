@@ -5,9 +5,11 @@
  */
 
 import express from 'express';
-import exchangeCredentials from './ExchangeCredentialsService.js';
-import alpacaService from './AlpacaService.js';
+import defaultCredentials from './ExchangeCredentialsService.js';
+import defaultAlpaca from './AlpacaService.js';
 
+export function createExchangeRoutes({credentials=defaultCredentials,alpaca=defaultAlpaca,fetchImpl=globalThis.fetch}={}) {
+const exchangeCredentials=credentials,alpacaService=alpaca,fetch=fetchImpl;
 const router = express.Router();
 
 /**
@@ -167,7 +169,8 @@ router.post('/test', async (req, res) => {
         if (exchange === 'alpaca_paper' || exchange === 'alpaca_live' || exchange === 'alpaca') {
             const isPaper = exchange !== 'alpaca_live';
             try {
-                await alpacaService.connect(apiKey, secretKey, isPaper, true, exchange, baseUrl || null);
+                const connected=await alpacaService.connect(apiKey, secretKey, isPaper, true, exchange, baseUrl || null);
+                if(connected?.credentialsSaved!==true) return res.status(500).json({success:false,credentialsSaved:false,error:'The connection was tested, but credentials were not confirmed saved.'});
                 connectionResult = {
                     connected: true,
                     accountValue: alpacaService.accountInfo?.portfolio_value || 'N/A',
@@ -185,22 +188,27 @@ router.post('/test', async (req, res) => {
 
         // ── BINANCE: Test via public API ping + account info ──
         else if (exchange === 'binance') {
+            let credentialsSaved=false;
             try {
+                if(testnet!==undefined&&typeof testnet!=='boolean') return res.status(400).json({success:false,credentialsSaved:false,error:'testnet must be a boolean.'});
+                const useTestnet=testnet??true;
                 // Public API ping (no auth needed) — verifies network connectivity
                 const pingRes = await fetch('https://api.binance.com/api/v3/ping', { signal: AbortSignal.timeout(5000) });
                 if (!pingRes.ok) throw new Error('Binance API unreachable');
 
                 // Save credentials first
-                exchangeCredentials.saveCredentials(exchange, {
-                    apiKey, secretKey, testnet: testnet ?? true
+                const saved=exchangeCredentials.saveCredentials(exchange, {
+                    apiKey, secretKey, testnet: useTestnet
                 });
+                if(!saved) return res.status(500).json({success:false,credentialsSaved:false,error:'Credentials could not be saved.'});
+                credentialsSaved=true;
 
                 // Test authenticated endpoint (account info)
                 const timestamp = Date.now();
                 const { createHmac } = await import('crypto');
                 const queryString = `timestamp=${timestamp}`;
                 const signature = createHmac('sha256', secretKey).update(queryString).digest('hex');
-                const baseUrl = testnet ? 'https://testnet.binance.vision' : 'https://api.binance.com';
+                const baseUrl = useTestnet ? 'https://testnet.binance.vision' : 'https://api.binance.com';
                 const acctRes = await fetch(
                     `${baseUrl}/api/v3/account?${queryString}&signature=${signature}`,
                     { headers: { 'X-MBX-APIKEY': apiKey }, signal: AbortSignal.timeout(10000) }
@@ -210,8 +218,8 @@ router.post('/test', async (req, res) => {
                     const acctData = await acctRes.json();
                     connectionResult = {
                         connected: true,
-                        mode: testnet ? 'Testnet' : 'Live',
-                        message: `Binance ${testnet ? 'Testnet' : 'Live'} connected — ${acctData.balances?.length || 0} assets`
+                        mode: useTestnet ? 'Testnet' : 'Live',
+                        message: `Binance ${useTestnet ? 'Testnet' : 'Live'} connected — ${acctData.balances?.length || 0} assets`
                     };
                 } else {
                     const errBody = await acctRes.json().catch(() => ({}));
@@ -225,7 +233,7 @@ router.post('/test', async (req, res) => {
                 return res.status(400).json({
                     success: false,
                     error: `Binance connection failed: ${binanceErr.message}`,
-                    credentialsSaved: false
+                    credentialsSaved
                 });
             }
         }
@@ -244,4 +252,6 @@ router.post('/test', async (req, res) => {
     }
 });
 
-export default router;
+return router;
+}
+export default createExchangeRoutes();

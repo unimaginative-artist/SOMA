@@ -1,8 +1,8 @@
 /**
  * server/loaders/authMiddleware.js
  *
- * SOMA Enterprise API Security Layer (Zero Trust Architecture)
- * Validates API keys or JWTs for sensitive endpoints.
+ * Compatibility API-key/operator gate for selected sensitive endpoints.
+ * Signed Studio sessions are a separate mechanism; this is not a JWT validator.
  */
 
 import crypto from 'crypto';
@@ -19,7 +19,7 @@ function timingSafeMatch(provided, expected) {
 /**
  * Enterprise Authentication Middleware
  *
- * Accepts: requests from this machine, SOMA_API_KEY (only if actually configured),
+ * Accepts: approved desktop-local requests (disabled in production), SOMA_API_KEY (only if actually configured),
  * or the operator credential. There is deliberately no built-in fallback key — the
  * old hardcoded development key was public in source and unlocked trading halt/resume,
  * stored credentials, Kevin SMS config and brain config for anyone on the network.

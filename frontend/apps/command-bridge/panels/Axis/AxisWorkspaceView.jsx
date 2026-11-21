@@ -1866,7 +1866,7 @@ function FileWorkspace({ project, pendingFile, setPendingFile, onExtract, modeCo
           <div style={{ display: 'flex', gap: 5 }}>
             <input value={rootInput} onChange={e => setRootInput(e.target.value)}
               onKeyDown={e => { if (e.key === 'Enter') applyRoot(rootInput); if (e.key === 'Escape') setEditingRoot(false); }}
-              placeholder="e.g. C:\Users\YOUR_USER\Documents"
+              placeholder="e.g. C:\Users\owner\Documents"
               autoFocus
               style={{ flex: 1, background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 5, padding: '5px 9px', fontSize: 11, color: '#e8edf5', outline: 'none', fontFamily: 'monospace' }}
             />

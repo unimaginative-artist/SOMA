@@ -1,9 +1,20 @@
+import { regimeMatchesAllowed } from './RegimeTaxonomy.js';
+
 export const TRADING_ECONOMICS_VERSION = 'alpaca_crypto_spot_v2_2026_07';
 
 export const ALPACA_CRYPTO_FEES = Object.freeze({
     makerBps: 15,
     takerBps: 25
 });
+
+export const ALPACA_EQUITY_FEES = Object.freeze({
+    makerBps: 0,
+    takerBps: 0
+});
+
+export const DEFAULT_LIQUID_EQUITY_ETFS = Object.freeze([
+    'SPY', 'QQQ', 'GLD', 'TLT', 'IBIT', 'NVDA', 'AAPL'
+]);
 
 export const PAPER_CAPITAL_LADDER = Object.freeze([
     { notional: 250, minClosedTrades: 0, minProfitFactor: 0, minNetPnl: -Infinity, minExpectancy: -Infinity, maxDrawdownPct: Infinity },
@@ -20,6 +31,31 @@ export function normalizeTradingSymbol(value = '') {
 
 export function isAlpacaSpotCrypto(value = '') {
     return /^(BTC|ETH|SOL|LTC|LINK|AVAX)(-USD)?$/i.test(String(value || '').trim());
+}
+
+export function isAlpacaEquity(value = '') {
+    const raw = String(value || '').trim().toUpperCase();
+    if (!raw || raw.includes('-') || raw.includes('/') || isAlpacaSpotCrypto(raw)) return false;
+    return /^[A-Z][A-Z0-9.]{0,5}$/.test(raw);
+}
+
+export function feesForSymbol(symbol = '') {
+    if (isAlpacaEquity(symbol)) {
+        return {
+            venue: 'alpaca_securities',
+            assetClass: 'equity',
+            makerBps: ALPACA_EQUITY_FEES.makerBps,
+            takerBps: ALPACA_EQUITY_FEES.takerBps,
+            baseSpreadBps: 2
+        };
+    }
+    return {
+        venue: 'alpaca_crypto_spot',
+        assetClass: 'crypto',
+        makerBps: ALPACA_CRYPTO_FEES.makerBps,
+        takerBps: ALPACA_CRYPTO_FEES.takerBps,
+        baseSpreadBps: 6
+    };
 }
 
 export function enforceVenueCompatibility(candidate = {}) {
@@ -44,6 +80,15 @@ export function enforceVenueCompatibility(candidate = {}) {
         // but cannot promote them into this executor yet.
         next.compiledStrategy.dsl.execution.style = next.compiledStrategy.dsl.execution.style || 'taker_market';
         next.compiledStrategy.dsl.risk.shortingAllowed = false;
+    } else if (isAlpacaEquity(symbol)) {
+        next.compiledStrategy.dsl.entry.direction = next.compiledStrategy.dsl.entry.direction || 'long_only';
+        next.compiledStrategy.dsl.execution.venue = 'alpaca_securities';
+        const requestedTimeframe = String(next.compiledStrategy.dsl.execution.timeframe || '1D').toUpperCase();
+        next.compiledStrategy.dsl.execution.timeframe = ({
+            '15MIN': '15Min', '1H': '1H', '4H': '4H', '1D': '1D'
+        })[requestedTimeframe] || '1D';
+        next.compiledStrategy.dsl.execution.style = next.compiledStrategy.dsl.execution.style || 'taker_market';
+        next.compiledStrategy.dsl.risk.shortingAllowed = next.compiledStrategy.dsl.entry.direction !== 'long_only';
     }
     next.compiledStrategy.economicsVersion = TRADING_ECONOMICS_VERSION;
     next.economicsVersion = TRADING_ECONOMICS_VERSION;
@@ -59,13 +104,7 @@ export function candidateEconomicsAreCurrent(candidate = {}, report = {}) {
 }
 
 export function regimeAllowed(regime, allowedRegimes = []) {
-    const allowed = Array.isArray(allowedRegimes) ? allowedRegimes.map(value => String(value).toUpperCase()) : [];
-    if (!allowed.length || allowed.includes('ALL')) return true;
-    const normalized = String(regime || 'UNKNOWN').toUpperCase();
-    if (allowed.includes(normalized)) return true;
-    if (allowed.includes('TRENDING') && normalized.startsWith('TRENDING')) return true;
-    if (allowed.includes('NON_RANGING') && normalized !== 'RANGING') return true;
-    return false;
+    return regimeMatchesAllowed(regime, allowedRegimes);
 }
 
 export function summarizeClosedTradeEvidence(trades = []) {
@@ -155,7 +194,8 @@ export function deflatedSharpeProbability(returns = [], trials = 1) {
     const sharpe = mean / std;
     const k = Math.max(1, Number(trials) || 1);
     const gamma = 0.5772156649;
-    const benchmarkSharpe = k <= 1 ? 0 : std / Math.sqrt(n) * (
+    // Expected max Sharpe under null has std dev 1 / sqrt(n - 1) (dimensionless Sharpe units)
+    const benchmarkSharpe = k <= 1 ? 0 : (1 / Math.sqrt(Math.max(2, n - 1))) * (
         (1 - gamma) * inverseNormalCdf(1 - 1 / k)
         + gamma * inverseNormalCdf(1 - 1 / (k * Math.E))
     );

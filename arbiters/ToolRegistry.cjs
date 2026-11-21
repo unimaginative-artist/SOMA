@@ -346,6 +346,59 @@ class ToolRegistry extends EventEmitter {
       metadata: { createdBy: 'system', safe: true }
     });
 
+    // Web Search Tool
+    this.registerTool({
+      name: 'web_search',
+      description: 'Search the public web for real-time information, documentation, current events, and facts. Returns authoritative URLs, titles, and snippets.',
+      category: 'web',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query' },
+          maxResults: { type: 'number', description: 'Maximum results to return (default: 5)', default: 5 }
+        },
+        required: ['query']
+      },
+      handler: async (params) => {
+        try {
+          const { BraveSearchAdapter } = require('../cognitive/BraveSearchAdapter.cjs');
+          const adapter = new BraveSearchAdapter({ maxResults: params.maxResults || 5 });
+          const searchRes = await adapter.search(params.query);
+          return searchRes;
+        } catch (e) {
+          const { WebCrawlerWorker } = require('../workers/WebCrawlerWorker.cjs');
+          const crawler = new WebCrawlerWorker({ maxPages: params.maxResults || 5 });
+          const crawlRes = await crawler.crawl({ target: 'portal', query: params.query, maxPages: params.maxResults || 5 });
+          return crawlRes;
+        }
+      },
+      metadata: { createdBy: 'system', safe: true }
+    });
+
+    // Web Scrape Tool
+    this.registerTool({
+      name: 'web_scrape',
+      description: 'Scrape and extract clean text, title, and content from a public webpage URL.',
+      category: 'web',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'The webpage URL to scrape' }
+        },
+        required: ['url']
+      },
+      handler: async (params) => {
+        const { WebCrawlerWorker } = require('../workers/WebCrawlerWorker.cjs');
+        const crawler = new WebCrawlerWorker();
+        await crawler.crawlGenericPage(params.url);
+        if (crawler.crawledData.length > 0) {
+          return { success: true, page: crawler.crawledData[0] };
+        }
+        return { success: false, error: `Could not extract readable content from ${params.url}` };
+      },
+      metadata: { createdBy: 'system', safe: true }
+    });
+
     console.log(`[${this.name}] 🔧 Registered ${this.tools.size} built-in tools`);
   }
 

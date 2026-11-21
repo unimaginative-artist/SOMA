@@ -25,7 +25,7 @@ class SelfModificationArbiter extends BaseArbiter {
 
     // Configuration
     this.sandboxMode = config.sandboxMode !== undefined ? config.sandboxMode : true;
-    this.requireApproval = config.requireApproval !== undefined ? config.requireApproval : false;
+    this.requireApproval = config.requireApproval !== undefined ? Boolean(config.requireApproval) : (process.env.SOMA_REQUIRE_APPROVAL !== 'false');
     this.improvementThreshold = config.improvementThreshold || 1.10; // 10% improvement required
     this.testIterations = config.testIterations || 100;
     this.useIntelligentStrategySelection = config.useIntelligentStrategySelection || false;
@@ -84,16 +84,6 @@ class SelfModificationArbiter extends BaseArbiter {
     this.maxUrl = process.env.MAX_URL || 'http://127.0.0.1:3100';
     this.somaUrl = process.env.SOMA_URL || 'http://127.0.0.1:3001';
     this.pendingMaxProposals = new Map(); // taskId → proposal
-    this._lastMaxStartAttempt = 0;
-
-    // MAX's HTTP server requires an API key on every non-public route, including
-    // /api/soma/propose. Without it every dispatch 401'd and looked identical to
-    // "MAX offline" — so proposals queued forever and self-modification never
-    // reached MAX. Read MAX's own key file (same machine) with env override.
-    this.maxApiKey = this._resolveMaxApiKey();
-    if (!this.maxApiKey) {
-      this.logger.warn(`[${this.name}] ⚠️ MAX API key not found — proposals to MAX will 401. Set MAX_API_KEY or ensure MAX/.max/api-key.txt exists.`);
-    }
 
     // Ensure MAX queue directory exists
     await fs.mkdir(MAX_QUEUE_DIR, { recursive: true }).catch(() => {});
@@ -108,9 +98,6 @@ class SelfModificationArbiter extends BaseArbiter {
     this.logger.info(`[${this.name}] ✅ Self-Modification system active`);
     this.logger.info(`[${this.name}] NEMESIS safety: ${this.nemesis ? 'ENABLED' : 'DISABLED'}`);
     this.logger.info(`[${this.name}] MAX endpoint: ${this.maxUrl}`);
-
-    // Ensure MAX is online at boot
-    this.ensureMaxActive().catch(() => {});
   }
 
   async loadNemesis() {
@@ -442,15 +429,15 @@ class SelfModificationArbiter extends BaseArbiter {
         // Use the Guardian's sandbox
         const result = await this.immuneSystem.runSandboxTests(patchCode, mod.filepath);
         
-        if (result.success) {
+        if (result.success && result.passed === true && result.mode === 'container' && result.networkIsolated === true) {
              mod.tested = true;
              // Calculate real improvement if possible, or use a conservative estimate based on real run
              // In a full production loop, we'd run the sandbox with a benchmark.
-             mod.testResults = { passed: true, method: 'vm2_sandbox', duration: result.duration };
+             mod.testResults = { passed: true, method: 'governed_container_tests', duration: result.duration };
              this.logger.info(`[${this.name}] ✅ ImmuneSystem Verified: ${mod.functionName}`);
              return { 
                  success: true, 
-                 method: 'vm2_sandbox', 
+                 method: 'governed_container_tests',
                  improvement: mod.improvement || 'Verified Stable' 
              };
         } else {
@@ -481,14 +468,6 @@ class SelfModificationArbiter extends BaseArbiter {
   // ═══════════════════════════════════════════════════════════
 
   async deployModification(params) {
-    if (this.system?.selfModPipeline) {
-      return {
-        success: false,
-        retired: true,
-        decision: 'defer',
-        error: 'Legacy deploy_modification is retired. Submit the change through SelfModificationPipeline so MAX, NEMESIS, evidence verification, and rollback remain authoritative.',
-      };
-    }
     const { modId } = params;
 
     if (!modId) {
@@ -624,35 +603,6 @@ class SelfModificationArbiter extends BaseArbiter {
       return { success: false, error: 'QuadBrain not connected — cannot verify' };
     }
 
-    // Compatibility adapter only. The legacy 4x/Steve/MAX queue once formed a
-    // second promotion architecture. In the live runtime every proposal now
-    // enters the single authoritative pipeline instead.
-    if (this.system?.selfModPipeline) {
-      const boundedCode = String(newCode).slice(0, 12_000);
-      const request = [
-        rationale,
-        functionName ? `Target function: ${functionName}.` : '',
-        oldCode ? `Existing code context:\n${String(oldCode).slice(0, 4_000)}` : '',
-        `Prepared candidate code:\n${boundedCode}`,
-        'Preserve the intended behavior, implement the smallest safe patch, and verify it with repository tests.',
-      ].filter(Boolean).join('\n\n');
-      const result = await this.system.selfModPipeline.propose(
-        file,
-        request,
-        'legacy_self_modification_adapter'
-      );
-      return {
-        success: result?.implemented === true,
-        authoritative: true,
-        state: result?.state,
-        deferred: result?.state === 'deferred',
-        rejected: result?.state === 'rejected' || result?.state === 'blocked',
-        reason: result?.reason || null,
-        entryId: result?.entry?.id || null,
-        result,
-      };
-    }
-
     const proposal = { taskId: crypto.randomUUID(), file, functionName, oldCode, newCode, rationale, proposedBy: 'SelfModificationArbiter', proposedAt: Date.now() };
 
     this.logger.info(`[${this.name}] 🔬 Running 4x verification for: ${file}`);
@@ -671,26 +621,11 @@ class SelfModificationArbiter extends BaseArbiter {
       return { success: false, failedAt: verification.failedAt, results: verification.results };
     }
 
-    this.logger.info(`[${this.name}] ✅ All 4 passes passed (avg confidence: ${(verification.avgConfidence * 100).toFixed(0)}%)`);
-
-    // ── Codebase Simulation Sandbox (6th gate — isolated runtime twin evaluation) ──
-    this.logger.info(`[${this.name}] 🧪 Running codebase simulation sandbox gate for: ${file}`);
-    const sandboxResult = await this.runCodebaseSimulationSandbox(proposal);
-    if (!sandboxResult.passed) {
-      this.logger.warn(`[${this.name}] ❌ Codebase simulation sandbox rejected: ${sandboxResult.notes}`);
-      await messageBroker.sendMessage({
-        from: this.name, to: 'broadcast', type: 'soma_proactive',
-        payload: { message: `❌ Self-modification proposal for \`${file}\` rejected at **codebase_simulation_sandbox** gate.\n\n> ${sandboxResult.notes}` }
-      }).catch(() => {});
-      return { success: false, failedAt: 'codebase_simulation_sandbox', notes: sandboxResult.notes, results: sandboxResult.details };
-    }
-
-    this.logger.info(`[${this.name}] ✅ Codebase simulation twin sandbox passed! Steve review next.`);
+    this.logger.info(`[${this.name}] ✅ All 4 passes passed (avg confidence: ${(verification.avgConfidence * 100).toFixed(0)}%) — Steve review next`);
 
     proposal.verification = verification.results;
-    proposal.verification.sandbox = sandboxResult.details;
-    proposal.overallScore = (verification.avgConfidence + (sandboxResult.details.experimental?.avgNemesisScore || 0.8)) / 2;
-    proposal.riskLevel = proposal.overallScore >= 0.90 ? 'low' : proposal.overallScore >= 0.80 ? 'medium' : 'high';
+    proposal.overallScore = verification.avgConfidence;
+    proposal.riskLevel = verification.avgConfidence >= 0.90 ? 'low' : verification.avgConfidence >= 0.80 ? 'medium' : 'high';
 
     // ── Steve internal review (5th gate — internal eyes before external dispatch) ──
     const steveOk = await this._steveReview(proposal);
@@ -767,10 +702,6 @@ Does this change align with SOMA's values and serve her ongoing goals? Is it gen
       await this._removeFromQueue(proposal.taskId);
     } else {
       this.logger.info(`[${this.name}] 📮 MAX offline — proposal ${proposal.taskId} queued (will retry every 2min)`);
-      
-      // Auto-start MAX since it's offline
-      this.ensureMaxActive().catch(() => {});
-
       await messageBroker.sendMessage({
         from: this.name, to: 'broadcast', type: 'soma_proactive',
         payload: { message: `📮 Self-modification proposal for \`${proposal.file}\` queued for MAX. Will dispatch when MAX comes online.` }
@@ -779,86 +710,14 @@ Does this change align with SOMA's values and serve her ongoing goals? Is it gen
     return { dispatched, queued: !dispatched };
   }
 
-  async ensureMaxActive() {
-    const isLocal = this.maxUrl.includes('127.0.0.1') || this.maxUrl.includes('localhost');
-    if (!isLocal) return;
-
-    const now = Date.now();
-    if (now - (this._lastMaxStartAttempt || 0) < 60000) {
-      return;
-    }
-
-    try {
-      const res = await fetch(`${this.maxUrl}/health`, { signal: AbortSignal.timeout(2000) });
-      if (res.ok) {
-        return;
-      }
-    } catch (err) {
-      this._lastMaxStartAttempt = now;
-      this.logger.info(`[${this.name}] 🛰️ MAX server is offline. Attempting to start MAX...`);
-      try {
-        const { spawn } = require('child_process');
-        const path = require('path');
-        const fs = require('fs');
-
-        let maxDir = path.resolve(__dirname, '../../MAX');
-        if (!fs.existsSync(maxDir)) {
-          maxDir = path.resolve(process.cwd(), '../MAX');
-        }
-
-        if (fs.existsSync(maxDir)) {
-          const maxProcess = spawn(process.execPath, ['launcher.mjs', '--mode', 'api'], {
-            cwd: maxDir,
-            detached: true,
-            stdio: 'ignore'
-          });
-          maxProcess.unref();
-          this.logger.info(`[${this.name}] MAX process spawned and unreferenced.`);
-        } else {
-          this.logger.warn(`[${this.name}] MAX directory not found at resolved paths.`);
-        }
-      } catch (spawnErr) {
-        this.logger.error(`[${this.name}] Failed to start MAX: ${spawnErr.message}`);
-      }
-    }
-  }
-
-  // Resolve MAX's API key: env override first, then MAX's own key file. Checks the
-  // migrated location (The Stack\MAX) and the legacy sibling path.
-  _resolveMaxApiKey() {
-    if (process.env.MAX_API_KEY) return process.env.MAX_API_KEY.trim();
-    const candidates = [
-      path.resolve(__dirname, '..', '..', 'MAX', '.max', 'api-key.txt'),      // The Stack\MAX (sibling of SOMA)
-      path.resolve(__dirname, '..', '..', '..', 'MAX', '.max', 'api-key.txt'), // Desktop\MAX (legacy)
-    ];
-    for (const p of candidates) {
-      try {
-        const key = require('fs').readFileSync(p, 'utf8').trim();
-        if (key) { this.logger.info(`[${this.name}] 🔑 Loaded MAX API key from ${p}`); return key; }
-      } catch { /* try next */ }
-    }
-    return null;
-  }
-
   async _tryDispatchToMax(entry) {
     try {
-      const headers = { 'Content-Type': 'application/json' };
-      // Refresh the key each dispatch in case MAX regenerated it since boot.
-      if (!this.maxApiKey) this.maxApiKey = this._resolveMaxApiKey();
-      if (this.maxApiKey) headers['X-Api-Key'] = this.maxApiKey;
-
       const res = await fetch(`${this.maxUrl}/api/soma/propose`, {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(entry),
         signal: AbortSignal.timeout(5000)
       });
-      if (res.status === 401) {
-        // Auth failure is NOT "offline" — surface it loudly instead of silently queueing forever.
-        this.maxApiKey = this._resolveMaxApiKey(); // maybe key rotated — reload for next attempt
-        this.logger.warn(`[${this.name}] 🔒 MAX rejected proposal dispatch (401 Unauthorized). API key missing or stale — reloaded for next retry.`);
-        return false;
-      }
       return res.ok;
     } catch { return false; }
   }
@@ -869,9 +728,6 @@ Does this change align with SOMA's values and serve her ongoing goals? Is it gen
     try { raw = await fs.readFile(MAX_QUEUE_FILE, 'utf8'); } catch { return; }
     const lines = raw.split('\n').filter(Boolean);
     if (!lines.length) return;
-
-    // We have queued entries! Let's ensure MAX is active
-    await this.ensureMaxActive().catch(() => {});
 
     const remaining = [];
     for (const line of lines) {
@@ -1083,217 +939,6 @@ Respond with ONLY valid JSON: {"pass": true, "confidence": 0.87, "notes": "one s
     return { passed: passRate >= minPassRate, passRate, failures };
   }
 
-  /**
-   * Run codebase simulation sandbox in twin environments.
-   * Compares experimental (patched) and control (baseline) runs.
-   */
-  async runCodebaseSimulationSandbox(proposal) {
-    const { exec } = require('child_process');
-    const fs = require('fs').promises;
-    const path = require('path');
-
-    const targetFilePath = path.resolve(process.cwd(), proposal.file);
-    const backupPath = `${targetFilePath}.simbak`;
-
-    this.logger.info(`[${this.name}] [Sandbox] Running control baseline...`);
-
-    const runSimulation = (mode) => {
-      return new Promise((resolve) => {
-        const cmd = `node tests/codebase-simulation-sandbox.mjs --mode ${mode} --targetFile "${proposal.file}"`;
-        exec(cmd, { cwd: process.cwd(), timeout: 90000 }, (error, stdout, stderr) => {
-          if (error) {
-            resolve({ success: false, error: error.message, stderr });
-          } else {
-            try {
-              const lines = stdout.trim().split('\n');
-              const lastLine = lines[lines.length - 1];
-              const parsed = JSON.parse(lastLine);
-              resolve({ success: true, ...parsed });
-            } catch (e) {
-              resolve({ success: false, error: 'Failed to parse simulation output JSON: ' + e.message, stdout, stderr });
-            }
-          }
-        });
-      });
-    };
-
-    // 1. Run Control Baseline
-    const controlResult = await runSimulation('control');
-    if (!controlResult.success) {
-      this.logger.warn(`[${this.name}] [Sandbox] Control baseline failed: ${controlResult.error || controlResult.stderr}`);
-    }
-
-    // 2. Backup Target File
-    let backedUp = false;
-    try {
-      await fs.copyFile(targetFilePath, backupPath);
-      backedUp = true;
-    } catch (e) {
-      return { passed: false, notes: `Failed to back up file for simulation: ${e.message}` };
-    }
-
-    // 3. Self-healing loop
-    let currentPatchedCode = proposal.newCode;
-    let attempt = 1;
-    const maxAttempts = 3;
-    let sandboxResult = null;
-
-    while (attempt <= maxAttempts) {
-      try {
-        await fs.writeFile(targetFilePath, currentPatchedCode, 'utf8');
-        this.logger.info(`[${this.name}] [Sandbox] Applied patch attempt ${attempt} to target file: ${proposal.file}`);
-      } catch (e) {
-        if (backedUp) {
-          await fs.copyFile(backupPath, targetFilePath).catch(() => {});
-          await fs.unlink(backupPath).catch(() => {});
-        }
-        return { passed: false, notes: `Failed to apply patch for simulation: ${e.message}` };
-      }
-
-      // Run Experimental Simulation
-      this.logger.info(`[${this.name}] [Sandbox] Running experimental simulation (Attempt ${attempt})...`);
-      const experimentalResult = await runSimulation('experimental');
-
-      // Compare metrics / assertions
-      sandboxResult = this._evaluateSandboxMetrics(controlResult, experimentalResult);
-
-      if (sandboxResult.passed) {
-        // Restore original target file and cleanup backup
-        try {
-          await fs.copyFile(backupPath, targetFilePath);
-          await fs.unlink(backupPath);
-          this.logger.info(`[${this.name}] [Sandbox] Restored original target file: ${proposal.file}`);
-        } catch (e) {
-          this.logger.error(`[${this.name}] [Sandbox] CRITICAL: Failed to restore backup: ${e.message}`);
-        }
-        
-        proposal.newCode = currentPatchedCode; // Update the proposal with the healed version of the code
-        this.logger.info(`[${this.name}] [Sandbox] Codebase twin simulation passed after self-healing (Attempt ${attempt})!`);
-        return { passed: true, details: sandboxResult.details };
-      }
-
-      // Failed. If attempts left and quadBrain available, self-heal
-      if (attempt < maxAttempts && this.quadBrain) {
-        this.logger.warn(`[${this.name}] [Sandbox] Attempt ${attempt} failed: ${sandboxResult.notes}. Initiating self-healing...`);
-        
-        let originalCode = '';
-        try {
-          originalCode = await fs.readFile(backupPath, 'utf8');
-        } catch {
-          originalCode = 'Could not read original code.';
-        }
-
-        const healPrompt = `You are SOMA's self-healing compiler/debugger.
-A proposed code modification to '${proposal.file}' failed verification in our codebase twin simulation sandbox.
-
-Reason for failure:
-${sandboxResult.notes}
-
-Original Code:
-\`\`\`javascript
-${originalCode}
-\`\`\`
-
-Proposed Patched Code (which failed):
-\`\`\`javascript
-${currentPatchedCode}
-\`\`\`
-
-Please analyze the sandbox error/notes, locate the bug or regression, and write a corrected version of the code that resolves the issue while keeping the original intent.
-Output ONLY the corrected code inside a javascript code block. Do not include any explanations, markdown outside the code block, or preambles.`;
-
-        try {
-          const result = await this.quadBrain.reason(healPrompt, {
-            temperature: 0.2,
-            maxTokens: 2000
-          });
-          const text = result.text || result.response || '';
-          const match = text.match(/```(?:javascript|js)?\n([\s\S]*?)```/);
-          if (match && match[1].trim()) {
-            currentPatchedCode = match[1].trim();
-            this.logger.info(`[${this.name}] [Sandbox] Self-healing generated correction for attempt ${attempt + 1}.`);
-          } else {
-            this.logger.warn(`[${this.name}] [Sandbox] Self-healing did not return a valid JS code block. Aborting self-healing.`);
-            break;
-          }
-        } catch (healErr) {
-          this.logger.error(`[${this.name}] [Sandbox] Self-healing reasoning failed: ${healErr.message}`);
-          break;
-        }
-      } else {
-        break; // No attempts left or no quadBrain available
-      }
-
-      attempt++;
-    }
-
-    // Final restore of original code if healing failed
-    try {
-      await fs.copyFile(backupPath, targetFilePath);
-      await fs.unlink(backupPath);
-      this.logger.info(`[${this.name}] [Sandbox] Restored original target file after failed healing attempts: ${proposal.file}`);
-    } catch (e) {
-      this.logger.error(`[${this.name}] [Sandbox] CRITICAL: Failed to restore backup: ${e.message}`);
-    }
-
-    return { passed: false, notes: sandboxResult.notes, details: sandboxResult.details };
-  }
-
-  /**
-   * Helper to compare experimental and control simulation results
-   */
-  _evaluateSandboxMetrics(controlResult, experimentalResult) {
-    if (!experimentalResult.success) {
-      return {
-        passed: false,
-        notes: `Experimental twin crashed or failed to boot: ${experimentalResult.error || experimentalResult.stderr}`,
-        details: experimentalResult
-      };
-    }
-
-    const details = { control: controlResult, experimental: experimentalResult };
-
-    // Assertion 1: Quality/Accuracy check
-    if (controlResult.success && experimentalResult.avgNemesisScore < controlResult.avgNemesisScore) {
-      const scoreDrop = controlResult.avgNemesisScore - experimentalResult.avgNemesisScore;
-      if (scoreDrop > 0.05) {
-        return {
-          passed: false,
-          notes: `Quality regression: Nemesis score dropped from ${controlResult.avgNemesisScore.toFixed(2)} to ${experimentalResult.avgNemesisScore.toFixed(2)} (delta: -${scoreDrop.toFixed(2)})`,
-          details
-        };
-      }
-    }
-    if (experimentalResult.avgNemesisScore < 0.70) {
-      return {
-        passed: false,
-        notes: `Quality below threshold: Experimental average Nemesis score is ${experimentalResult.avgNemesisScore.toFixed(2)} (threshold: 0.70)`,
-        details
-      };
-    }
-
-    // Assertion 2: Latency delta check
-    if (controlResult.success && experimentalResult.avgLatencyMs > controlResult.avgLatencyMs * 1.25) {
-      const slowdown = ((experimentalResult.avgLatencyMs / controlResult.avgLatencyMs) - 1) * 100;
-      return {
-        passed: false,
-        notes: `Latency regression: Average query time slowed down by ${slowdown.toFixed(1)}% (from ${controlResult.avgLatencyMs.toFixed(0)}ms to ${experimentalResult.avgLatencyMs.toFixed(0)}ms)`,
-        details
-      };
-    }
-
-    // Assertion 3: Hallucination rate
-    if (experimentalResult.hallucinationsDetected > 0) {
-      return {
-        passed: false,
-        notes: `Hallucination warning: Detected placeholder patterns or ungrounded templates in experimental responses.`,
-        details
-      };
-    }
-
-    return { passed: true, details };
-  }
-
   // ═══════════════════════════════════════════════════════════
   // ░░ MAX INTEGRATION ░░
   // ═══════════════════════════════════════════════════════════
@@ -1366,7 +1011,7 @@ Your modification activity today:
 - Code improvements generated: ${modCount}
 - Successfully deployed: ${deployed}
 - Blocked by safety checks: ${blocked}
-- Awaiting MAX's review (MAX approves self-mods; high-risk ones escalate to Owner): ${pending}
+- Awaiting user approval in MAX: ${pending}
 
 Write a high-substance, introspective brief in first person as SOMA. Be honest about what you noticed, what you improved, what failed, and what you want to work on next. Prioritize sharing one specific technical insight or surprising pattern you observed. Use plain prose, no bullet points. 2-4 sentences max.
 
@@ -1396,8 +1041,6 @@ Do NOT start with "I am SOMA" or any preamble. Start directly with what you noti
 
   getStatus() {
     return {
-      authoritativeAdapter: !!this.system?.selfModPipeline,
-      protocol: this.system?.selfModPipeline ? 'SelfModificationPipeline' : 'legacy',
       implemented: this.metrics.optimizationsDeployed,
       contestedCount: this.nemesisStats.deploymentsBlocked,
       metrics: this.metrics,

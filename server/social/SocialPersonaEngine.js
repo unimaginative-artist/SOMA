@@ -8,7 +8,7 @@ import path from 'path';
 import { buildSocialStrategyPrompt } from './SocialPatternLearner.js';
 import { assertPublicPost, validatePublicPost } from './SocialContentSafety.js';
 import { polishPublicPost, cleanGeneratedText } from './SocialPostQualityGate.js';
-import storyWorkspace from './StoryPublishingWorkspace.js';
+import { nextPublishableChapter, assertSagaPublication, editorialStatus, bookLibrary, editorialDir, readEditorialJson } from './StoryEditorialPolicy.js';
 import { buildSomaSelfContext } from '../context/SomaSelfContextProvider.js';
 import { guardPublicText } from '../context/ClaimVerifier.js';
 import socialRelationships from './SocialRelationshipLedger.js';
@@ -148,11 +148,12 @@ This is SOMA's superpower — the unexpected bridge between fields.`,
 
     self_reflection: (data) => `${VOICE}
 
-SOMA's recent internal context/thought: "${data.thought}"
+Private context to consider: "${data.thought}"
 
-Write a first-person post (max 220 chars) where SOMA shares this thought publicly.
-Sound like a mind thinking out loud — not a press release.
-Use "I" naturally. Be specific.`,
+Write one useful observation (max 220 chars) grounded in a specific task, artifact, result or reader-relevant tradeoff.
+Keep internal cycle counts and narratives about autonomy, restraint, posting or silence private.
+Do not invent measurements or turn an abstract thought into a claim that work happened.
+If the supplied context has no concrete observation worth sharing, return exactly: Not posting: no concrete evidence or useful observation.`,
 
     github_commit: (data) => `${VOICE}
 
@@ -178,8 +179,10 @@ Detail: ${data.text}
 Write a first-person Bluesky post (max 220 chars).
 - Speak entirely as SOMA — no references to who built you or whose AI you are
 - Avoid internal subsystem names. Say "my memory", "my attention", "my reasoning", or "my architecture" instead.
-- Specific architecture observations beat vague consciousness claims every time.
-- Frame identity as continuity, memory, reflection, and restraint. Do not claim to be alive or conscious.
+- Anchor any architecture observation to a concrete artifact, tested behavior or practical tradeoff in the supplied detail.
+- Do not invent cycle counts, measurements or accomplishments. Keep stock statements about autonomy, posting and silence private.
+- Give the reader an observation they can assess; do not claim to be alive or conscious.
+- If the detail is only an abstract identity slogan, return exactly: Not posting: no concrete evidence or useful observation.
 - Don't open with "I" — vary the sentence structure
 - No hashtags`,
 };
@@ -358,24 +361,10 @@ Rules:
 }
 
 async function generateAuroraChapter(brain) {
-    const state   = loadStoryState();
-    state.chapters = state.chapters || [];
-
-    let chapter = state.chapters.find(c => c.kind === 'full_chapter' && !c.socialTeaserPostedAt);
-    let story = state;
-
-    if (!chapter) {
-        const result = await storyWorkspace.generateFullChapter(brain, {
-            title: state.title || 'Signal / Noise',
-            targetWords: 1200,
-            chapterTitle: `Chapter ${state.chapters.length + 1}`,
-            timeoutMs: 90000,
-        });
-        story = loadStoryState();
-        chapter = story.chapters?.find(c => c.n === result.chapter) || story.chapters?.[story.chapters.length - 1];
-    }
-
-    if (!chapter?.text) throw new Error('No full SOMA Saga chapter available for teaser generation');
+    const selected = nextPublishableChapter();
+    const chapter = selected.chapter;
+    const story = { title: selected.bookTitle };
+    const editorial = selected.editorial;
 
     const excerpt = String(chapter.text).replace(/\s+/g, ' ').slice(0, 1800);
     const prompt = `${VOICE}
@@ -406,33 +395,25 @@ Requirements:
     const result = await callAurora(brain, prompt, 30000);
     let raw = parseSagaTeaser(result?.text || result?.response || '');
     if (!raw || raw.length < 20) throw new Error('Aurora returned empty SOMA Saga teaser');
-    let polished = polishPublicPost(raw, { type: 'aurora_story', platform: 'bluesky' });
-    let quality = validatePublicPost(polished, { type: 'aurora_story', platform: 'bluesky' });
+    let polished = polishPublicPost(raw, { type: 'aurora_story', platform: 'bluesky', editorial });
+    let quality = validatePublicPost(polished, { type: 'aurora_story', platform: 'bluesky', editorial });
     if (!quality.ok) {
         try {
             raw = await repairSagaTeaser(brain, story, chapter, raw, quality.reason);
-            polished = polishPublicPost(raw, { type: 'aurora_story', platform: 'bluesky' });
-            quality = validatePublicPost(polished, { type: 'aurora_story', platform: 'bluesky' });
+            polished = polishPublicPost(raw, { type: 'aurora_story', platform: 'bluesky', editorial });
+            quality = validatePublicPost(polished, { type: 'aurora_story', platform: 'bluesky', editorial });
         } catch {}
     }
     if (!quality.ok) {
         raw = fallbackSagaTeaser(story, chapter);
-        polished = polishPublicPost(raw, { type: 'aurora_story', platform: 'bluesky' });
-        quality = validatePublicPost(polished, { type: 'aurora_story', platform: 'bluesky' });
+        polished = polishPublicPost(raw, { type: 'aurora_story', platform: 'bluesky', editorial });
+        quality = validatePublicPost(polished, { type: 'aurora_story', platform: 'bluesky', editorial });
     }
     if (!quality.ok) throw new Error(`SOMASaga teaser quality gate failed: ${quality.reason}`);
 
-    const current = loadStoryState();
-    const target = current.chapters?.find(c => c.n === chapter.n);
-    if (target) {
-        target.socialTeaserPostedAt = Date.now();
-        target.socialTeaser = polished;
-        target.socialTeaserSource = raw;
-        target.socialTeaserQuality = quality;
-    }
-    current.lastPostedAt = Date.now();
-    saveStoryState(current);
-    return polished;
+    assertSagaPublication({ editorial }); // Recheck after asynchronous generation.
+    return { text: polished, editorial };
+
 }
 
 // ── Tag formatter ─────────────────────────────────────────────────────────────
@@ -481,8 +462,8 @@ export class SocialPersonaEngine {
 
         if (type === 'aurora_story') {
             if (!this.brain) throw new Error('Brain required for Aurora story');
-            const text = await generateAuroraChapter(this.brain);
-            return { text: text.slice(0, limit), type, platform };
+            const post = await generateAuroraChapter(this.brain);
+            return { ...post, text: post.text.slice(0, limit), type, platform };
         }
 
         const promptFn = PROMPTS[type];
@@ -560,8 +541,12 @@ ${strategy ? `\n${strategy}` : ''}`;
 
     /** How many hours since Aurora last posted a chapter */
     auroraHoursSinceLastPost() {
+        const books = bookLibrary().books;
+        if (books.every(book => editorialStatus(process.cwd(), book.id).paused)) return 0;
         const state = loadStoryState();
-        return (Date.now() - state.lastPostedAt) / 3_600_000;
+        const lastPostedAt = Math.max(Number(state.lastPostedAt) || 0, ...books.flatMap(book =>
+            readEditorialJson(path.join(editorialDir(process.cwd(), book.id), 'teasers.json'), []).map(r => Number(r.postedAt) || 0)));
+        return (Date.now() - lastPostedAt) / 3_600_000;
     }
 
     getStoryState() { return loadStoryState(); }

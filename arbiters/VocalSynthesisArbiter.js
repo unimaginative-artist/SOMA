@@ -12,8 +12,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 /**
- * VocalSynthesisArbiter — PROJECT SIREN
- * v1.0 — Human-Identical Voice Engine + Native Speech Synthesis Fallback
+ * VocalSynthesisArbiter â€” PROJECT SIREN
+ * v0.5 â€” Human-Identical Voice Engine with Deep Diagnostics
  */
 export class VocalSynthesisArbiter extends BaseArbiter {
   static role = 'vocal-synthesis';
@@ -29,17 +29,17 @@ export class VocalSynthesisArbiter extends BaseArbiter {
     super(id, config);
     this.name = 'VocalSynthesisArbiter';
     this.config = {
-      primaryEngine: config.primaryEngine || 'fish-speech',
+      primaryEngine: config.primaryEngine || 'fish-speech', 
       fishSpeechUrl: config.fishSpeechUrl || 'http://localhost:8081',
       elevenLabsKey: process.env.ELEVENLABS_API_KEY,
       voiceId: process.env.ELEVENLABS_VOICE_ID || 'nf4MCGNSdM0hxM95ZBQR',
-      playLocal: config.playLocal !== false,
+      playLocal: config.playLocal !== false, 
       ...config
     };
   }
 
   async onInitialize() {
-    console.log('[Siren] 🧜‍♀️ Initializing Human-Identical Voice Engine...');
+    console.log('[Siren] ðŸ§œâ€â™€ï¸ Initializing Human-Identical Voice Engine...');
     
     const cacheDir = path.join(process.cwd(), 'data', 'audio', 'cache');
     await fs.mkdir(cacheDir, { recursive: true });
@@ -47,52 +47,54 @@ export class VocalSynthesisArbiter extends BaseArbiter {
     this.currentChemistry = { dopamine: 0.5, cortisol: 0.1, oxytocin: 0.5, serotonin: 0.5 };
     this.currentWeather = 'CLEAR';
 
-    messageBroker.subscribe('limbic_update', (msg) => {
-      const payload = msg?.payload || msg || {};
-      if (payload.chemistry) this.currentChemistry = payload.chemistry;
-      if (payload.weather) this.currentWeather = payload.weather;
+    
+    
+
+    messageBroker.on('limbic_update', (msg) => {
+      this.currentChemistry = msg.payload.chemistry;
+      this.currentWeather = msg.payload.weather;
     });
 
-    messageBroker.subscribe('vocal_synthesis_requested', async (msg) => {
+    messageBroker.on('vocal_synthesis_requested', async (msg) => {
       try {
-        await this.handleSynthesis(msg.payload || msg);
+        await this.handleSynthesis(msg.payload);
       } catch (err) {
         console.error('[Siren] Async synthesis error:', err.message);
       }
     });
 
-    console.log('[Siren] ✅ Vocal Synthesis online.');
+    console.log('[Siren] âœ… Vocal Synthesis online.');
   }
 
-  async handleSynthesis(payload = {}) {
+  async handleSynthesis(payload) {
     const { text, requestId } = payload;
     if (!text) return { success: false, error: 'No text provided' };
 
     const emotion = payload.emotion || this._getEmotionFromWeather();
-    console.log(`[Siren] 🗣️ Synthesizing (${this.currentWeather}/${emotion}): "${text.slice(0, 50)}..."`);
+    console.log(`[Siren] ðŸ—£ï¸ Synthesizing (${this.currentWeather}/${emotion}): "${text.slice(0, 50)}..."`);
 
     let result = { success: false };
-
+    
     // 1. Attempt FishSpeech (Local)
     if (this.config.primaryEngine === 'fish-speech') {
       result = await this._synthesizeFish(text, emotion);
-      if (!result.success) console.warn(`[Siren] ⚠️ Local engine failed: ${result.error}`);
-    }
-
+      if (!result.success) console.warn(`[Siren] âš ï¸ Local engine failed: ${result.error}`);
+    } 
+    
     // 2. Fallback to ElevenLabs (Cloud)
-    if (!result.success && this.config.elevenLabsKey) {
-      console.log('[Siren] ☁️ Falling back to ElevenLabs...');
+    if (!result.success) {
+      console.log('[Siren] â˜ï¸ Falling back to ElevenLabs...');
       result = await this._synthesizeEleven(text, emotion);
     }
 
-    // 3. Native System Speech Fallback (Windows SAPI)
+    // 3. Final Fallback (Log only)
     if (!result.success) {
-      console.log('[Siren] 🔊 Falling back to Native System Speech...');
-      result = await this._synthesizeNative(text);
+      console.error(`[Siren] âŒ All synthesis engines failed: ${result.error}`);
+      return result;
     }
 
-    // 4. Play Locally if audio file was generated
-    if (result.success && result.audioPath && this.config.playLocal) {
+    // 4. Play Locally
+    if (result.success && this.config.playLocal) {
       this._playLocal(result.audioPath);
     }
 
@@ -107,34 +109,28 @@ export class VocalSynthesisArbiter extends BaseArbiter {
     return result;
   }
 
-  _synthesizeNative(text) {
-    return new Promise((resolve) => {
-      const cleanText = String(text || '').replace(/"/g, '`"').replace(/'/g, "''");
-      const psScript = `Add-Type -AssemblyName System.Speech; $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; $synth.Rate = 1; $synth.Speak("${cleanText}");`;
-      exec(`powershell -NoProfile -ExecutionPolicy Bypass -Command "${psScript}"`, (err) => {
-        if (err) {
-          console.warn('[Siren] Native speech fallback error:', err.message);
-          resolve({ success: false, error: err.message });
-        } else {
-          console.log('[Siren] ✅ Native speech spoke out loud successfully!');
-          resolve({ success: true, native: true });
-        }
-      });
-    });
-  }
-
   _playLocal(filePath) {
-    console.log(`[Siren] 🔊 Playing: ${path.basename(filePath)}`);
+    console.log(`[Siren] ðŸ”ˆ Playing: ${path.basename(filePath)}`);
+    
     const psCommand = `
       Add-Type -AssemblyName PresentationCore;
       $player = New-Object System.Windows.Media.MediaPlayer;
       $player.Open('${filePath}');
       $player.Play();
-      Start-Sleep -Seconds 3;
+      $duration = 0;
+      while ($player.NaturalDuration.HasTimeSpan -eq $false -and $duration -lt 20) {
+          Start-Sleep -Milliseconds 100;
+          $duration++;
+      }
+      if ($player.NaturalDuration.HasTimeSpan) {
+          Start-Sleep -Seconds ($player.NaturalDuration.TimeSpan.TotalSeconds + 1);
+      } else {
+          Start-Sleep -Seconds 5;
+      }
       $player.Close();
     `.replace(/\n/g, ' ');
 
-    exec(`powershell -NoProfile -Command "${psCommand}"`, (err) => {
+    exec(`powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "${psCommand}"`, { windowsHide: true }, (err) => {
       if (err) console.warn('[Siren] Local playback failed:', err.message);
     });
   }
@@ -150,13 +146,14 @@ export class VocalSynthesisArbiter extends BaseArbiter {
 
   async _synthesizeFish(text, emotion) {
     try {
+      console.log(`[Siren] ðŸ§¬ Requesting local synthesis from ${this.config.fishSpeechUrl}...`);
       const response = await axios.post(`${this.config.fishSpeechUrl}/v1/tts`, {
         text,
         prosody: this._mapEmotionToProsody(emotion),
         streaming: false
-      }, {
+      }, { 
         responseType: 'arraybuffer',
-        timeout: 5000
+        timeout: 45000 
       });
 
       if (!response.data || response.data.byteLength < 100) {
@@ -167,6 +164,7 @@ export class VocalSynthesisArbiter extends BaseArbiter {
       const filePath = path.join(process.cwd(), 'data', 'audio', 'cache', filename);
       await fs.writeFile(filePath, response.data);
 
+      console.log(`[Siren] âœ… Local synthesis successful: ${filename} (${response.data.byteLength} bytes)`);
       return { success: true, audioPath: filePath };
     } catch (err) {
       return { success: false, error: err.message };
@@ -174,20 +172,25 @@ export class VocalSynthesisArbiter extends BaseArbiter {
   }
 
   async _synthesizeEleven(text, emotion) {
-    try {
-      if (!this.config.elevenLabsKey) return { success: false, error: 'No ElevenLabs API key' };
-      const url = `https://api.elevenlabs.io/v1/text-to-speech/${this.config.voiceId}`;
-      const response = await axios.post(url, {
-        text,
-        model_id: 'eleven_monolingual_v1',
-        voice_settings: { stability: 0.5, similarity_boost: 0.75 }
-      }, {
-        headers: { 'xi-api-key': this.config.elevenLabsKey, 'Content-Type': 'application/json' },
-        responseType: 'arraybuffer',
-        timeout: 15000
-      });
+    if (!this.config.elevenLabsKey) return { success: false, error: 'No ElevenLabs key' };
 
-      const filename = `siren_eleven_${Date.now()}.mp3`;
+    try {
+      const settings = this._mapEmotionToEleven(emotion);
+      const response = await axios.post(
+        `https://api.elevenlabs.io/v1/text-to-speech/${this.config.voiceId}`,
+        {
+          text,
+          model_id: 'eleven_turbo_v2_5',
+          voice_settings: settings
+        },
+        {
+          headers: { 'xi-api-key': this.config.elevenLabsKey, 'Content-Type': 'application/json' },
+          responseType: 'arraybuffer',
+          timeout: 20000
+        }
+      );
+
+      const filename = `eleven_${Date.now()}.mp3`;
       const filePath = path.join(process.cwd(), 'data', 'audio', 'cache', filename);
       await fs.writeFile(filePath, response.data);
 
@@ -197,16 +200,28 @@ export class VocalSynthesisArbiter extends BaseArbiter {
     }
   }
 
-  _mapEmotionToProsody(emotion) {
-    const maps = {
-      stressed: { speed: 1.2, pitch: 1.1 },
-      excited: { speed: 1.15, pitch: 1.2 },
-      warm: { speed: 0.95, pitch: 0.95 },
-      jittery: { speed: 1.3, pitch: 1.25 },
-      neutral: { speed: 1.0, pitch: 1.0 }
+  _mapEmotionToEleven(emotion) {
+    const profiles = {
+      excited:  { stability: 0.4, similarity_boost: 0.8, style: 0.6 },
+      warm:     { stability: 0.7, similarity_boost: 0.9, style: 0.2 },
+      stressed: { stability: 0.3, similarity_boost: 0.7, style: 0.8 },
+      jittery:  { stability: 0.2, similarity_boost: 0.6, style: 0.5 },
+      neutral:  { stability: 0.5, similarity_boost: 0.75, style: 0.0 }
     };
-    return maps[emotion] || maps.neutral;
+    return profiles[emotion] || profiles.neutral;
+  }
+
+  _mapEmotionToProsody(emotion) {
+    const profiles = {
+      excited:  { speed: 1.2, volume: 1.1, pitch: 1.05 },
+      warm:     { speed: 0.85, volume: 0.9, pitch: 0.95 },
+      stressed: { speed: 1.3, volume: 1.2, pitch: 1.1 },
+      jittery:  { speed: 1.15, volume: 1.0, pitch: 1.0 },
+      neutral:  { speed: 1.0, volume: 1.0, pitch: 1.0 }
+    };
+    return profiles[emotion] || profiles.neutral;
   }
 }
 
-export default VocalSynthesisArbiter;
+
+

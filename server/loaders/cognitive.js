@@ -9,6 +9,7 @@ const require = createRequire(import.meta.url);
 
 import path from 'path';
 import MnemonicArbiter from '../../arbiters/MnemonicArbiter.js';
+import { attachMnemonicShadow } from '../../core/memory/MnemonicShadowRetrieval.js';
 import { AdaptiveLearningRouter } from '../../arbiters/AdaptiveLearningRouter.js';
 import { SOMArbiterV3 } from '../../arbiters/SOMArbiterV3.js'; 
 import CausalityArbiter from '../../arbiters/CausalityArbiter.js';
@@ -77,7 +78,8 @@ export async function loadCognitiveSystems(toolRegistry = null) {
             messageBroker,
             dbPath: path.join(process.cwd(), 'SOMA', 'soma-memory.db'),
             vectorDbPath: path.join(process.cwd(), 'soma-vectors.json'),
-            skipEmbedder: true, // Fast startup - semantic search loads lazily
+            skipEmbedder: true,
+            lazyEmbedder: process.env.SOMA_LAZY_MINILM === 'true', // Only load cached weights on private recall.
             redisUrl: null      // Don't require Redis - SQLite cold tier is sufficient
         });
         await mnemonicArbiter.initialize();
@@ -95,6 +97,7 @@ export async function loadCognitiveSystems(toolRegistry = null) {
             getMemoryStats: () => ({ hot: { size: 0 }, warm: { size: 0 }, cold: { size: 0 } })
         };
     }
+    attachMnemonicShadow(system, mnemonicArbiter);
     const adaptiveRouter = new AdaptiveLearningRouter({ name: 'AdaptiveRouter', messageBroker });
     await initIfPossible(adaptiveRouter, 'AdaptiveRouter');
 
@@ -313,6 +316,10 @@ export async function loadCognitiveSystems(toolRegistry = null) {
             learningPipeline: null  // LearningPipeline wired in extended.js
         });
         await system.steveArbiter.initialize();
+        if (typeof system.steveArbiter.startHeartbeat === 'function') {
+            system.steveArbiter.startHeartbeat();
+            console.log('      💓 Steve autonomous heartbeat started (every 10m)');
+        }
         console.log('      ✅ SteveArbiter ready (processChat + tools online)');
     } catch (steveErr) {
         console.error('[Cognitive] ⚠️ SteveArbiter failed, falling back to ExecutiveCortex:', steveErr.message);

@@ -344,7 +344,7 @@ export class SocialSchedulerDaemon extends BaseDaemon {
             console.log(`[SocialScheduler] Image cadence due, but ${item.type || 'post'} is not image-safe/eligible; posting text-only.`);
         }
 
-        return await bluesky.post(item.text, { images });
+        return await bluesky.post(item.text, { images, type: item.type, socialIntent: item.socialIntent, metadata: item.metadata });
     }
 
     diagnoseBlueskyImageReadiness(item = {}) {

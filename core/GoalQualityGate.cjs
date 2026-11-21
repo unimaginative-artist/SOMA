@@ -1,8 +1,12 @@
 const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { randomUUID, createHash } = require('node:crypto');
+const { LearningEvidenceLedger, fileSnapshot, binding, digest, executionProblem } = require('./LearningEvidenceLedger.cjs');
 const { normalizeGoalContract } = require('./LearningSpine.cjs');
 const { compileEvidencePreflight, isTerminal, normalizeStatus, STATUS } = require('./GoalLifecycle.cjs');
+const { reportSpec, safeReportFile } = require('./DiscordComparisonReport.cjs');
+const architecture = require('./DiscordArchitectureResearch.cjs');
 
 const DEFAULT_STOPWORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'goal',
@@ -72,6 +76,10 @@ function safeResolve(repoRoot, target) {
   const resolved = path.resolve(repoRoot, target || '');
   const relative = path.relative(path.resolve(repoRoot), resolved);
   if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`Path outside workspace: ${target}`);
+  if (fs.existsSync(resolved)) {
+    const realRelative = path.relative(fs.realpathSync(repoRoot), fs.realpathSync(resolved));
+    if (realRelative === '..' || realRelative.startsWith(`..${path.sep}`) || path.isAbsolute(realRelative)) throw new Error(`Evidence link outside workspace: ${target}`);
+  }
   return resolved;
 }
 
@@ -108,25 +116,70 @@ function contractPathAllows(candidate, allowed = [], repoRoot = process.cwd()) {
 
 function runCommand(command, repoRoot) {
   const [shell, shellFlag] = process.platform === 'win32' ? ['cmd.exe', '/c'] : ['/bin/sh', '-c'];
+  const windows = process.platform === 'win32';
+  const args = windows ? ['/d', '/s', '/c', `"${command}"`] : [shellFlag, command];
+  const { NODE_TEST_CONTEXT: inheritedTestContext, ...verificationEnv } = process.env;
   try {
-    const output = execFileSync(shell, [shellFlag, command], {
+    const output = execFileSync(shell, args, {
       cwd: repoRoot,
       timeout: 120000,
       maxBuffer: 1024 * 1024,
       windowsHide: true,
+      windowsVerbatimArguments: windows,
+      env: verificationEnv,
       encoding: 'utf8'
     });
-    return { command, passed: true, output: String(output || '').slice(-2000) };
+    return { command, passed: true, exitCode: 0, output: String(output || '').slice(-2000) };
   } catch (error) {
     return {
       command,
       passed: false,
+      exitCode: Number.isInteger(error.status) ? error.status : null,
       output: String((error.stdout || '') + (error.stderr || '') || error.message).slice(-2000)
     };
   }
 }
 
+function recordVerifiedAssessment(goal, result, assessment, options) {
+  const identity = binding(goal, result);
+  if (options.initialBinding && digest(identity) !== digest(options.initialBinding)) return null;
+  const physical = assessment.checks.filter(check => check.independentlyObserved === true);
+  if (!identity.goalId || executionProblem(result) || assessment.passed !== true ||
+      assessment.poseidon?.state !== 'TRUE' || !physical.length ||
+      assessment.checks.some(check => check.passed !== true) ||
+      result.verification || result.successCriteria) return null;
+  if (assessment.checks.some(check => check.type === 'executable_proof') &&
+      !physical.some(check => check.type === 'command' && check.passed === true)) return null;
+  const repoRoot = fs.realpathSync(options.repoRoot || process.cwd());
+  const snapshots = physical.filter(check => check.file).map(check => {
+    const current = fileSnapshot(repoRoot, check.file);
+    if (!check.snapshot || current.file !== check.snapshot.file || current.sha256 !== check.snapshot.sha256) {
+      throw new Error('Physical evidence changed during verification');
+    }
+    return current;
+  });
+  const proofHash = digest({ checks: assessment.checks, snapshots });
+  const ledger = new LearningEvidenceLedger({ root: repoRoot, learningDir: options.learningDir || process.env.SOMA_LEARNING_DIR });
+  return ledger._withDb(true, db => db.transaction(() => {
+    const existing = db.prepare(`SELECT payload FROM verifications WHERE
+      goal_id = ? AND execution_id = ? AND input_hash = ? AND proof_hash = ?`)
+      .get(identity.goalId, identity.executionId, identity.inputHash, proofHash);
+    if (existing) return JSON.parse(existing.payload);
+    const receipt = {
+      ...assessment, ...identity, id: `verification_${randomUUID()}`,
+      authority: 'goal-quality-gate-v2', snapshots, repoRoot,
+      proofHash, issuedAt: new Date().toISOString()
+    };
+    receipt.receiptId = receipt.id;
+    db.prepare('INSERT INTO verifications VALUES (?, ?, ?, ?, ?, ?)').run(
+      receipt.id, identity.goalId, identity.executionId, identity.inputHash,
+      proofHash, JSON.stringify(receipt));
+    return receipt;
+  }).immediate());
+}
+
 async function verifyGoal(goal = {}, result = {}, options = {}) {
+  const initialBinding = binding(goal, result);
   const repoRoot = options.repoRoot || process.cwd();
   const metadata = goal.metadata || {};
   const contract = metadata.goalContract || normalizeGoalContract(goal);
@@ -138,6 +191,46 @@ async function verifyGoal(goal = {}, result = {}, options = {}) {
   const checks = [];
   const preflight = compileEvidencePreflight(goal);
   const strictContract = preflight.strict === true;
+  if (metadata.discordComparisonReport) {
+    let passed = false;
+    let output = 'Missing or mismatched current-revision tool evidence';
+    let snapshot = null;
+    let reportFile = null;
+    try {
+      const spec = reportSpec(goal);
+      const check = scopedEvidence?.checks?.find(item => item.type === 'comparison_readback' && item.passed === true && item.path === spec.file && item.receiptId);
+      if (scopedEvidence?.passed === true && scopedEvidence.conversationRevision === spec.revision && check
+          && evidence.toolsUsed?.includes('write_file') && evidence.toolsUsed?.includes('read_file')) {
+        const file = safeReportFile(repoRoot, spec.file);
+        const bytes = fs.readFileSync(file);
+        snapshot = fileSnapshot(repoRoot, spec.file);
+        reportFile = spec.file;
+        passed = bytes.toString('utf8') === spec.content && snapshot.sha256 === createHash('sha256').update(bytes).digest('hex');
+        output = passed ? 'Exact current-revision report independently verified' : 'The report bytes do not match the saved inputs and revision';
+      }
+    } catch (error) { output = error.message; }
+    checks.push({ type: 'contains', label: 'Exact current-revision report', file: reportFile, snapshot, independentlyObserved: true, passed, output });
+  }
+  if (metadata.domain === 'soma_architecture') {
+    let passed = false;
+    let output = 'Missing goal-bound source or readback receipts';
+    let snapshot = null;
+    let file = null;
+    try {
+      const receipts = scopedEvidence?.checks?.filter(item => item.type === 'primary_source');
+      const spec = architecture.reportSpec(goal, receipts);
+      const readback = scopedEvidence?.checks?.find(item => item.type === 'architecture_report_readback' && item.tool === 'read_file'
+        && item.passed === true && item.path === spec.file && item.sha256 === spec.sha256 && item.receiptId);
+      if (scopedEvidence?.passed === true && readback && architecture.TOOLS.every(tool => evidence.toolsUsed?.includes(tool))) {
+        file = spec.file;
+        safeReportFile(repoRoot, file);
+        snapshot = fileSnapshot(repoRoot, file);
+        passed = snapshot.sha256 === spec.sha256;
+        output = passed ? 'Three source receipts and exact saved comparison independently checked' : 'Saved comparison differs from the sourced report';
+      }
+    } catch (error) { output = error.message; }
+    checks.push({ type: 'contains', label: 'Sourced architecture report', file, snapshot, independentlyObserved: true, passed, output });
+  }
 
   const criteria = result.successCriteria || metadata.successCriteria || goal.successCriteria || contract.successCriteria || [];
   for (let index = 0; index < criteria.length; index++) {
@@ -268,8 +361,11 @@ async function verifyGoal(goal = {}, result = {}, options = {}) {
     let artifactContent = '';
     try {
       artifactPath = safeResolve(repoRoot, artifactValue);
-      artifactContent = fs.readFileSync(artifactPath, 'utf8');
-      checks.push({ type: 'artifact_readback', file: artifactValue, passed: artifactContent.trim().length > 0, output: 'Artifact exists and is non-empty' });
+      const bytes = fs.readFileSync(artifactPath);
+      artifactContent = bytes.toString('utf8');
+      const snapshot = fileSnapshot(repoRoot, artifactValue);
+      if (snapshot.sha256 !== createHash('sha256').update(bytes).digest('hex')) throw new Error('Artifact changed during readback');
+      checks.push({ type: 'artifact_readback', file: artifactValue, snapshot, independentlyObserved: true, passed: artifactContent.trim().length > 0, output: 'Artifact exists and is non-empty' });
     } catch (error) {
       checks.push({ type: 'artifact_readback', file: artifactValue, passed: false, output: error.message });
     }
@@ -294,19 +390,22 @@ async function verifyGoal(goal = {}, result = {}, options = {}) {
   }
 
   if (verification?.commands && Array.isArray(verification.commands)) {
-    for (const command of verification.commands) checks.push({ type: 'command', ...runCommand(command, repoRoot) });
+    for (const command of verification.commands) checks.push({ type: 'command', independentlyObserved: true, ...runCommand(command, repoRoot) });
   }
 
   if (verification?.filesExist && Array.isArray(verification.filesExist)) {
     for (const file of verification.filesExist) {
       let passed = false;
       let output = '';
+      let snapshot = null;
       try {
         passed = fs.existsSync(safeResolve(repoRoot, file));
+        if (passed) snapshot = fileSnapshot(repoRoot, file);
       } catch (error) {
+        passed = false;
         output = error.message;
       }
-      checks.push({ type: 'file_exists', file, passed, output });
+      checks.push({ type: 'file_exists', file, snapshot, independentlyObserved: true, passed, output });
     }
   }
 
@@ -316,13 +415,17 @@ async function verifyGoal(goal = {}, result = {}, options = {}) {
       const text = item.text;
       let passed = false;
       let output = '';
+      let snapshot = null;
       try {
-        const content = fs.readFileSync(safeResolve(repoRoot, file), 'utf8');
+        const bytes = fs.readFileSync(safeResolve(repoRoot, file));
+        const content = bytes.toString('utf8');
+        snapshot = fileSnapshot(repoRoot, file);
+        if (snapshot.sha256 !== createHash('sha256').update(bytes).digest('hex')) throw new Error('Evidence changed during readback');
         passed = content.includes(text);
       } catch (error) {
         output = error.message;
       }
-      checks.push({ type: 'contains', file, text, passed, output });
+      checks.push({ type: 'contains', file, text, snapshot, independentlyObserved: true, passed, output });
     }
   }
 
@@ -444,13 +547,22 @@ async function verifyGoal(goal = {}, result = {}, options = {}) {
     (!poseidonVerdict || poseidonVerdict.state === 'TRUE') &&
     (!strictContract || result.force || Boolean(poseidonVerdict && !poseidonError));
 
-  return {
+  const assessment = {
     passed: finalPassed,
     checkedAt: Date.now(),
     checks,
     score: checks.length ? Math.round((checks.filter(c => c.passed).length / checks.length) * 100) : 0,
     poseidon: poseidonVerdict
   };
+  // Completion acknowledgement and eligibility for learning are distinct.
+  // Never mint a receipt from force, summary text, or executor-supplied booleans.
+  try {
+    const receipt = recordVerifiedAssessment(goal, result, assessment, { ...options, repoRoot, initialBinding });
+    if (receipt) return receipt;
+    return { ...assessment, learningEligible: false };
+  } catch (error) {
+    return { ...assessment, learningEligible: false, learningError: error.message };
+  }
 }
 
 module.exports = {

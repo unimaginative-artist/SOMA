@@ -70,6 +70,7 @@ class LocalModelManager extends EventEmitter {
   }
 
   async initialize() {
+    if (this._initialized) return;
     console.log(`\n[${this.name}] 🚀 Initializing Local Model Manager...`);
 
     // Create directories
@@ -105,8 +106,8 @@ class LocalModelManager extends EventEmitter {
 
     // Subscribe to MessageBroker
     if (this.messageBroker) {
-      this.messageBroker.subscribe(this.name, 'training_data_ready');
-      this.messageBroker.subscribe(this.name, 'fine_tune_request');
+      this._subscriptions = [this.messageBroker.subscribe(this.name, 'training_data_ready'),
+        this.messageBroker.subscribe(this.name, 'fine_tune_request')];
       console.log(`[${this.name}]    Subscribed to training events`);
     }
 
@@ -117,6 +118,7 @@ class LocalModelManager extends EventEmitter {
     console.log(`[${this.name}]    Current model: ${this.currentModel}`);
     console.log(`[${this.name}]    Interactions until fine-tune: ${this.fineTuneThreshold - this.interactionsSinceFineTune}\n`);
 
+    this._initialized = true;
     this.emit('initialized', { currentModel: this.currentModel });
   }
 
@@ -577,8 +579,12 @@ ADAPTER ${datasetPath}
    * Shutdown
    */
   async shutdown() {
+    const initialized = this._initialized;
+    for (const unsubscribe of this._subscriptions || []) if (typeof unsubscribe === 'function') unsubscribe();
+    this._subscriptions = [];
+    this._initialized = false;
     console.log(`[${this.name}] Saving state...`);
-    await this.savePerformanceStats();
+    if (initialized) await this.savePerformanceStats();
     console.log(`[${this.name}] ✅ Shutdown complete`);
   }
 }

@@ -1,3 +1,4 @@
+import { isSagaPost, publicationVerdict } from './StoryEditorialPolicy.js';
 import { validatePublicQuality } from './SocialPostQualityGate.js';
 
 const BLOCKED_PATTERNS = [
@@ -56,6 +57,10 @@ export function assertPublicMediaMetadata(images = []) {
 
 export function validatePublicPost(text, meta = {}) {
     const value = String(text || '').trim();
+    if (isSagaPost(meta, value)) {
+        const editorial = publicationVerdict(meta);
+        if (!editorial.ok) return editorial;
+    }
     if (meta.degraded || meta.provider === 'fallback') {
         return { ok: false, reason: 'brain returned degraded fallback text' };
     }

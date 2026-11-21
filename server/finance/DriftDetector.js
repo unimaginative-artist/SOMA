@@ -15,6 +15,7 @@
 import tradeLogger from './TradeLogger.js';
 import scalpingEngine from './scalpingEngine.js';
 import performanceCalculator from './PerformanceCalculator.js';
+import messageBroker from '../../core/MessageBroker.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -25,6 +26,13 @@ const DRIFT_THRESHOLD = 0.20;   // Alert when rolling Sharpe < baseline * (1 - 0
 const CLEAR_THRESHOLD = 0.10;   // Clear when rolling Sharpe recovers to baseline * (1 - 0.10)
 const BASELINE_WINDOW_DAYS = 30;
 const ROLLING_WINDOW_DAYS = 7;
+
+function excludeBeeBotsSim(trades = []) {
+    return (Array.isArray(trades) ? trades : []).filter(t => {
+        const strat = String(t?.strategy || '').toLowerCase();
+        return !strat.includes('beebot');
+    });
+}
 
 class DriftDetector {
     constructor() {
@@ -41,6 +49,14 @@ class DriftDetector {
             alerts: []
         };
         this._loadState();
+    }
+
+    getRiskMultiplier(_symbol = null) {
+        return this.state.driftMode ? 0.5 : 1.0;
+    }
+
+    getConfidenceBump(_symbol = null) {
+        return this.state.driftMode ? 0.05 : 0.0;
     }
 
     start() {
@@ -63,8 +79,8 @@ class DriftDetector {
     async _check() {
         this.state.totalChecks++;
 
-        const baselineTrades = tradeLogger.getClosedTrades(BASELINE_WINDOW_DAYS);
-        const rollingTrades = tradeLogger.getClosedTrades(ROLLING_WINDOW_DAYS);
+        const baselineTrades = excludeBeeBotsSim(tradeLogger.getClosedTrades(BASELINE_WINDOW_DAYS));
+        const rollingTrades = excludeBeeBotsSim(tradeLogger.getClosedTrades(ROLLING_WINDOW_DAYS));
 
         if (baselineTrades.length < MIN_TRADES || rollingTrades.length < MIN_TRADES) {
             return; // Not enough data yet
@@ -99,15 +115,15 @@ class DriftDetector {
         this.state.driftDetectedAt = new Date().toISOString();
         this.state.driftEpisodes++;
 
-        // Defensive: halve max positions
+        // Defensive: halve max positions + cut AutonomousTrader position sizing via getRiskMultiplier()
         const config = scalpingEngine.config;
         this.state.originalMaxPositions = config.maxPositions;
         config.maxPositions = Math.max(1, Math.floor(config.maxPositions / 2));
 
-        const msg = `DRIFT ALERT: Rolling Sharpe ${rolling.toFixed(2)} vs baseline ${baseline.toFixed(2)} (${(dropPct * 100).toFixed(1)}% drop). Max positions cut: ${this.state.originalMaxPositions} → ${config.maxPositions}`;
+        const msg = `DRIFT ALERT: Rolling Sharpe ${rolling.toFixed(2)} vs baseline ${baseline.toFixed(2)} (${(dropPct * 100).toFixed(1)}% drop). Risk multiplier cut to 0.5x & max positions: ${this.state.originalMaxPositions} → ${config.maxPositions}`;
         console.warn(`[DriftDetector] ${msg}`);
 
-        this._recordAlert('DRIFT_DETECTED', msg, { baseline, rolling, dropPct });
+        this._recordAlert('DRIFT_DETECTED', msg, { baseline, rolling, dropPct, riskMultiplier: 0.5 });
 
         tradeLogger.logLearningEvent({
             eventType: 'DRIFT_ALERT',
@@ -119,7 +135,7 @@ class DriftDetector {
             triggerReason: 'sharpe_drift'
         });
 
-        this._broadcast({ type: 'DRIFT_ALERT', severity: 'warning', message: msg, baseline, rolling, dropPct });
+        this._broadcast({ type: 'DRIFT_ALERT', severity: 'warning', message: msg, baseline, rolling, dropPct, riskMultiplier: 0.5 });
     }
 
     _clearDriftMode(rolling) {
@@ -128,10 +144,10 @@ class DriftDetector {
             config.maxPositions = this.state.originalMaxPositions;
         }
 
-        const msg = `Drift cleared — Rolling Sharpe ${rolling.toFixed(2)} recovered. Max positions restored to ${config.maxPositions}`;
+        const msg = `Drift cleared — Rolling Sharpe ${rolling.toFixed(2)} recovered. Risk multiplier restored to 1.0x & max positions restored to ${config.maxPositions}`;
         console.log(`[DriftDetector] ${msg}`);
 
-        this._recordAlert('DRIFT_CLEARED', msg, { rolling });
+        this._recordAlert('DRIFT_CLEARED', msg, { rolling, riskMultiplier: 1.0 });
 
         tradeLogger.logLearningEvent({
             eventType: 'DRIFT_CLEARED',
@@ -143,7 +159,7 @@ class DriftDetector {
             triggerReason: 'sharpe_recovery'
         });
 
-        this._broadcast({ type: 'DRIFT_CLEARED', severity: 'info', message: msg, rolling });
+        this._broadcast({ type: 'DRIFT_CLEARED', severity: 'info', message: msg, rolling, riskMultiplier: 1.0 });
 
         this.state.driftMode = false;
         this.state.driftDetectedAt = null;
@@ -157,6 +173,9 @@ class DriftDetector {
     }
 
     _broadcast(payload) {
+        try {
+            messageBroker.publish('trading:drift', payload);
+        } catch { /* non-fatal */ }
         try {
             const clients = global.SOMA_WS_CLIENTS;
             if (!clients?.size) return;
@@ -177,6 +196,8 @@ class DriftDetector {
         return {
             isRunning: !!this._intervalId,
             heartbeatMs: HEARTBEAT_MS,
+            riskMultiplier: this.getRiskMultiplier(),
+            confidenceBump: this.getConfidenceBump(),
             thresholds: { drift: DRIFT_THRESHOLD, clear: CLEAR_THRESHOLD },
             windows: { baseline: BASELINE_WINDOW_DAYS, rolling: ROLLING_WINDOW_DAYS },
             ...this.state

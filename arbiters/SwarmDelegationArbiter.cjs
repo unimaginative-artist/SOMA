@@ -54,7 +54,7 @@ class SwarmDelegationArbiter extends BaseArbiter {
     for (const sub of subGoals) {
       if (sub.assignedTo?.includes('MAX')) {
         const channelId = parentGoal.metadata?.sourceChannelId || parentGoal.channelId;
-        const msg = `Hey the owner, I am delegating a sub-task to you for our master goal "${parentGoal.title}".\n\nTask: **${sub.title}**\nDescription: ${sub.description}`;
+        const msg = `Hey <@100000010999076860>, I am delegating a sub-task to you for our master goal "${parentGoal.title}".\n\nTask: **${sub.title}**\nDescription: ${sub.description}`;
         
         if (channelId) {
             await this.system.discordArbiter.sendMessage(channelId, msg).catch(() => {});

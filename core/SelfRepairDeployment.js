@@ -1,36 +1,51 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { inspectRestartResources, withRestartBarrier, releaseRestartBarrier } from './RuntimeQuiescence.js';
 
 export class SelfRepairDeployment {
-    constructor({ system, governance, fetchImpl = fetch, baseUrl = process.env.MARIONETTE_URL || 'http://127.0.0.1:9000' }) {
-        Object.assign(this, { system, governance, fetchImpl, baseUrl });
+    constructor({ system, governance, fetchImpl = fetch, baseUrl = process.env.MARIONETTE_URL || 'http://127.0.0.1:9000', inspectResources = inspectRestartResources }) {
+        Object.assign(this, { system, governance, fetchImpl, baseUrl, inspectResources });
         this.pendingShutdown = false;
         this.busy = false;
     }
 
     start() {
+        if (this.timer) return this;
         this.timer = setInterval(() => this.tick().catch(error => { this.lastError = error.message; }), 5000);
         this.timer.unref?.();
         return this;
     }
 
+    stop() {
+        clearInterval(this.timer);
+        this.timer = null;
+        releaseRestartBarrier(this.restartLease);
+        this.restartLease = null;
+    }
+
     async request(record, { rollback = false } = {}) {
+        const resources = await this.inspectResources({ system: this.system });
+        if (resources.safe !== true) throw new Error(`Deployment waits for resources: ${resources.reasons?.join(', ') || 'unknown'}`);
         const ping = await this.fetchImpl(`${this.baseUrl}/ping`, { signal: AbortSignal.timeout(3000) });
         if (!ping.ok || (await ping.json()).deployment_contract_version !== 2) throw new Error('Marionette file-scoped deployment contract v2 is required');
         this.pendingShutdown = true;
-        record.deployment.status = rollback ? 'rollback_requested' : 'requested';
-        record.deployment.lastRequestAt = Date.now();
         try {
-            await this.governance._persist();
-            const res = await this.fetchImpl(`${this.baseUrl}/deploy/soma`, {
-                method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(5000),
-                body: JSON.stringify({ deployment_manifest: record.deployment.manifest, rollback_ref: record.parentCommit,
-                    promotion_id: record.id, rollback_only: rollback, reason: `Verified repair ${record.id}` }),
-            });
-            const body = await res.json();
-            if (!res.ok || body.error || body.promotion_id !== record.id) throw new Error(body.error || 'Supervisor did not acknowledge the exact promotion');
-            await this.governance.appendLedger('deployment_requested', { id: record.id, rollback, acknowledgement: body });
-            return body;
+            const barrier = await withRestartBarrier(async () => {
+                record.deployment.status = rollback ? 'rollback_requested' : 'requested';
+                record.deployment.lastRequestAt = Date.now();
+                await this.governance._persist();
+                const res = await this.fetchImpl(`${this.baseUrl}/deploy/soma`, {
+                    method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(5000),
+                    body: JSON.stringify({ deployment_manifest: record.deployment.manifest, rollback_ref: record.parentCommit,
+                        promotion_id: record.id, rollback_only: rollback, reason: `Verified repair ${record.id}` }),
+                });
+                const body = await res.json();
+                if (!res.ok || body.error || body.promotion_id !== record.id) throw new Error(body.error || 'Supervisor did not acknowledge the exact promotion');
+                await this.governance.appendLedger('deployment_requested', { id: record.id, rollback, acknowledgement: body });
+                return body;
+            }, { system: this.system, inspectResources: this.inspectResources, retain: true });
+            this.restartLease = barrier.lease;
+            return barrier.value;
         } catch (error) {
             // The supervisor may have accepted a request whose reply was lost.
             // Preserve requested state for receipt reconciliation, but do not
@@ -64,6 +79,8 @@ export class SelfRepairDeployment {
                         if (receipt.status === 'succeeded') record.probationEndsAt = new Date(Date.now() + this.governance.probationMs).toISOString();
                         else record.status = receipt.status === 'rolled_back' ? 'rolled_back' : 'rollback_blocked';
                         this.pendingShutdown = false;
+                        releaseRestartBarrier(this.restartLease);
+                        this.restartLease = null;
                         await this.governance._persist();
                         await this.governance.appendLedger('deployment_observed', { id: record.id, receipt });
                     }
@@ -73,7 +90,11 @@ export class SelfRepairDeployment {
                 if (deployment.status === 'prepared' && deployment.requestedByPid !== process.pid) deployment.status = 'rollback_pending';
                 if (!['pending', 'requested', 'rollback_pending', 'rollback_requested'].includes(deployment.status)) continue;
                 if (Date.now() - Date.parse(record.promotedAt) < 10000 || Date.now() - (deployment.lastRequestAt || 0) < 30000) continue;
-                if (this.system.agenticExecutor?._currentGoalId || this.system.selfModPipeline?._activeProposal) continue;
+                const kernel = this.system.asiKernel?.getStatus?.();
+                if (this.system.agenticExecutor?._currentGoalId || this.system.agenticExecutor?._executionActive
+                    || this.system.selfModPipeline?._activeProposal || kernel?.busy === true
+                    || this.system.selfEvolutionDirector?.getStatus?.().active?.some(experiment => experiment.goalId !== record.goalId)
+                    || this.system.goalExecutorDaemon?._executing === true) continue;
                 this.pendingShutdown = true;
                 try { await this.request(record, { rollback: deployment.status.startsWith('rollback') }); }
                 catch (error) {

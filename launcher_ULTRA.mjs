@@ -12,6 +12,8 @@ import { config as dotenvConfig, parse as dotenvParse } from 'dotenv';
 import fs from 'fs';
 import express from 'express';
 import { WebSocketServer } from 'ws';
+import { securityProfile } from './core/SecurityProfile.js';
+import { createRequestBoundary, operatorWebSocketOptions } from './server/security/RequestBoundary.js';
 
 // Load environment variables FIRST — .env first, then config/api-keys.env overrides
 // (api-keys.env has the real DeepSeek key; .env may have placeholder values)
@@ -23,14 +25,16 @@ if (fs.existsSync(apiKeysPath)) {
     // dropping SOMA's brain off DeepSeek onto slow local fallbacks.
     const parsedKeys = dotenvParse(fs.readFileSync(apiKeysPath));
     for (const [key, value] of Object.entries(parsedKeys)) {
-        if (String(value).trim() !== '') process.env[key] = value;
+        if (String(value).trim() === '') continue;
+        if (key === 'NODE_ENV' && process.env.SOMA_SECURITY_PROFILE !== 'production') continue;
+        process.env[key] = value;
     }
 }
 process.env.SOMA_PROCESS_TYPE = 'backend';
-process.env.NODE_ENV = 'development';
+process.env.NODE_ENV ||= 'development';
 process.env.SOMA_MOCK_VISION_MODEL = 'false';
 
-import { CONFIG } from './core/SomaConfig.js';
+import { CONFIG, SOMA_MEMORY_DB_PATH, SOMA_VECTOR_DB_PATH } from './core/SomaConfig.js';
 import { SomaBootstrapV2 as SomaBootstrap } from './core/SomaBootstrapV2.js';
 import { SystemValidator } from './core/SystemValidator.js';
 import { logger } from './core/Logger.js';
@@ -137,6 +141,7 @@ async function main() {
         cLog('ULTRA', '🟢 Initializing SOMA System...');
 
         // 1. Start Server IMMEDIATELY (Atomic Port Binding)
+        const profile = securityProfile();
         const PORT = 3001;
         if (await portHasListener(PORT)) {
             cLog('ULTRA', `🟡 A SOMA listener already owns port ${PORT}. Yielding to the incumbent and Marionette.`);
@@ -146,22 +151,25 @@ async function main() {
 
         const app = express();
         const server = http.createServer(app);
-        const wss = new WebSocketServer({ server, path: '/ws' });
+        const wss = new WebSocketServer({ server, ...operatorWebSocketOptions(profile) });
+
+        app.disable('x-powered-by');
+        app.set('trust proxy',false);
+        app.use(createRequestBoundary({profile}));
 
         // Add middleware BEFORE routes
-        app.use(express.json({ limit: '50mb' }));
-        app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+        app.use(express.json({ limit: profile.production ? '1mb' : '50mb' }));
+        app.use(express.urlencoded({ extended: true, limit: profile.production ? '1mb' : '50mb' }));
 
         // CORS for frontend (incl. mobile Studio on :8088, which sends
         // x-studio-device-* and x-axis-user-* headers on every request —
         // reflect whatever the preflight asks for and answer OPTIONS directly)
-        app.use((req, res, next) => {
-            res.header('Access-Control-Allow-Origin', '*');
-            res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-            res.header('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || 'Content-Type, Authorization, x-studio-device-id, x-studio-device-name, x-studio-device-type, x-studio-session, x-axis-user-id, x-axis-user-name, x-axis-user-color');
-            if (req.method === 'OPTIONS') return res.sendStatus(204);
-            next();
-        });
+        // Browser origins and private production authentication are enforced by
+        // RequestBoundary before body parsing, static assets and route loaders.
+
+        // Stage is a maintained source surface; a Command Bridge rebuild may
+        // replace dist without copying its public assets.
+        app.use('/stage', express.static(join(__dirname, 'frontend', 'public', 'stage'), { index: false }));
 
         // 🟢 RESTORED: Serve Frontend (built output lives in frontend/dist)
         app.use(express.static(join(__dirname, 'frontend', 'dist')));
@@ -211,20 +219,20 @@ async function main() {
             }
         });
 
-        server.listen(PORT, '0.0.0.0', () => {
+        server.listen(PORT, profile.bindHost, () => {
             logSync(`[SERVER] Active on port ${PORT}`);
-            cLog('SERVER', `SOMA Core online at http://0.0.0.0:${PORT}`);
+            cLog('SERVER', `SOMA Core online at http://${profile.bindHost}:${PORT} (${profile.name})`);
         });
 
         // 2. Database Health Check
-        const dbPath = path.join(__dirname, 'soma-memory.db');
+        const dbPath = SOMA_MEMORY_DB_PATH;
         if (fs.existsSync(dbPath)) {
             const stats = fs.statSync(dbPath);
             const sizeGB = stats.size / (1024 * 1024 * 1024);
             if (sizeGB > 2.0) {
                 cLog('DATABASE', `⚠️  CRITICAL BLOAT: Database is ${sizeGB.toFixed(2)} GB!`, colors.red);
             } else {
-                cLog('DATABASE', `✅ Health: ${sizeGB.toFixed(2)} GB`, colors.green);
+                cLog('DATABASE', `✅ Health: ${(stats.size / (1024 * 1024)).toFixed(2)} MB (${path.relative(__dirname, dbPath)})`, colors.green);
             }
         }
 

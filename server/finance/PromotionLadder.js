@@ -1,3 +1,5 @@
+import { hashEvidence } from './PaperTradeIntegrity.js';
+
 export const PROMOTION_TIERS = [
     {
         id: 'paper',
@@ -101,10 +103,25 @@ export function wilsonLowerBound(wins, trades, z = 1.96) {
  * meaningful sample AND be profitable. Previously any completed training job
  * with a `best` field passed — including a 1-trade, $0.0003 trial.
  */
-export function hasRealOutOfSampleEvidence(latestTraining, { minTrades = 30 } = {}) {
+export const PROMOTION_BINDING_FIELDS = ['strategyId', 'strategyVersion', 'parameterHash', 'symbol', 'timeframe',
+    'datasetId', 'datasetVersion', 'startAt', 'endAt', 'runId', 'codeRevision', 'executionCosts'];
+
+export function hasRealOutOfSampleEvidence(latestTraining, { minTrades = 30, expectedBinding } = {}) {
     const best = latestTraining?.best;
-    if (!best) return false;
-    return finite(best.trades, 0) >= minTrades && finite(best.pnl, 0) > 0;
+    const actual = best?.binding;
+    if (!actual || !expectedBinding || latestTraining.status !== 'completed' || best.scope !== 'out_of_sample'
+        || !Number.isInteger(best.trades) || best.trades < Math.max(30, minTrades)
+        || !Number.isFinite(best.pnl) || best.pnl <= 0) return false;
+    const costs = actual.executionCosts;
+    if (!costs || typeof costs.model !== 'string' || !costs.model.trim()
+        || !['feeBps', 'spreadBps'].every(key => Number.isFinite(costs[key]) && costs[key] >= 0)
+        || !(Number.isFinite(costs.slippageBps) && costs.slippageBps >= 0 || typeof costs.impactModel === 'string' && costs.impactModel.trim())) return false;
+    return PROMOTION_BINDING_FIELDS.every(key => key === 'executionCosts'
+        ? Boolean(expectedBinding[key]) && hashEvidence(actual[key]) === hashEvidence(expectedBinding[key])
+        : typeof actual[key] === 'string' && actual[key].trim() !== '' && actual[key] === expectedBinding[key])
+        && /^[a-f0-9]{64}$/.test(actual.parameterHash)
+        && /^[a-f0-9]{7,64}$/i.test(actual.codeRevision)
+        && Date.parse(actual.startAt) < Date.parse(actual.endAt);
 }
 
 export function getTier(id = 'paper') {
@@ -124,7 +141,8 @@ export function evaluatePromotionLadder({
     worstTradePct = 0,
     latestTraining = null,
     liveStats = {},
-    policy = {}
+    policy = {},
+    integrity = {}
 } = {}) {
     const paperPolicy = {
         minClosedTrades: policy.minClosedTrades ?? 100,
@@ -143,8 +161,13 @@ export function evaluatePromotionLadder({
     const winRateLB = wilsonLowerBound(wins, closedTrades);
     const profitFactor = finite(stats.profitFactor, 0);
     const marketLabScore = finite(activeStrategy.score, 0);
-    const drawdownPct = Math.abs(finite(worstTradePct, 0));
-    const outOfSampleReady = !paperPolicy.requireOutOfSample || hasRealOutOfSampleEvidence(latestTraining);
+    const drawdownPct = Number.isFinite(worstTradePct) && integrity.drawdownStatus === 'continuous_equity' ? Math.abs(worstTradePct) : null;
+    const binding = integrity.expectedBinding;
+    const identityBound = Boolean(binding && ['strategyId', 'strategyVersion', 'parameterHash', 'symbol', 'timeframe']
+        .every(key => typeof activeStrategy[key] === 'string' && activeStrategy[key] === binding[key]));
+    const outOfSampleReady = identityBound && hasRealOutOfSampleEvidence(latestTraining, { expectedBinding: binding });
+    const incompleteCount = integrity.incompleteCount;
+    const maxIncomplete = Math.max(0, Number.isInteger(policy.maxIncompleteProvenance) ? policy.maxIncompleteProvenance : 0);
 
     const tinyGates = [
         gate('closedTrades', 'Closed paper trades', closedTrades >= paperPolicy.minClosedTrades, `${closedTrades}/${paperPolicy.minClosedTrades} closed paper trades`, closedTrades, paperPolicy.minClosedTrades),
@@ -152,7 +175,12 @@ export function evaluatePromotionLadder({
         gate('winRate', 'Win rate', winRate >= paperPolicy.minWinRate, `${winRate.toFixed(1)}%/${paperPolicy.minWinRate}%`, winRate, paperPolicy.minWinRate),
         gate('winRateLB', 'Win rate (95% lower bound)', winRateLB >= paperPolicy.minWinRateWilsonLB, `${winRateLB.toFixed(1)}%/${paperPolicy.minWinRateWilsonLB}% Wilson LB over ${closedTrades} trades`, winRateLB, paperPolicy.minWinRateWilsonLB),
         gate('profitFactor', 'Profit factor', profitFactor >= paperPolicy.minProfitFactor, `${profitFactor.toFixed(2)}/${paperPolicy.minProfitFactor}`, profitFactor, paperPolicy.minProfitFactor),
-        gate('drawdown', 'Drawdown cap', drawdownPct <= paperPolicy.maxDrawdownPct, `${drawdownPct.toFixed(2)}%/${paperPolicy.maxDrawdownPct}% max`, drawdownPct, paperPolicy.maxDrawdownPct),
+        gate('drawdown', 'Drawdown cap', drawdownPct !== null && drawdownPct <= paperPolicy.maxDrawdownPct, drawdownPct === null ? 'continuous equity evidence unavailable' : `${drawdownPct.toFixed(2)}%/${paperPolicy.maxDrawdownPct}% max`, drawdownPct, paperPolicy.maxDrawdownPct),
+        gate('accounting', 'Eligible P&L', Number.isFinite(integrity.lifetimeEligiblePnl) && integrity.lifetimeEligiblePnl > 0
+            && Number.isFinite(stats.totalPnl) && stats.totalPnl > 0, 'requires positive eligible lifetime and window P&L', integrity.lifetimeEligiblePnl ?? null, 0),
+        gate('provenance', 'Evidence integrity', identityBound && integrity.attributionComplete === true
+            && Number.isInteger(incompleteCount) && incompleteCount >= 0 && incompleteCount <= maxIncomplete
+            && stats.profitFactorStatus === 'comparable', 'requires exact candidate attribution, complete provenance and comparable metrics'),
         gate('marketLabScore', 'Market Lab score', marketLabScore >= paperPolicy.minMarketLabScore, `${marketLabScore.toFixed(3)}/${paperPolicy.minMarketLabScore}`, marketLabScore, paperPolicy.minMarketLabScore),
         gate('outOfSample', 'Out-of-sample check', outOfSampleReady, outOfSampleReady ? 'profitable holdout evidence (≥30 trades) present' : 'requires profitable out-of-sample evidence with ≥30 trades', outOfSampleReady, true)
     ];
@@ -184,7 +212,7 @@ export function evaluatePromotionLadder({
     // promotion (real money still requires the full offline evidence + a human). It
     // gives a paper learning canary an honest path to graduate from "anonymous
     // canary" to "Owner, this one is worth a look" based purely on real forward paper.
-    const PAPER_PERF_GATE_IDS = new Set(['closedTrades', 'testingAge', 'winRate', 'winRateLB', 'profitFactor', 'drawdown']);
+    const PAPER_PERF_GATE_IDS = new Set(['closedTrades', 'testingAge', 'winRate', 'winRateLB', 'profitFactor', 'drawdown', 'accounting', 'provenance']);
     const paperPerfGates = tinyGates.filter(g => PAPER_PERF_GATE_IDS.has(g.id));
     const paperProven = paperPerfGates.every(g => g.passed);
     const paperProvenBlockedBy = paperPerfGates.filter(g => !g.passed);

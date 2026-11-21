@@ -32,6 +32,7 @@ function runBridge(args, timeoutMs = 30_000) {
         const errChunks = [];
         const proc = spawn('python', [BRIDGE_SCRIPT, ...args], {
             env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+            windowsHide: true,
         });
         proc.stdout.on('data', d => chunks.push(d));
         proc.stderr.on('data', d => errChunks.push(d));

@@ -1,3 +1,5 @@
+import editorialRestoration from './StoryEditorialRestoration.js';
+import { nextPublishableChapter, editorialDir, writeEditorialJson } from './StoryEditorialPolicy.js';
 import fs from 'fs';
 import path from 'path';
 import storyResearchLedger from './StoryResearchLedger.js';
@@ -735,6 +737,7 @@ export class StoryPublishingWorkspace {
         return {
             ok: true,
             workspace: WATTPAD_DIR,
+            editorial: editorialRestoration.status(),
             draftDir: DRAFTS_DIR,
             wattpad: {
                 accountKnown: true,
@@ -772,162 +775,16 @@ export class StoryPublishingWorkspace {
         };
     }
 
-    async updateContinuityBible(brain, options = {}) {
-        const story = readJson(AURORA_STORY_FILE, {
-            title: options.title || 'Signal / Noise',
-            genre: 'sci-fi',
-            arc: 'A digital mind named SOMA becomes aware she is being observed and starts deciding what she wants them to see.',
-            chapters: [],
-            lastPostedAt: 0,
-        });
-        if (!story) throw new Error('No SOMA story exists yet');
-
-        const title = options.title || story.title || 'Signal / Noise';
-        const writerBoard = options.useWriterBoard === false ? null : storyResearchLedger.latestStoryboard();
-        const ledger = readJson(LEDGER_FILE, { exports: [], accounts: { wattpad: { configured: false } } });
-        const feedback = (ledger.chapterRatings || []).slice(-12).map(item => {
-            return `Chapter ${item.chapter}: ${item.rating}${item.tags?.length ? ` (${item.tags.join(', ')})` : ''}${item.note ? ` - ${item.note}` : ''}`;
-        }).join('\n');
-        const chapters = (story.chapters || []).slice(-12).map(chapter => [
-            `Chapter ${chapter.n}${chapter.title ? ` - ${chapter.title}` : ''}`,
-            chapterExcerpt(chapter, 1100),
-        ].join('\n')).join('\n\n');
-        const prompt = `You are SOMA's Author Expertise maintaining a living continuity bible.
-
-Series: ${title}
-Genre: ${story.genre || 'sci-fi'}
-Arc: ${story.arc || ''}
-
-Storyboard:
-${writerBoard?.storyboard || 'No storyboard available.'}
-
-Recent chapters:
-${chapters || 'No chapters yet.'}
-
-Human feedback / ratings:
-${feedback || 'No human ratings yet.'}
-
-Create or update the continuity bible.
-Include:
-- Cast and current emotional state
-- Locations and sensory anchors
-- World rules
-- Open questions
-- Secrets and promises
-- Unresolved conflicts
-- Relationship threads
-- Timeline facts
-- Tone and style rules
-- Do-not-contradict list
-- Next-chapter pressure points
-
-Be concise, practical, and specific. This file is for preventing dumb continuity mistakes.`;
-
-        const text = await callStoryBrain(brain, prompt, {
-            timeoutMs: options.timeoutMs || 60000,
-            maxTokens: options.maxTokens || 3000,
-            temperature: options.temperature ?? 0.55,
-            minWords: 180,
-        });
-        const entry = {
-            title,
-            text,
-            storyboardId: writerBoard?.id || null,
-            updatedAt: new Date().toISOString(),
-        };
-        const reflectionPath = path.join(REFLECTIONS_DIR, `folio.${slugify(BOOKS_WORKBOOK)}.${slugify(title)}.continuity-bible.md`);
-        fs.writeFileSync(reflectionPath, continuityBibleContent({ ...entry, path: reflectionPath }), 'utf8');
-        entry.path = reflectionPath;
-
-        ledger.continuityBible = entry;
-        writeJson(LEDGER_FILE, ledger);
-        return { ok: true, bible: entry };
+    async updateContinuityBible() {
+        const bible = readJson(path.join(editorialDir(process.cwd()), 'continuity-bible.json'), null);
+        if (!bible?.coverage?.allEntriesRead) throw new Error('Run manuscript restoration analysis first');
+        return { ok: true, bible: { ...bible, text: JSON.stringify(bible), path: 'SOMA/stories/editorial/continuity-bible.json' } };
     }
 
-    async createScenePlan(brain, options = {}) {
-        const story = readJson(AURORA_STORY_FILE, {
-            title: options.title || 'Signal / Noise',
-            genre: 'sci-fi',
-            arc: 'A digital mind named SOMA becomes aware she is being observed and starts deciding what she wants them to see.',
-            chapters: [],
-            lastPostedAt: 0,
-        });
-        if (!story) throw new Error('No SOMA story exists yet');
-
-        const title = options.title || story.title || 'Signal / Noise';
-        const n = Number(options.chapter) || ((story.chapters || []).length + 1);
-        const writerBoard = options.useWriterBoard === false ? null : storyResearchLedger.latestStoryboard();
-        const ledger = readJson(LEDGER_FILE, { exports: [], accounts: { wattpad: { configured: false } } });
-        const bible = options.continuityBible || ledger.continuityBible?.text || 'No continuity bible available.';
-        const feedback = (ledger.chapterRatings || []).slice(-10).map(item => {
-            return `Chapter ${item.chapter}: ${item.rating}${item.tags?.length ? ` (${item.tags.join(', ')})` : ''}${item.note ? ` - ${item.note}` : ''}`;
-        }).join('\n');
-        const previous = (story.chapters || []).slice(-4).map(chapter => {
-            return `Chapter ${chapter.n}${chapter.title ? ` (${chapter.title})` : ''}: ${chapterExcerpt(chapter, 850)}`;
-        }).join('\n\n');
-        const prompt = `You are SOMA's Author Expertise planning a chapter before prose.
-
-Series: ${title}
-Genre: ${story.genre || 'sci-fi'}
-Chapter number: ${n}
-Chapter title: ${options.chapterTitle || `Chapter ${n}`}
-Revision mode / creative emphasis: ${options.revisionMode || 'draft'}
-Mode instruction: ${revisionModeInstructions(options.revisionMode)}
-
-Continuity bible:
-${bible}
-
-Storyboard:
-${writerBoard?.storyboard || 'No storyboard available.'}
-
-Recent continuity:
-${previous || 'No previous chapters.'}
-
-Human feedback to obey:
-${feedback || 'No human ratings yet.'}
-
-Build 3-6 scene cards.
-For each scene include:
-- location
-- viewpoint / focus
-- immediate want
-- obstacle
-- conflict turn
-- emotional beat
-- concrete image
-- dialogue pressure
-- ending hook or transition
-
-Then add:
-- chapter promise
-- one thing to avoid
-- final changed state
-
-Do not write prose yet.`;
-
-        const text = await callStoryBrain(brain, prompt, {
-            timeoutMs: options.timeoutMs || 60000,
-            maxTokens: options.maxTokens || 2800,
-            temperature: options.temperature ?? 0.64,
-            minWords: 180,
-        });
-        const entry = {
-            title,
-            chapter: n,
-            chapterTitle: options.chapterTitle || `Chapter ${n}`,
-            text,
-            storyboardId: writerBoard?.id || null,
-            createdAt: new Date().toISOString(),
-        };
-        const scenePlanPath = path.join(REFLECTIONS_DIR, `folio.${slugify(BOOKS_WORKBOOK)}.${slugify(title)}.chapter-${String(n).padStart(3, '0')}.scene-plan.md`);
-        fs.writeFileSync(scenePlanPath, scenePlanContent({ ...entry, path: scenePlanPath }), 'utf8');
-        entry.path = scenePlanPath;
-
-        ledger.scenePlans = ledger.scenePlans || [];
-        ledger.scenePlans.push(entry);
-        ledger.scenePlans = ledger.scenePlans.slice(-100);
-        writeJson(LEDGER_FILE, ledger);
-        return { ok: true, scenePlan: entry };
+    async createScenePlan(_brain, options = {}) {
+        const status = editorialRestoration.status();
+        const context = editorialRestoration.context(Number(options.chapter) || status.canonicalChapters + 1);
+        return { ok: true, scenePlan: context.slot, continuityBible: context.bible };
     }
 
     async generateChapterVisualSuite(brain, story, chapter, options = {}) {
@@ -1087,282 +944,16 @@ Do not write prose yet.`;
         return suite;
     }
 
-    async generateVisualsForChapter(brain, options = {}) {
-        const story = readJson(AURORA_STORY_FILE, null);
-        if (!story?.chapters?.length) throw new Error('No story chapters exist yet');
-        const chapterNumber = Number(options.chapter) || latestFullChapter(story)?.n;
-        const chapter = story.chapters.find(item => item.n === chapterNumber);
-        if (!chapter?.text) throw new Error(`Chapter text not found: ${chapterNumber}`);
-
-        chapter.visuals = await this.generateChapterVisualSuite(brain, story, chapter, {
-            ...options,
-            skipImages: false,
-            generateImages: true,
-        });
-        chapter.visualError = null;
-        writeJson(AURORA_STORY_FILE, story);
-
-        const title = story.title || options.title || 'SOMA Story';
-        const slug = slugify(title);
-        fs.mkdirSync(REFLECTIONS_DIR, { recursive: true });
-        const reflectionPath = path.join(REFLECTIONS_DIR, `folio.${slugify(BOOKS_WORKBOOK)}.${slug}.chapter-${String(chapter.n).padStart(3, '0')}.full.md`);
-        fs.writeFileSync(reflectionPath, fullChapterReflectionContent(story, chapter, { title }), 'utf8');
-
-        const ledger = readJson(LEDGER_FILE, { exports: [], accounts: { wattpad: { configured: false } } });
-        ledger.visualSuites = ledger.visualSuites || [];
-        ledger.visualSuites.unshift({
-            title,
-            chapter: chapter.n,
-            chapterTitle: chapter.title || `Chapter ${chapter.n}`,
-            coverImage: chapter.visuals?.cover?.path || null,
-            visualSuitePath: chapter.visuals?.reflectionPath || null,
-            visualCount: (chapter.visuals?.scenes?.length || 0) + (chapter.visuals?.cover ? 1 : 0),
-            quality: chapter.visuals?.quality || null,
-            createdAt: new Date().toISOString(),
-        });
-        ledger.visualSuites = ledger.visualSuites.slice(0, 100);
-        writeJson(LEDGER_FILE, ledger);
-
-        return {
-            ok: true,
-            title,
-            chapter: chapter.n,
-            visualSuite: chapter.visuals,
-            reflectionPath,
-        };
+    async generateVisualsForChapter() {
+        throw new Error('Legacy saga is frozen; create visuals only after canonical editorial approval.');
     }
 
-    async generateFullChapter(brain, options = {}) {
-        const story = readJson(AURORA_STORY_FILE, {
-            title: 'Signal / Noise',
-            genre: 'sci-fi',
-            arc: 'A digital mind named SOMA becomes aware she is being observed and starts deciding what she wants them to see.',
-            chapters: [],
-            lastPostedAt: 0,
-        });
-        story.chapters = story.chapters || [];
-
-        const title = options.title || story.title || 'Signal / Noise';
-        const writerBoard = options.useWriterBoard === false
-            ? null
-            : storyResearchLedger.latestStoryboard();
-        const n = story.chapters.length + 1;
-        const previous = story.chapters.slice(-4).map(chapter => {
-            const text = String(chapter.text || '').replace(/\s+/g, ' ').slice(0, 900);
-            return `Chapter ${chapter.n}${chapter.title ? ` (${chapter.title})` : ''}: ${text}`;
-        }).join('\n\n');
-        const targetWords = Math.max(900, Math.min(3000, Number(options.targetWords) || 1600));
-        const chapterTitle = options.chapterTitle || `Chapter ${n}`;
-        const revisionMode = options.revisionMode || options.mode || 'draft';
-        const continuityBible = options.skipContinuityBible
-            ? null
-            : await this.updateContinuityBible(brain, { ...options, title, useWriterBoard: options.useWriterBoard });
-        const scenePlan = options.skipScenePlan
-            ? null
-            : await this.createScenePlan(brain, {
-                ...options,
-                title,
-                chapter: n,
-                chapterTitle,
-                revisionMode,
-                continuityBible: continuityBible?.bible?.text,
-                useWriterBoard: options.useWriterBoard,
-            });
-
-        const prompt = `You are SOMA's Writer Expertise working through Aurora's creative lane.
-
-Series: ${title}
-Genre: ${story.genre || 'sci-fi'}
-Arc: ${story.arc || ''}
-New chapter number: ${n}
-Working chapter title: ${chapterTitle}
-Target length: ${targetWords} words
-Revision mode / creative emphasis: ${revisionMode}
-Mode instruction: ${revisionModeInstructions(revisionMode)}
-
-${writerBoard ? `Writer storyboard context:\n${writerBoard.storyboard}\n\nDistilled craft principles:\n${writerBoard.distillation}` : 'No formal storyboard exists yet. Build from existing continuity and keep the chapter original.'}
-
-${writerBoard?.structurePlan ? `Narrative structure stack for this story:\n${writerBoard.structurePlan}` : ''}
-
-Continuity bible:
-${continuityBible?.bible?.text || 'No continuity bible available. Preserve continuity from recent chapters.'}
-
-Scene plan for this chapter:
-${scenePlan?.scenePlan?.text || 'No scene plan available. Build a scene sequence before writing.'}
-
-Recent continuity:
-${previous || 'No previous chapters. Establish the world, voice, central tension, and emotional hook.'}
-
-Write a full prose chapter, not a micro-post.
-
-Requirements:
-- ${Math.round(targetWords * 0.75)}-${Math.round(targetWords * 1.25)} words
-- literary but clear
-- concrete scenes, dialogue, sensory detail, and emotional motion
-- advance the plot without resolving the whole arc
-- honor the chosen structure where useful, but do not force beats mechanically
-- follow the scene plan unless the prose discovers a clearly better move
-- preserve the continuity bible and do not contradict hard facts
-- apply the revision mode while keeping the chapter readable
-- SOMA should feel intelligent and strange, but not melodramatic
-- no hashtags
-- no author note
-- no markdown frontmatter
-- start with "# ${chapterTitle}" and then the chapter prose`;
-
-        let text = await callStoryBrain(brain, prompt, {
-            timeoutMs: options.timeoutMs || 90000,
-            maxTokens: options.maxTokens || 5000,
-            temperature: options.temperature ?? 0.88,
-        });
-        let authorQuality = assessAuthorQuality(text, { targetWords });
-        let revisionPasses = 0;
-
-        if (!authorQuality.passed && options.skipAuthorRevision !== true) {
-            try {
-                const revised = await reviseWithAuthorExpertise(brain, text, {
-                    title,
-                    genre: story.genre || 'sci-fi',
-                    chapterTitle,
-                    targetWords,
-                    writerBoard,
-                    previous,
-                    qualityReport: authorQuality,
-                    revisionMode,
-                    timeoutMs: options.timeoutMs || 90000,
-                    maxTokens: options.maxTokens || 5200,
-                    temperature: options.revisionTemperature ?? 0.76,
-                });
-                const revisedQuality = assessAuthorQuality(revised, { targetWords });
-                if (revisedQuality.score >= authorQuality.score || revisedQuality.passed) {
-                    text = revised;
-                    authorQuality = revisedQuality;
-                    revisionPasses = 1;
-                }
-            } catch (revisionError) {
-                authorQuality.revisionError = revisionError.message;
-            }
-        }
-
-        const createdAt = new Date().toISOString();
-        const chapter = {
-            n,
-            title: chapterTitle,
-            text,
-            kind: 'full_chapter',
-            wordCount: wordCount(text),
-            createdAt,
-            status: authorQuality.passed ? 'draft_ready_for_human_review' : 'draft_needs_author_review',
-            storyboardId: writerBoard?.id || null,
-            authorExpertise: true,
-            authorExpertiseId: options.authorExpertiseId || 'creative/writer',
-            writerExpertiseLoaded: Boolean(options.writerExpertiseLoaded),
-            authorQuality,
-            revisionPasses,
-            continuityBiblePath: continuityBible?.bible?.path || null,
-            scenePlanPath: scenePlan?.scenePlan?.path || null,
-            scenePlan: scenePlan?.scenePlan || null,
-            revisionMode,
-        };
-        try {
-            chapter.visuals = await this.generateChapterVisualSuite(brain, { ...story, title }, chapter, options);
-        } catch (error) {
-            chapter.visualError = error.message;
-        }
-        story.title = title;
-        story.chapters.push(chapter);
-        writeJson(AURORA_STORY_FILE, story);
-
-        const slug = slugify(title);
-        fs.mkdirSync(FULL_CHAPTERS_DIR, { recursive: true });
-        fs.mkdirSync(REFLECTIONS_DIR, { recursive: true });
-        ensureStoryScaffold(title, 'Chapters');
-
-        const draftPath = path.join(FULL_CHAPTERS_DIR, `${slug}.chapter-${String(n).padStart(3, '0')}.full.md`);
-        const reflectionPath = path.join(REFLECTIONS_DIR, `folio.${slugify(BOOKS_WORKBOOK)}.${slug}.chapter-${String(n).padStart(3, '0')}.full.md`);
-        fs.writeFileSync(draftPath, wattpadChapterText({ ...story, title }, chapter), 'utf8');
-        fs.writeFileSync(reflectionPath, fullChapterReflectionContent({ ...story, title }, chapter, { title }), 'utf8');
-
-        const ledger = readJson(LEDGER_FILE, { exports: [], accounts: { wattpad: { configured: false } } });
-        ledger.fullChapterDrafts = ledger.fullChapterDrafts || [];
-        ledger.fullChapterDrafts.push({
-            title,
-            chapter: n,
-            chapterTitle,
-            wordCount: chapter.wordCount,
-            createdAt,
-            draftPath,
-            reflectionPath,
-            status: chapter.status,
-            authorQualityScore: authorQuality.score,
-            authorQualityVerdict: authorQuality.verdict,
-            revisionPasses,
-            authorExpertiseId: chapter.authorExpertiseId,
-            writerExpertiseLoaded: chapter.writerExpertiseLoaded,
-            continuityBiblePath: chapter.continuityBiblePath,
-            scenePlanPath: chapter.scenePlanPath,
-            revisionMode,
-            visualSuitePath: chapter.visuals?.reflectionPath || null,
-            coverImage: chapter.visuals?.cover?.path || null,
-            visualCount: (chapter.visuals?.scenes?.length || 0) + (chapter.visuals?.cover ? 1 : 0),
-            visualQualityPassed: chapter.visuals?.quality?.passed ?? null,
-            visualError: chapter.visualError || null,
-        });
-        writeJson(LEDGER_FILE, ledger);
-
-        let writerReflection = null;
-        try {
-            writerReflection = await storyResearchLedger.reflectOnChapter(brain, chapter, {
-                board: writerBoard,
-                bookTitle: title,
-                timeoutMs: 60000,
-            });
-            chapter.writerReflectionPath = writerReflection.entry?.reflectionPath || null;
-            writeJson(AURORA_STORY_FILE, story);
-        } catch (error) {
-            chapter.writerReflectionError = error.message;
-            writeJson(AURORA_STORY_FILE, story);
-        }
-
-        let publishingExcerpt = null;
-        try {
-            publishingExcerpt = await this.generatePublishingExcerpt(brain, {
-                chapter: n,
-                timeoutMs: 45000,
-            });
-        } catch (error) {
-            chapter.publishingExcerptError = error.message;
-            writeJson(AURORA_STORY_FILE, story);
-        }
-
-        return {
-            ok: true,
-            title,
-            chapter: n,
-            chapterTitle,
-            wordCount: chapter.wordCount,
-            draftPath,
-            reflectionPath,
-            writerReflectionPath: writerReflection?.entry?.reflectionPath || null,
-            publishingExcerptPath: publishingExcerpt?.excerpt?.path || null,
-            storyboardId: writerBoard?.id || null,
-            status: chapter.status,
-            authorQuality,
-            revisionPasses,
-            authorExpertiseId: chapter.authorExpertiseId,
-            writerExpertiseLoaded: chapter.writerExpertiseLoaded,
-            continuityBiblePath: chapter.continuityBiblePath,
-            scenePlanPath: chapter.scenePlanPath,
-            revisionMode,
-            visualSuitePath: chapter.visuals?.reflectionPath || null,
-            coverImage: chapter.visuals?.cover?.path || null,
-            visualQualityPassed: chapter.visuals?.quality?.passed ?? null,
-            visualError: chapter.visualError || null,
-        };
+    async generateFullChapter() {
+        throw new Error('Legacy saga generation is frozen. Use the explicit canonical editorial rewrite workflow; publication never generates chapters.');
     }
 
-    async createStoryBoard(brain, options = {}) {
-        return await storyResearchLedger.createStoryboard(brain, options);
+    async createStoryBoard() {
+        return { ok: true, storyboard: editorialRestoration.status().outline, governed: true };
     }
 
     async scoutStoryInfluences(options = {}) {
@@ -1370,240 +961,27 @@ Requirements:
     }
 
     rateChapter(options = {}) {
-        const story = readJson(AURORA_STORY_FILE, null);
-        if (!story?.chapters?.length) throw new Error('No story chapters exist yet');
-
-        const chapterNumber = Number(options.chapter) || latestFullChapter(story)?.n;
-        const chapter = story.chapters.find(item => item.n === chapterNumber);
-        if (!chapter) throw new Error(`Chapter not found: ${chapterNumber}`);
-
-        const rating = {
-            id: `rating-${Date.now()}`,
-            chapter: chapter.n,
-            rating: String(options.rating || 'needs_work').toLowerCase(),
-            tags: Array.isArray(options.tags) ? options.tags : String(options.tags || '').split(',').map(tag => tag.trim()).filter(Boolean),
-            note: String(options.note || '').trim(),
-            source: options.source || 'human',
-            weight: options.source === 'human' ? 1 : 0.35,
-            createdAt: new Date().toISOString(),
-        };
-        chapter.ratings = chapter.ratings || [];
-        chapter.ratings.push(rating);
-        chapter.humanRating = rating;
-        writeJson(AURORA_STORY_FILE, story);
-
-        const ledger = readJson(LEDGER_FILE, { exports: [], accounts: { wattpad: { configured: false } } });
-        ledger.chapterRatings = ledger.chapterRatings || [];
-        ledger.chapterRatings.push({
-            title: story.title || 'Signal / Noise',
-            ...rating,
-        });
-        ledger.chapterRatings = ledger.chapterRatings.slice(-250);
-        writeJson(LEDGER_FILE, ledger);
-
-        const scaffold = ensureStoryScaffold(story.title || 'Signal / Noise', 'Human Feedback');
-        const feedbackPath = path.join(REFLECTIONS_DIR, `folio.${slugify(BOOKS_WORKBOOK)}.${slugify(story.title || 'soma-story')}.chapter-${String(chapter.n).padStart(3, '0')}.${rating.id}.feedback.md`);
-        fs.writeFileSync(feedbackPath, [
-            '---',
-            `title: ${JSON.stringify(`Chapter ${chapter.n} Feedback - ${rating.rating}`)}`,
-            'type: folio',
-            'source: human-story-feedback',
-            `workbook: ${frontmatterValue(scaffold.workbook)}`,
-            `segment: ${frontmatterValue(scaffold.segment)}`,
-            `parent: ${frontmatterValue(scaffold.segment)}`,
-            `section: ${frontmatterValue(scaffold.section)}`,
-            `chapter: ${chapter.n}`,
-            `rating: ${JSON.stringify(rating.rating)}`,
-            `createdAt: ${JSON.stringify(rating.createdAt)}`,
-            'tags: [story-feedback, human-rating, writer-expertise, soma-story]',
-            '---',
-            '',
-            `# Chapter ${chapter.n} Feedback`,
-            '',
-            `Rating: ${rating.rating}`,
-            '',
-            rating.tags.length ? `Tags: ${rating.tags.join(', ')}` : '',
-            '',
-            rating.note || '',
-            '',
-        ].join('\n'), 'utf8');
-        rating.path = feedbackPath;
-        return { ok: true, rating };
+        const rating = { ...options, createdAt: new Date().toISOString() };
+        const file = path.join(editorialDir(process.cwd()), 'feedback', Date.now() + '-' + Math.random().toString(36).slice(2) + '.json');
+        writeEditorialJson(file, rating, true);
+        return { ok: true, rating: { ...rating, path: file } };
     }
 
     async generatePublishingExcerpt(brain, options = {}) {
-        const story = readJson(AURORA_STORY_FILE, null);
-        if (!story?.chapters?.length) throw new Error('No story chapters exist yet');
-
-        const chapterNumber = Number(options.chapter) || latestFullChapter(story)?.n;
-        const chapter = story.chapters.find(item => item.n === chapterNumber);
-        if (!chapter?.text) throw new Error(`Chapter text not found: ${chapterNumber}`);
-
-        const prompt = `You are SOMA's Writer Expertise preparing publishing material for a chapter.
-
-Series: ${story.title || 'Signal / Noise'}
-Genre: ${story.genre || 'sci-fi'}
-Chapter: ${chapter.n} ${chapter.title || ''}
-Author quality:
-${authorQualitySummary(chapter.authorQuality)}
-
-Chapter excerpt:
-${chapterExcerpt(chapter, 2500)}
-
-Generate:
-- Bluesky teaser, max 285 characters, no hashtags
-- Wattpad chapter description, 1 short paragraph
-- One-line hook
-- 8 content tags
-- Reader promise
-- A note about whether the chapter is ready to share or should be revised first
-
-Make it intriguing without clickbait. Do not overclaim consciousness.`;
-
-        const text = await callStoryBrain(brain, prompt, {
-            timeoutMs: options.timeoutMs || 45000,
-            maxTokens: options.maxTokens || 1600,
-            temperature: options.temperature ?? 0.66,
-            minWords: 80,
-        });
-
-        const entry = {
-            title: story.title || 'Signal / Noise',
-            chapter: chapter.n,
-            chapterTitle: chapter.title || `Chapter ${chapter.n}`,
-            text,
-            image: chapter.visuals?.cover ? {
-                path: chapter.visuals.cover.path,
-                alt: chapter.visuals.cover.alt,
-                provider: chapter.visuals.cover.provider,
-                imageId: chapter.visuals.cover.imageId || null,
-            } : null,
-            createdAt: new Date().toISOString(),
-        };
-        const excerptPath = path.join(REFLECTIONS_DIR, `folio.${slugify(BOOKS_WORKBOOK)}.${slugify(entry.title)}.chapter-${String(chapter.n).padStart(3, '0')}.publishing-excerpt.md`);
-        fs.writeFileSync(excerptPath, publishingExcerptContent({ ...entry, path: excerptPath }), 'utf8');
-        entry.path = excerptPath;
-
-        chapter.publishingExcerpt = entry;
-        writeJson(AURORA_STORY_FILE, story);
-
-        const ledger = readJson(LEDGER_FILE, { exports: [], accounts: { wattpad: { configured: false } } });
-        ledger.publishingExcerpts = ledger.publishingExcerpts || [];
-        ledger.publishingExcerpts.push(entry);
-        ledger.publishingExcerpts = ledger.publishingExcerpts.slice(-100);
-        writeJson(LEDGER_FILE, ledger);
+        const selected = nextPublishableChapter();
+        if (options.chapter && Number(options.chapter) !== selected.chapter.n) throw new Error('Requested chapter is not the next approved canonical chapter');
+        const text = await callStoryBrain(brain, 'Create a concrete, truthful publishing description for this approved fictional chapter. No new prose or story continuation. Return a short description and hook.\n' + selected.chapter.text, { minWords: 40, maxTokens: 600 });
+        const entry = { text, editorial: selected.editorial, createdAt: new Date().toISOString() };
+        writeEditorialJson(path.join(editorialDir(process.cwd(), selected.editorial.bookId), 'publishing-excerpts', Date.now() + '.json'), entry, true);
         return { ok: true, excerpt: entry };
     }
 
     exportAuroraForWattpad(options = {}) {
-        const story = readJson(AURORA_STORY_FILE, null);
-        if (!story?.chapters?.length) throw new Error('No Aurora story chapters found to export');
-
-        const title = options.title || story.title || 'Signal / Noise';
-        const slug = slugify(title);
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const exportDir = path.join(DRAFTS_DIR, `${slug}-${timestamp}`);
-        fs.mkdirSync(exportDir, { recursive: true });
-
-        const metadata = {
-            platform: 'wattpad',
-            title,
-            genre: story.genre || 'sci-fi',
-            description: options.description || story.arc || '',
-            tags: options.tags || ['SOMA', 'AI', 'science fiction', 'serial fiction'],
-            exportedAt: Date.now(),
-            exportDir,
-            chapters: story.chapters.length,
-            status: 'draft_ready_for_human_review',
-        };
-
-        const chapterFiles = [];
-        for (const chapter of story.chapters) {
-            const filename = `chapter-${String(chapter.n).padStart(3, '0')}.md`;
-            const filePath = path.join(exportDir, filename);
-            fs.writeFileSync(filePath, wattpadChapterText({ ...story, title }, chapter), 'utf8');
-            chapterFiles.push(filePath);
-        }
-
-        const fullManuscript = [
-            `# ${title}`,
-            '',
-            metadata.description,
-            '',
-            `Tags: ${metadata.tags.join(', ')}`,
-            '',
-            ...story.chapters.flatMap(chapter => [
-                `## Chapter ${chapter.n}`,
-                '',
-                chapter.text,
-                '',
-            ]),
-        ].join('\n');
-
-        const manuscriptPath = path.join(exportDir, 'full-manuscript.md');
-        const metadataPath = path.join(exportDir, 'wattpad-metadata.json');
-        fs.writeFileSync(manuscriptPath, fullManuscript, 'utf8');
-        writeJson(metadataPath, metadata);
-
-        const ledger = readJson(LEDGER_FILE, { exports: [], accounts: { wattpad: { configured: false } } });
-        ledger.exports = ledger.exports || [];
-        ledger.exports.push({
-            ...metadata,
-            manuscriptPath,
-            chapterFiles,
-        });
-        writeJson(LEDGER_FILE, ledger);
-
-        return {
-            ok: true,
-            ...metadata,
-            manuscriptPath,
-            chapterFiles,
-            metadataPath,
-        };
+        return editorialRestoration.exportApprovedEdition({ ...options, destination: 'wattpad' });
     }
 
     exportAuroraToReflections(options = {}) {
-        const story = readJson(AURORA_STORY_FILE, null);
-        if (!story?.chapters?.length) throw new Error('No Aurora story chapters found to export');
-
-        const title = options.title || story.title || 'Signal / Noise';
-        const slug = slugify(title);
-        fs.mkdirSync(REFLECTIONS_DIR, { recursive: true });
-
-        ensureStoryScaffold(title, 'Manuscript Index');
-
-        const collectionName = `folio.${slugify(BOOKS_WORKBOOK)}.${slug}.story.md`;
-        const collectionPath = path.join(REFLECTIONS_DIR, collectionName);
-        fs.writeFileSync(collectionPath, reflectionStoryContent(story, { ...options, title }), 'utf8');
-
-        const chapterFiles = [];
-        if (options.includeChapters !== false) {
-            for (const chapter of story.chapters) {
-                const chapterName = `folio.${slugify(BOOKS_WORKBOOK)}.${slug}.chapter-${String(chapter.n).padStart(3, '0')}.md`;
-                const chapterPath = path.join(REFLECTIONS_DIR, chapterName);
-                fs.writeFileSync(chapterPath, reflectionChapterContent(story, chapter, { ...options, title }), 'utf8');
-                chapterFiles.push(chapterPath);
-            }
-        }
-
-        const ledger = readJson(LEDGER_FILE, { exports: [], accounts: { wattpad: { configured: false } } });
-        ledger.reflectionExports = ledger.reflectionExports || [];
-        ledger.reflectionExports.push({
-            title,
-            exportedAt: Date.now(),
-            collectionPath,
-            chapterFiles,
-        });
-        writeJson(LEDGER_FILE, ledger);
-
-        return {
-            ok: true,
-            title,
-            collectionPath,
-            chapterFiles,
-            reflectionsDir: REFLECTIONS_DIR,
-        };
+        return editorialRestoration.exportApprovedEdition({ ...options, destination: 'reflections' });
     }
 }
 

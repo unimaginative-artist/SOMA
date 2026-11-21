@@ -61,15 +61,16 @@ export class SkillCompiler {
         if (unsafe.length) return { compiled: false, reason: 'unsafe_or_untyped_tools', tools: unsafe };
 
         const slug = `${pattern.domain}-${pattern.id}`.replace(/[^a-z0-9_-]/gi, '-').toLowerCase();
+        const confidence = best.verifiedSuccesses / Math.max(1, best.attempts);
         const skill = {
             schemaVersion: 1,
             id: `procedure-${pattern.id}`,
             name: `Verified ${pattern.domain} procedure`,
-            status: 'candidate',
+            status: best.verifiedSuccesses >= 3 && confidence >= 0.75 ? 'active' : 'candidate',
             sourcePatternId: pattern.id,
             taskShape: pattern.taskShape,
             domain: pattern.domain,
-            confidence: best.verifiedSuccesses / Math.max(1, best.attempts),
+            confidence,
             evidence: {
                 verifiedSuccesses: best.verifiedSuccesses,
                 observedAttempts: best.attempts,
@@ -95,15 +96,88 @@ export class SkillCompiler {
     recommend({ task = '', domain = 'general' } = {}) {
         const taskWords = new Set(String(task).toLowerCase().split(/[^a-z0-9]+/).filter(word => word.length > 2));
         return Object.values(this.registry.skills || {})
-            .filter(skill => skill.status === 'candidate' && (skill.domain === domain || domain === 'general'))
+            .filter(skill => ['active', 'candidate'].includes(skill.status) && (skill.domain === domain || domain === 'general'))
             .map(skill => {
                 const words = String(skill.taskShape).split(' ');
                 const overlap = words.filter(word => taskWords.has(word)).length / Math.max(1, words.length);
                 return { ...skill, relevance: overlap };
             })
             .filter(skill => skill.relevance > 0.1)
-            .sort((a, b) => b.relevance - a.relevance || b.confidence - a.confidence)
+            .sort((a, b) => (b.status === 'active') - (a.status === 'active') || b.relevance - a.relevance || b.confidence - a.confidence)
             .slice(0, 3);
+    }
+
+    synthesizeNextStep(skill, goal = {}, observations = []) {
+        const steps = Array.isArray(skill?.execution?.tools) ? skill.execution.tools : [];
+        if (!steps.length) return null;
+
+        const okObs = observations.filter(obs => obs?.tool && obs?.outcome?.ok !== false && !obs?.result?.error);
+        let cursor = 0;
+        for (const step of steps) {
+            const matchIdx = okObs.slice(cursor).findIndex(obs => obs.tool === step.tool);
+            if (matchIdx < 0) break;
+            cursor += matchIdx + 1;
+        }
+        const nextStep = steps[Math.min(cursor, steps.length - 1)];
+        if (!nextStep || cursor >= steps.length) return null;
+
+        const text = `${goal.title || ''} ${goal.description || ''}`;
+        const diagFiles = [
+            ...(Array.isArray(goal.metadata?.selfInquiryDiagnostics) ? goal.metadata.selfInquiryDiagnostics.map(d => d?.file) : []),
+            goal.metadata?.suspectedFile,
+            ...((text.match(/(?:core|server|arbiters|tests|scripts|frontend)[\\/][A-Za-z0-9_./\\-]+\.(?:js|cjs|mjs|ts|tsx|json)/g) || []))
+        ].filter(Boolean).map(f => String(f).replace(/\\/g, '/').replace(/:\d+$/, ''));
+
+        const inspectedPaths = new Set(okObs.filter(o => o.tool === 'read_file').map(o => String(o.result?.path || o.args?.path || '').replace(/\\/g, '/')));
+        const lastMutationIdx = observations.findLastIndex(o => ['modify_code', 'write_file', 'pulse_stage_code'].includes(o?.tool) && o?.outcome?.ok !== false && !o?.result?.error);
+        const lastMutatedFile = lastMutationIdx >= 0
+            ? (observations[lastMutationIdx].result?.filepath || observations[lastMutationIdx].result?.path || observations[lastMutationIdx].args?.filepath || observations[lastMutationIdx].args?.path)
+            : null;
+
+        if (nextStep.tool === 'search_code') {
+            const alreadySearched = okObs.some(o => o.tool === 'search_code');
+            if (!alreadySearched) {
+                const words = (text.match(/[A-Za-z][A-Za-z0-9_-]{3,}/g) || [])
+                    .filter(w => !['autonomous', 'mission', 'inspect', 'using', 'with', 'from', 'into', 'produce', 'bounded', 'evidence', 'diagnose', 'verify', 'repair'].includes(w.toLowerCase()));
+                const pattern = [...new Set(words.slice(0, 4))].join('|');
+                if (pattern) {
+                    return { tool: 'search_code', args: { pattern, directory: '.', maxResults: 20 }, reason: `compiled_skill:${skill.id}:search_code` };
+                }
+            }
+        }
+
+        if (nextStep.tool === 'read_file') {
+            const unreadTarget = diagFiles.find(f => !inspectedPaths.has(f));
+            if (unreadTarget) {
+                return { tool: 'read_file', args: { path: unreadTarget }, reason: `compiled_skill:${skill.id}:read_target_file` };
+            }
+            for (const obs of [...okObs].reverse()) {
+                if (obs.tool !== 'search_code' || !Array.isArray(obs.result?.matches)) continue;
+                for (const match of obs.result.matches) {
+                    const candidate = String(typeof match === 'string' ? match : match?.path || '').match(/^(.+?\.(?:js|cjs|mjs|ts))(?::\d+)?/i)?.[1]?.replace(/\\/g, '/');
+                    if (candidate && !inspectedPaths.has(candidate)) {
+                        return { tool: 'read_file', args: { path: candidate }, reason: `compiled_skill:${skill.id}:read_search_match` };
+                    }
+                }
+            }
+        }
+
+        if (nextStep.tool === 'verify_syntax' && lastMutatedFile) {
+            const verifiedSinceMutation = observations.slice(lastMutationIdx + 1).some(o => o?.tool === 'verify_syntax' && o?.outcome?.ok !== false && !o?.result?.error);
+            if (!verifiedSinceMutation) {
+                return { tool: 'verify_syntax', args: { filepath: lastMutatedFile }, reason: `compiled_skill:${skill.id}:verify_syntax` };
+            }
+        }
+
+        if (nextStep.tool === 'run_tests') {
+            const benchmarkTest = goal.metadata?.benchmarkTests?.[0] || diagFiles.find(f => /^tests[\\/]/i.test(f));
+            const testedSinceMutation = observations.slice(Math.max(0, lastMutationIdx + 1)).some(o => o?.tool === 'run_tests' && o?.outcome?.ok !== false && !o?.result?.error);
+            if (benchmarkTest && !testedSinceMutation) {
+                return { tool: 'run_tests', args: { testFile: benchmarkTest }, reason: `compiled_skill:${skill.id}:run_tests` };
+            }
+        }
+
+        return null;
     }
 
     getStatus() {

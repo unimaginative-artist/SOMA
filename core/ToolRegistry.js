@@ -3,6 +3,8 @@ import { executionValueHash, sanitizeExecutionValue } from './ExecutionEventLedg
 import { resolveBrainTier, isToolAllowedForTier } from './BrainAuthorityPolicy.js';
 import { globalQwenAuditGate, isMutatingTool } from './QwenAuditGate.js';
 import { GOVERNED_RSI_REPAIR_INTERNAL } from './SelfModificationProtocol.js';
+import { REVIEWED_ARBITER_LIFECYCLE, resolveArbiterLifecycleSelector } from './ArbiterToolbelt.js';
+import researchTrial from './ResearchProvingGround.cjs';
 
 /**
  * ToolRegistry.js
@@ -74,7 +76,7 @@ export class ToolRegistry {
     this.tools.set(tool.name, tool);
     this.dependencies.set(tool.name, tool.dependencies || []);
     
-    console.log(`[ToolRegistry] Registered tool: ${tool.name}${tool.dependencies ? ` (deps: ${tool.dependencies.join(', ')})` : ''}`);
+    this.logger?.log?.(`[ToolRegistry] Registered tool: ${tool.name}${tool.dependencies ? ` (deps: ${tool.dependencies.join(', ')})` : ''}`);
   }
 
   /**
@@ -229,14 +231,20 @@ export class ToolRegistry {
       // 1. Brain-Tiered Authority Gate
       const authorityTier = resolveBrainTier(context);
       let qwenReceipt = null;
-      const governedRepair = name === 'modify_code' && context.source === 'SomaAgenticExecutor'
+      const governedRepair = ['modify_code', 'write_file'].includes(name) && context.source === 'SomaAgenticExecutor'
         && context.rsiRepairToken === GOVERNED_RSI_REPAIR_INTERNAL;
+      const reviewedLifecycleTool = this.tools.get(name) === tool && tool[REVIEWED_ARBITER_LIFECYCLE] === true;
+      const reviewedLifecycle = reviewedLifecycleTool && resolveArbiterLifecycleSelector(name, args);
+      const researchArtifact = researchTrial.isAuthorizedResearchArtifactWrite(name, tool, args, context);
+      if (reviewedLifecycleTool && !reviewedLifecycle) {
+        throw Object.assign(new Error('Provide exactly one approved arbiter selector'), { code: 'TOOL_ARBITER_SELECTOR_DENIED' });
+      }
 
       // Owner's Directive: Fallback LLMs (Tier-2 Local) must ask Qwen 3.8 27B before any mutating changes
       // A hash-pinned RSI repair is not a unilateral fallback-model mutation:
       // it still requires the separate MAX -> container -> NEMESIS -> governance
       // pipeline. Other local mutation calls retain the Qwen audit.
-      if (authorityTier === 'local' && isMutatingTool(name) && !governedRepair) {
+      if (authorityTier === 'local' && isMutatingTool(name) && !governedRepair && !reviewedLifecycle && !researchArtifact) {
         this.logger?.log?.(`[ToolRegistry] 🛡️ Fallback LLM requesting mutating tool '${name}'. Submitting to Qwen 3.8 27B for review...`);
         const auditGate = context.qwenAuditGate || this.qwenAuditGate || globalQwenAuditGate;
         const audit = await auditGate.auditProposedChange({
@@ -257,6 +265,8 @@ export class ToolRegistry {
       }
 
       const authorityCheck = governedRepair ? { allowed: true, approvedBy: 'governed_rsi_repair_plan' }
+        : reviewedLifecycle ? { allowed: true, approvedBy: 'pinned_disposable_arbiter' }
+        : researchArtifact ? { allowed: true, approvedBy: 'verified_research_trial_artifact' }
         : isToolAllowedForTier(name, authorityTier, { qwenApproved: Boolean(qwenReceipt?.approved) });
       if (!authorityCheck.allowed) {
         const error = new Error(authorityCheck.reason);

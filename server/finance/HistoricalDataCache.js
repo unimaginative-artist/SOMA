@@ -48,28 +48,43 @@ class HistoricalDataCache {
         timeframe = TF_ALIASES[timeframe] || timeframe;
         if (!this.initialized) this.initialize();
         const filePath = this._path(symbol, timeframe);
+        let fallbackCachedBars = null;
         if (!refresh && fs.existsSync(filePath)) {
             try {
                 const cached = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-                if (Array.isArray(cached?.bars) && cached.bars.length >= Math.min(50, limit)) {
-                    return cached.bars.slice(-limit);
+                const cachedBars = Array.isArray(cached) ? cached : cached?.bars;
+                if (Array.isArray(cachedBars) && cachedBars.length) {
+                    fallbackCachedBars = cachedBars;
+                    if (cachedBars.length >= limit) {
+                        return cachedBars.slice(-limit);
+                    }
                 }
             } catch {}
         }
 
-        const bars = await marketDataService.getBars(symbol, timeframe, limit);
-        if (Array.isArray(bars) && bars.length) {
-            fs.writeFileSync(filePath, JSON.stringify({ symbol, timeframe, bars, updatedAt: new Date().toISOString() }, null, 2));
-            this.index[`${symbol}:${timeframe}`] = {
-                symbol,
-                timeframe,
-                bars: bars.length,
-                updatedAt: new Date().toISOString(),
-                file: filePath
-            };
-            this._saveIndex();
+        let bars = null;
+        try {
+            bars = await marketDataService.getBars(symbol, timeframe, limit);
+        } catch (err) {
+            if (fallbackCachedBars?.length) return fallbackCachedBars.slice(-limit);
+            throw err;
         }
-        return bars;
+        if (Array.isArray(bars) && bars.length) {
+            // Preserve existing provenance-backed raw array cache if it has more bars than live fetch
+            if (!fallbackCachedBars || bars.length >= fallbackCachedBars.length) {
+                fs.writeFileSync(filePath, JSON.stringify({ symbol, timeframe, bars, updatedAt: new Date().toISOString() }, null, 2));
+                this.index[`${symbol}:${timeframe}`] = {
+                    symbol,
+                    timeframe,
+                    bars: bars.length,
+                    updatedAt: new Date().toISOString(),
+                    file: filePath
+                };
+                this._saveIndex();
+            }
+            return bars.slice(-limit);
+        }
+        return fallbackCachedBars ? fallbackCachedBars.slice(-limit) : (bars || []);
     }
 
     getStatus() {

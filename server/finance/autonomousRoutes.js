@@ -27,6 +27,8 @@ import { createMissionEvidence } from './TradingMissionEvidence.js';
 import { missionConfig } from './TradingMissionPolicy.js';
 import marketDataService from './marketDataService.js';
 import alpacaService from './AlpacaService.js';
+import { hollyPlaybookEngine } from './HollyPlaybookEngine.js';
+import riskGateway from './RiskGateway.js';
 import { buildTradingResumeConfig } from './TradingResumeIntent.js';
 import { normalizeTradingIntent, allowsAutonomousEntries, allowsScopedPaperMissionEntry, resumeMode, stopTradingIntent } from './TradingIntentPolicy.js';
 
@@ -230,25 +232,27 @@ function entriesAllowedFor(symbol, config = null) {
     return allowsAutonomousEntries(intent) && !intent.pausedSymbols?.[symbol];
 }
 
-function recordDisengaged(symbol = null) {
+function recordDisengaged(symbol = null, { preserveMissionIntent = false } = {}) {
     const intent = _readIntent();
     if (symbol) {
         delete intent.engaged[symbol];
-        if (Object.keys(intent.engaged).length === 0) {
+        if (Object.keys(intent.engaged).length === 0 && !preserveMissionIntent) {
             intent.desiredState = 'stopped';
             intent.autoResume = false;
             intent.actualState = 'stopped';
         }
     } else {
         intent.engaged = {};
-        intent.desiredState = 'stopped';
-        intent.autoResume = false;
-        intent.actualState = 'stopped';
+        if (!preserveMissionIntent) {
+            intent.desiredState = 'stopped';
+            intent.autoResume = false;
+            intent.actualState = 'stopped';
+        }
     }
     _writeIntent(intent);
 }
 
-function pausePaperSession(symbol) {
+function pausePaperSession(symbol, { recordPauseIntent = false } = {}) {
     const instance = _registry.get(symbol);
     if (!instance) return { symbol, state: 'stopped' };
     if (!instance.paperMode) throw new Error('Ecosystem controls are paper-only');
@@ -260,14 +264,26 @@ function pausePaperSession(symbol) {
         intent.engaged[symbol] = { preset: instance.preset || null, config: { ...stamped.config, entriesPaused: true }, engagedAt: new Date().toISOString() };
         intent.actualState = 'paused';
         _writeIntent(intent);
+    } else {
+        if (_registry.get(symbol) === instance) _registry.delete(symbol);
+        recordDisengaged(symbol, { preserveMissionIntent: tradingMission.state.desired === 'running' && !recordPauseIntent });
     }
-    else recordDisengaged(symbol);
-    const intent = _readIntent();
-    intent.pausedSymbols ||= {};
-    intent.pausedSymbols[symbol] = new Date().toISOString();
-    _writeIntent(intent);
+    if (recordPauseIntent) {
+        const intent = _readIntent();
+        intent.pausedSymbols ||= {};
+        intent.pausedSymbols[symbol] = new Date().toISOString();
+        _writeIntent(intent);
+    }
     flushCache(symbol);
     return result;
+}
+
+const EXTERNAL_PAPER_BROKERS = new Set(['machine_b_sentinel_bridge', 'beebots_paper', 'beebot', 'isolated_paper_sandbox']);
+function isAutonomousManagedTrade(row = {}) {
+    const broker = String(row?.broker || '').toLowerCase();
+    const orderId = String(row?.order_id || '');
+    if (EXTERNAL_PAPER_BROKERS.has(broker) || orderId.startsWith('mb_order_')) return false;
+    return true;
 }
 
 const ecosystemExecution = {
@@ -282,7 +298,7 @@ const ecosystemExecution = {
         }
         if (_registry.get(symbol)?.isRunning || _registry.get(symbol)?._openPositions?.length) throw new Error(`${symbol} already has an owner`);
         if (!tradeLogger.db) tradeLogger.initialize();
-        if (tradeLogger.getOpenTrades().some(trade => trade.symbol === symbol)) throw new Error(`${symbol} has an open ledger position; restore its original session first`);
+        if (tradeLogger.getOpenTrades().some(trade => trade.symbol === symbol && isAutonomousManagedTrade(trade))) throw new Error(`${symbol} has an open ledger position; restore its original session first`);
         const instance = new AutonomousTrader();
         _registry.set(symbol, instance);
         const stamped = stampStrategyIdentity(symbol, preset, config);
@@ -297,11 +313,11 @@ const ecosystemExecution = {
         flushCache(symbol);
         return { success: true, symbol, lane: config.ecosystemLane, paperOnly: true, strategyVersion: stamped.config.strategyVersion };
     },
-    pause: pausePaperSession
+    pause: symbol => pausePaperSession(symbol, { recordPauseIntent: false })
 };
 tradingEcosystem.bindExecution({ ...ecosystemExecution,
     pause: async symbol => {
-        if (!tradingMission.state.controlled) return pausePaperSession(symbol);
+        if (!tradingMission.state.controlled) return pausePaperSession(symbol, { recordPauseIntent: true });
         const mission = await tradingMission.pause(`ecosystem_pause:${symbol}`);
         if (mission.lastError) throw new Error(mission.lastError);
         return mission;
@@ -309,11 +325,16 @@ tradingEcosystem.bindExecution({ ...ecosystemExecution,
     missionStatus: () => tradingMission.status()
 });
 const missionEvidence = createMissionEvidence({ data: marketDataService, quotes: alpacaService, ledger: tradeLogger,
-    reports: () => ({ simToLive: readJson(SIM_TO_LIVE_REPORT_PATH), offline: readJson(OFFLINE_EVOLUTION_REPORT_PATH) }) });
-tradingMission.bind({ ...missionEvidence, sessions: ecosystemExecution.sessions, pause: pausePaperSession,
+    reports: () => ({
+        hollyStrategies: hollyPlaybookEngine.getTopStrategies({ limit: 9 }),
+        simToLive: readJson(SIM_TO_LIVE_REPORT_PATH),
+        offline: readJson(OFFLINE_EVOLUTION_REPORT_PATH)
+    }) });
+tradingMission.bind({ ...missionEvidence, sessions: ecosystemExecution.sessions,
+    pause: symbol => pausePaperSession(symbol, { recordPauseIntent: false }),
     entryAuthority: () => _readIntent().paperMissionEnabled,
     proposals: () => { if (!tradeLogger.db) tradeLogger.initialize(); return missionEvidence.proposals(); },
-    unownedPositions: () => tradeLogger.getOpenTrades().filter(row => !_registry.get(row.symbol)?._openPositions?.length),
+    unownedPositions: () => tradeLogger.getOpenTrades().filter(row => isAutonomousManagedTrade(row) && !_registry.get(row.symbol)?._openPositions?.length),
     start: (candidate, runId) => ecosystemExecution.start({ symbol: candidate.symbol, preset: candidate.strategyId,
         config: missionConfig(candidate, runId) })
 });
@@ -330,16 +351,65 @@ const missionTimer = setInterval(() => {
 missionTimer.unref?.();
 
 router.get('/mission/status', (_req, res) => res.json({ success: true, mission: tradingMission.status() }));
-router.post('/mission/run', (_req, res) => {
+router.post('/mission/run', (req, res) => {
     const before = _readIntent();
     try {
-        const intent = { ...before };
+        const intent = { ...before, pausedSymbols: {} };
         intent.paperMissionEnabled = true;
         _writeIntent(intent);
-        const mission = tradingMission.run();
+        const fleet = req.body?.fleet === true;
+        const maxSessions = Number(req.body?.maxSessions) || null;
+        const mission = tradingMission.run({ fleet, maxSessions });
         res.status(202).json({ success: true, mission });
     }
     catch (error) {
+        try { _writeIntent(before); } catch {}
+        res.status(409).json({ success: false, error: error.message });
+    }
+});
+router.post('/unpause', async (req, res) => {
+    const before = _readIntent();
+    try {
+        if (riskGateway?.isHardHalted || riskGateway?.isHalted) {
+            riskGateway.setHardHalt(false);
+        }
+        global.SOMA_TRADING?.guardrails?.resumeTrading?.();
+        if (global.SOMA_TRADING?.riskManager?.resumeTrading) {
+            await global.SOMA_TRADING.riskManager.resumeTrading().catch(() => {});
+        }
+
+        const intent = {
+            ...before,
+            desiredState: 'running',
+            autoResume: true,
+            paperMissionEnabled: true,
+            pausedSymbols: {}
+        };
+        _writeIntent(intent);
+
+        const maxSessions = Math.min(3, Math.max(1, Number(req.body?.maxSessions) || 3));
+        tradingMission.run({ fleet: maxSessions > 1, maxSessions });
+        const waitMs = Math.min(10_000, Math.max(0, Number(req.body?.waitMs ?? 7000)));
+        if (waitMs > 0 && tradingMission.workPromise) {
+            await Promise.race([
+                tradingMission.workPromise,
+                new Promise(resolve => setTimeout(resolve, waitMs))
+            ]);
+        }
+        flushCache();
+        const mission = tradingMission.status();
+        const runningSymbols = [..._registry.keys()].filter(k => _registry.get(k)?.isRunning);
+        res.status(200).json({
+            success: true,
+            paperOnly: true,
+            liveTradingEnabled: false,
+            maxPaperPositionUsd: 250,
+            runningCount: runningSymbols.length,
+            runningSymbols,
+            intent: _readIntent(),
+            mission
+        });
+    } catch (error) {
         try { _writeIntent(before); } catch {}
         res.status(409).json({ success: false, error: error.message });
     }
@@ -568,7 +638,7 @@ function retireLearningCanaryIfFlat() {
  */
 export async function reconcilePaperCandidateExecution() {
     if (tradingMission.state.controlled) return { skipped: true, reason: 'mission_control_owns_paper_lifecycle' };
-    if (!entriesAllowedFor(symbol)) return { skipped: true, reason: 'trading_intent_stopped' };
+    if (!allowsAutonomousEntries(_readIntent())) return { skipped: true, reason: 'trading_intent_stopped' };
     const current = currentAutomatedCandidate();
     const candidate = current?.candidate || null;
     const selectedBy = current?.selectedBy || null;
@@ -638,6 +708,7 @@ export async function reconcilePaperCandidateExecution() {
     retireLearningCanaryIfFlat();
 
     const symbol = normalizeTradeSymbol(candidate.symbol);
+    if (!entriesAllowedFor(symbol)) return { skipped: true, reason: 'symbol_paused', symbol };
     const strategyId = String(candidate.strategyId).trim().toLowerCase();
     const existing = _registry.get(symbol);
     if (existing?.isRunning
@@ -787,12 +858,17 @@ router.post('/start', async (req, res) => {
  */
 router.post('/stop', async (req, res) => {
     try {
-        const { symbol, reason = 'operator_requested' } = req.body || {};
-        if (tradingMission.state.controlled && (!symbol || symbol.toUpperCase() === tradingMission.state.selection?.candidate.symbol)) {
+        const { symbol, reason = 'operator_requested', release = false } = req.body || {};
+        const matchesMissionSymbol = symbol && tradingMission.activeSelections().some(
+            sel => sel?.candidate?.symbol === symbol.toUpperCase()
+        );
+        if (tradingMission.state.controlled && (!symbol || matchesMissionSymbol)) {
             // The stop must be durable before an asynchronous mission pause;
             // even a failed pause cannot restore entry authority on restart.
             _writeIntent(stopTradingIntent(_readIntent(), { stopped: [..._registry.keys()] }));
-            const mission = await tradingMission.pause(reason);
+            const mission = release
+                ? await tradingMission.release(reason)
+                : await tradingMission.pause(reason);
             const protecting = mission.sessions.filter(session => session.openPositions?.length).map(session => session.symbol);
             const finalIntent = _readIntent();
             finalIntent.actualState = mission.lastError ? 'failed' : protecting.length ? 'paused' : 'stopped';
@@ -833,7 +909,7 @@ router.post('/stop', async (req, res) => {
                 flushCache(sym);
                 return res.json({ success: true, symbol: sym, state: 'stopped', runningSymbols: [..._registry.keys()].filter(key => _registry.get(key)?.isRunning) });
             }
-            const result = instance.paperMode ? { success: true, ...pausePaperSession(sym) } : instance.stop();
+            const result = instance.paperMode ? { success: true, ...pausePaperSession(sym, { recordPauseIntent: true }) } : instance.stop();
             if (!instance.paperMode) { _registry.delete(sym); recordDisengaged(sym); }
             const research = buildTradingResearchStatus({
                 simToLiveReport: readJson(SIM_TO_LIVE_REPORT_PATH),
@@ -856,7 +932,7 @@ router.post('/stop', async (req, res) => {
         const protecting = [];
         for (const [sym, instance] of _registry) {
             if (instance.paperMode) {
-                if (pausePaperSession(sym).state === 'protecting_open_positions') protecting.push(sym);
+                if (pausePaperSession(sym, { recordPauseIntent: true }).state === 'protecting_open_positions') protecting.push(sym);
             } else {
                 instance.stop();
                 _registry.delete(sym);

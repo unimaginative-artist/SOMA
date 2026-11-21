@@ -10,6 +10,7 @@
 
 import { ethers } from 'ethers';
 import exchangeCredentials from './ExchangeCredentialsService.js';
+import riskGateway from './RiskGateway.js';
 
 const MAINNET_URL = 'https://api.hyperliquid.xyz';
 const TESTNET_URL = 'https://api.hyperliquid-testnet.xyz';
@@ -317,6 +318,19 @@ class HyperliquidService {
      */
     async placeOrder(coin, isBuy, size, price, reduceOnly = false, orderType = 'limit') {
         if (!this.wallet) throw new Error('Not connected');
+
+        // Intercept with Pre-Trade Risk Gateway
+        await riskGateway.validateOrder({
+            symbol: `${coin.toUpperCase()}-USD`,
+            side: isBuy ? 'buy' : 'sell',
+            qty: parseFloat(size),
+            price: parseFloat(price),
+            type: orderType,
+            broker: 'hyperliquid',
+            intent: reduceOnly ? 'exit' : 'entry',
+            isExit: reduceOnly,
+            reduceOnly
+        });
 
         console.log(`[Hyperliquid] Placing ${isBuy ? 'BUY' : 'SELL'} order: ${size} ${coin} @ ${price}`);
 

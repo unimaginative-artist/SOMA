@@ -68,14 +68,25 @@ export function calculateEMA(values, period) {
  * @returns {{ macdLine: number[], signalLine: number[], histogram: number[] }}
  */
 export function calculateMACD(closes, fastPeriod = 12, slowPeriod = 26, signalPeriod = 9) {
+    if (!Array.isArray(closes) || closes.length === 0) {
+        return { macdLine: [], signalLine: [], histogram: [] };
+    }
     const fastEMA = calculateEMA(closes, fastPeriod);
     const slowEMA = calculateEMA(closes, slowPeriod);
 
     // MACD line = fast EMA - slow EMA
     const macdLine = fastEMA.map((fast, i) => fast - slowEMA[i]);
 
-    // Signal line = EMA of MACD line
-    const signalLine = calculateEMA(macdLine, signalPeriod);
+    // Signal line = EMA of valid MACD slice starting at slowPeriod - 1 (avoids warmup zero bias)
+    let signalLine;
+    if (macdLine.length >= slowPeriod + signalPeriod - 1) {
+        const validMacd = macdLine.slice(slowPeriod - 1);
+        const validSignal = calculateEMA(validMacd, signalPeriod);
+        const seedVal = validSignal[0] ?? 0;
+        signalLine = new Array(slowPeriod - 1).fill(seedVal).concat(validSignal);
+    } else {
+        signalLine = calculateEMA(macdLine, signalPeriod);
+    }
 
     // Histogram = MACD line - Signal line
     const histogram = macdLine.map((macd, i) => macd - signalLine[i]);
@@ -196,15 +207,19 @@ export function calculateRSI(closes, period = 14) {
  * Volume Weighted Average Price (intraday)
  * @param {number[]} closes - Close prices
  * @param {number[]} volumes - Volume data
+ * @param {number[]|null} [highs=null] - Optional high prices for Typical Price (H+L+C)/3
+ * @param {number[]|null} [lows=null] - Optional low prices for Typical Price (H+L+C)/3
  * @returns {number} VWAP value
  */
-export function calculateVWAP(closes, volumes) {
-    if (closes.length === 0 || volumes.length === 0) return 0;
+export function calculateVWAP(closes, volumes, highs = null, lows = null) {
+    if (!Array.isArray(closes) || !Array.isArray(volumes) || closes.length === 0 || volumes.length === 0) return 0;
     const len = Math.min(closes.length, volumes.length);
+    const useTypical = Array.isArray(highs) && Array.isArray(lows) && highs.length >= len && lows.length >= len;
     let cumulativePV = 0;
     let cumulativeVolume = 0;
     for (let i = 0; i < len; i++) {
-        cumulativePV += closes[i] * volumes[i];
+        const price = useTypical ? (highs[i] + lows[i] + closes[i]) / 3 : closes[i];
+        cumulativePV += price * volumes[i];
         cumulativeVolume += volumes[i];
     }
     return cumulativeVolume > 0 ? cumulativePV / cumulativeVolume : closes[closes.length - 1];
@@ -574,5 +589,114 @@ export function detectRSIDivergence(closes, rsiSeries = null, options = {}) {
         bullish,
         bearish,
         pivots: { totalHighs: highs.length, totalLows: lows.length }
+    };
+}
+
+/**
+ * Volume-Weighted Average Price (VWAP) over Order Book Depth
+ * Reverse-engineered from Hummingbot's C++ c_get_vwap_for_volume (order_book.pxd).
+ * Sweeps order-book depth queues to calculate exact execution fill price and market impact.
+ *
+ * @param {Array<[number, number]>} depthLevels - Sorted array of [price, size] levels (Asks for buy, Bids for sell)
+ * @param {number} targetVolume - Target order size to fill
+ * @returns {number|null} Volume-weighted execution price, or null if insufficient depth
+ */
+export function calculateOrderBookVWAP(depthLevels, targetVolume) {
+    if (!Array.isArray(depthLevels) || depthLevels.length === 0 || !(targetVolume > 0)) {
+        return null;
+    }
+    let remainingVolume = targetVolume;
+    let totalNotional = 0;
+
+    for (let i = 0; i < depthLevels.length; i++) {
+        const [price, size] = depthLevels[i];
+        if (!(price > 0) || !(size > 0)) continue;
+
+        const fillAmount = Math.min(remainingVolume, size);
+        totalNotional += fillAmount * price;
+        remainingVolume -= fillAmount;
+
+        if (remainingVolume <= 0) break;
+    }
+
+    if (remainingVolume > 1e-9) {
+        // Insufficient book depth to satisfy the target volume
+        return null;
+    }
+
+    return totalNotional / targetVolume;
+}
+
+/**
+ * Average Directional Index (Wilder-smoothed ADX)
+ * @param {number[]} highs - High prices
+ * @param {number[]} lows - Low prices
+ * @param {number[]} closes - Close prices
+ * @param {number} [period=14] - Smoothing period
+ * @returns {{ adx: number, plusDI: number, minusDI: number }}
+ */
+export function calculateADX(highs, lows, closes, period = 14) {
+    const len = Math.min(highs?.length || 0, lows?.length || 0, closes?.length || 0);
+    if (len < period + 1) {
+        return { adx: 0, plusDI: 0, minusDI: 0 };
+    }
+
+    const trs = [];
+    const plusDMs = [];
+    const minusDMs = [];
+    for (let i = 1; i < len; i++) {
+        const upMove = highs[i] - highs[i - 1];
+        const downMove = lows[i - 1] - lows[i];
+        plusDMs.push(upMove > downMove && upMove > 0 ? upMove : 0);
+        minusDMs.push(downMove > upMove && downMove > 0 ? downMove : 0);
+        trs.push(Math.max(
+            highs[i] - lows[i],
+            Math.abs(highs[i] - closes[i - 1]),
+            Math.abs(lows[i] - closes[i - 1])
+        ));
+    }
+
+    let smoothTR = trs.slice(0, period).reduce((s, v) => s + v, 0);
+    let smoothPlusDM = plusDMs.slice(0, period).reduce((s, v) => s + v, 0);
+    let smoothMinusDM = minusDMs.slice(0, period).reduce((s, v) => s + v, 0);
+
+    const dxSeries = [];
+    const computeDX = (tr, pDM, mDM) => {
+        if (tr <= 0) return { dx: 0, pDI: 0, mDI: 0 };
+        const pDI = (pDM / tr) * 100;
+        const mDI = (mDM / tr) * 100;
+        const denom = pDI + mDI;
+        return {
+            dx: denom > 0 ? (Math.abs(pDI - mDI) / denom) * 100 : 0,
+            pDI,
+            mDI
+        };
+    };
+
+    let current = computeDX(smoothTR, smoothPlusDM, smoothMinusDM);
+    dxSeries.push(current.dx);
+
+    for (let i = period; i < trs.length; i++) {
+        smoothTR = smoothTR - (smoothTR / period) + trs[i];
+        smoothPlusDM = smoothPlusDM - (smoothPlusDM / period) + plusDMs[i];
+        smoothMinusDM = smoothMinusDM - (smoothMinusDM / period) + minusDMs[i];
+        current = computeDX(smoothTR, smoothPlusDM, smoothMinusDM);
+        dxSeries.push(current.dx);
+    }
+
+    let adx;
+    if (dxSeries.length >= period) {
+        adx = dxSeries.slice(0, period).reduce((s, v) => s + v, 0) / period;
+        for (let i = period; i < dxSeries.length; i++) {
+            adx = ((adx * (period - 1)) + dxSeries[i]) / period;
+        }
+    } else {
+        adx = dxSeries.reduce((s, v) => s + v, 0) / Math.max(1, dxSeries.length);
+    }
+
+    return {
+        adx: Number(adx.toFixed(4)),
+        plusDI: Number(current.pDI.toFixed(4)),
+        minusDI: Number(current.mDI.toFixed(4))
     };
 }

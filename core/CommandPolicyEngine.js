@@ -1,8 +1,9 @@
 /**
  * core/CommandPolicyEngine.js
  * 
- * Security layer for SOMA Engineering Swarm.
- * Prevents execution of dangerous shell commands.
+ * Command-format restrictions for trusted Engineering Swarm maintenance.
+ * This heuristic is not a sandbox: allowed programs can execute arbitrary code.
+ * Authorization and actual isolation must be enforced separately.
  */
 
 export class CommandPolicyEngine {

@@ -13,10 +13,19 @@ const { TradingMissionController } = await import('../server/finance/TradingMiss
 const { missionCandidate, missionConfig, assessMissionCandidate, selectMissionCandidate } = await import('../server/finance/TradingMissionPolicy.js');
 const { ecosystemCandidate } = await import('../server/finance/TradingEcosystemCatalog.js');
 const { createMissionEvidence } = await import('../server/finance/TradingMissionEvidence.js');
-const { AutonomousTrader } = await import('../server/finance/autonomousTrader.js');
+const { AutonomousTrader, floorCryptoQuantityToCap } = await import('../server/finance/autonomousTrader.js');
 const { default: ledger } = await import('../server/finance/TradeLogger.js');
 test.after(() => { ledger.db?.close(); process.chdir(originalCwd); });
 const candidate = () => ecosystemCandidate('fast', 'ETH-USD');
+test('paper crypto sizing rounds down below its exact notional cap', () => {
+    const price = 1.0237;
+    const roundedUp = Number((250 / price).toFixed(6));
+    assert.ok(roundedUp * price > 250);
+    const quantity = floorCryptoQuantityToCap(250 / price, price, 250);
+    assert.ok(quantity > 0);
+    assert.ok(quantity * price <= 250);
+    assert.equal(floorCryptoQuantityToCap(1, 0, 250), 0);
+});
 const evidence = (changes = {}) => ({ data: { ready: true },
     forward: { trades: 0, netPnl: 0, profitFactor: 0, meanNetReturn: 0 },
     historical: { netPnl: 3, observedCloses: 2, meanNetReturn: 0.003, frictionPassed: true }, ...changes });
@@ -319,12 +328,13 @@ test('native evidence uses exact version outcomes and rejects mock source histor
             quotes: { getCryptoQuote: async () => ({ bid: 100, ask: 100.01, timestamp: now, source: 'alpaca_crypto_us' }) } };
         const provider = createMissionEvidence(dependencies);
         const inspected = await provider.inspect(candidate());
-        assert.equal(inspected.forward.trades, 1); assert.equal(inspected.forward.netPnl, 0.5);
-          assert.equal(inspected.forward.costReconciliation.observedRoundTripFeeBps, 50);
+        assert.equal(inspected.forward.trades, 0); assert.equal(inspected.forward.netPnl, 0);
+        assert.deepEqual([inspected.forward.riskHistory.trades, inspected.forward.riskHistory.netPnl], [1, 0.5]);
+          assert.equal(inspected.forward.costReconciliation.observedRoundTripFeeBps, null);
           assert.equal(inspected.forward.costReconciliation.modeledRoundTripFeeBps, 50);
-          assert.equal(inspected.forward.costReconciliation.averageAbsoluteEntrySlippageBps, 2);
+          assert.equal(inspected.forward.costReconciliation.averageAbsoluteEntrySlippageBps, null);
           db.prepare('UPDATE trades SET entry_fee=0, exit_fee=0 WHERE id=2').run();
-          assert.equal(provider.forward(candidate()).costReconciliation.warning, 'paper_fee_evidence_below_model');
+          assert.equal(provider.forward(candidate()).trades, 0);
           assert.equal(inspected.historical.kind, 'historical_70_30_split_not_prospective');
         mockHistory = true;
         const rejected = await createMissionEvidence(dependencies).inspect(candidate());

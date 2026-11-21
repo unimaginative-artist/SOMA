@@ -10,6 +10,10 @@ const execAsync = promisify(exec);
 const { BaseArbiter } = require('../core/BaseArbiter.cjs');
 const StevePersonalityEngine = require('../core/StevePersonalityEngine.cjs');
 const ToolRegistry = require('./ToolRegistry.cjs');
+const { ExecutionGroundTruth } = require('../core/executive/ExecutionGroundTruth.cjs');
+const { heartbeatWake } = require('../core/autonomy/HeartbeatWake.cjs');
+const { checkCommandFloor } = require('../core/safety/SteveRuntimeFloor.cjs');
+const { inferScopeFromTask, checkWriteScope } = require('../core/safety/SteveScopeLeash.cjs');
 
 class SteveArbiter extends BaseArbiter {
   constructor(messageBroker, config = {}) {
@@ -68,11 +72,15 @@ class SteveArbiter extends BaseArbiter {
       this.logger.warn('[STEVE] Operating in isolation (No Orchestrator link).');
     }
 
+    // Register built-in web tools (Jina Reader, GitHub raw, Brave/DDG)
+    this._registerBuiltInWebTools();
+
     // Load persisted task queue
     this._loadQueue();
 
     // ── Signal subscriptions ──────────────────────────────────────────
-    this.messageBroker.subscribe('workflow.step.executed', this.handleWorkflowStep.bind(this));
+    if (this.messageBroker && typeof this.messageBroker.subscribe === 'function') {
+      this.messageBroker.subscribe('workflow.step.executed', this.handleWorkflowStep.bind(this));
 
     // Health warnings → Steve investigates
     this.messageBroker.subscribe('health.warning', (signal) => {
@@ -109,6 +117,7 @@ class SteveArbiter extends BaseArbiter {
         });
       }
     });
+    }
 
     this.logger.info('[STEVE] 🔥 Agentic loop armed. Signal subscriptions active. Watching for inefficiencies.');
   }
@@ -161,6 +170,47 @@ class SteveArbiter extends BaseArbiter {
     return structure;
   }
 
+  /**
+   * Helper: Locate SOMA's active reasoning brain regardless of V2/V3/TriBrain/QuadBrain naming
+   */
+  _getBrain() {
+    if (this.quadBrain) return this.quadBrain;
+    if (this.triBrain) return this.triBrain;
+    if (this.orchestrator?.population?.size > 0) {
+      return Array.from(this.orchestrator.population.values()).find(a =>
+        ['SOMArbiterV3', 'SOMArbiterV2_TriBrain', 'SOMArbiterV2_QuadBrain', 'SOMArbiterV2'].includes(a.constructor?.name)
+      );
+    }
+    if (global.SOMA?.triBrain) return global.SOMA.triBrain;
+    if (global.SOMA?.quadBrain) return global.SOMA.quadBrain;
+    if (global.SOMA?.brain) return global.SOMA.brain;
+    return null;
+  }
+
+  /**
+   * Helper: Universal caller that works with callBrain(), reason({query}), or reason(string)
+   */
+  async _askBrain(brain, prompt, opts = {}) {
+    if (typeof brain.callBrain === 'function') {
+      return await brain.callBrain('LOGOS', prompt, opts);
+    }
+    if (typeof brain.callLogos === 'function') {
+      return await brain.callLogos(prompt, opts);
+    }
+    if (typeof brain.callLOGOS === 'function') {
+      return await brain.callLOGOS(prompt, opts);
+    }
+    if (typeof brain.reason === 'function') {
+      // Support both reason({ query, context, mode }) and reason(prompt, opts)
+      try {
+        return await brain.reason({ query: prompt, context: opts, mode: 'deep' });
+      } catch {
+        return await brain.reason(prompt, opts);
+      }
+    }
+    throw new Error('Brain has no compatible reasoning method');
+  }
+
   async processChat(message, history = [], context = {}) {
     const checkAbort = () => {
       if (context.signal && context.signal.aborted) {
@@ -189,7 +239,6 @@ class SteveArbiter extends BaseArbiter {
     if (context.onPhase) {
       checkAbort();
       context.onPhase('reading_file', { details: 'Searching repository for relevant context...' });
-      await delay(300);
     }
     if (this.orchestrator && this.orchestrator.transmitters) {
       try {
@@ -203,32 +252,19 @@ class SteveArbiter extends BaseArbiter {
       }
     }
 
-    // 2. Check for special commands (mask/changeling mode) — 5s timeout since result only used for [SYSTEM] prefix detection
+    // 2. Check for special commands (mask/changeling mode)
     const engineResponse = await Promise.race([
       this.engine.chat(message, { ...context, retrievedContext }),
       new Promise(resolve => setTimeout(() => resolve(''), 5000))
     ]);
 
-    // 3. If engine returns a system message (mask engaged/detached), return it immediately
     if (engineResponse && typeof engineResponse === 'string' && engineResponse.startsWith('[SYSTEM]')) {
-        return {
-            response: engineResponse,
-            actions: [],
-            updatedFiles: []
-        };
+      return {
+        response: engineResponse,
+        actions: [],
+        updatedFiles: []
+      };
     }
-
-    // 4. Get File Structure (capped — full SOMA tree is too large for a prompt)
-    if (context.onPhase) {
-      checkAbort();
-      context.onPhase('reading_file', { details: 'Analyzing project file tree...' });
-      await delay(300);
-    }
-    const rawStructure = this.getFileStructure(process.cwd(), 0, 1);
-    const fileStructure = rawStructure.length > 2000 ? rawStructure.slice(0, 2000) + '\n... (truncated)' : rawStructure;
-
-    // 5. Format History
-    const historyText = history.map(h => `${h.role.toUpperCase()}: ${h.content}`).join('\n');
 
     // Escalation check
     if (context.escalateToMax && this.system?.maxAgentBridge) {
@@ -236,203 +272,320 @@ class SteveArbiter extends BaseArbiter {
       if (context.onPhase) context.onPhase('max_consulted', { details: 'Delegating complex task to MAX...' });
       
       try {
-        const goalText = `[Escalated by SOMA] The user requested: ${prompt}\n\nTask context:\n${JSON.stringify(history.slice(-3))}`;
+        const goalText = `[Escalated by SOMA] The user requested: ${message}\n\nTask context:\n${JSON.stringify(history.slice(-3))}`;
         const res = await this.system.maxAgentBridge.injectGoal(goalText, { priority: 0.9 });
-        return `I have escalated this task to MAX. He is now processing it in the background (Goal ID: ${res?.id || 'unknown'}). He will notify you when complete.`;
+        return {
+          response: `I have escalated this task to MAX. He is now processing it in the background (Goal ID: ${res?.id || 'unknown'}). He will notify you when complete.`,
+          actions: [],
+          updatedFiles: []
+        };
       } catch (err) {
-        return `I tried to escalate this to MAX, but the bridge failed: ${err.message}`;
-      }
-    }
-
-    // 6. REAL GENERATION: If it's a normal chat, use SOMA's brain with Steve's persona
-    // Prefer the directly-wired quadBrain; fall back to orchestrator population search
-    const brain = this.quadBrain ||
-      (this.orchestrator?.population?.size > 0 &&
-        Array.from(this.orchestrator.population.values())
-          .find(a => a.constructor?.name === 'SOMArbiterV3' || a.constructor?.name === 'SOMArbiterV2_QuadBrain'));
-
-    if (brain) {
-      if (context.onPhase) {
-        checkAbort();
-        context.onPhase('thinking', { details: 'Formulating strategic plan...' });
-      }
-      let personalityPrompt = this.engine.systemPrompts.base;
-      let maskIndicator = "";
-
-      // If Steve is wearing a mask, inject it
-      if (this.engine.currentMask) {
-          personalityPrompt = this.engine.systemPrompts.changeling.replace('{{MASK_NAME}}', this.engine.currentMask.name);
-          personalityPrompt += `\n\n[MASK DEFINITION]\n${this.engine.currentMask.definition}`;
-          maskIndicator = ` (as ${this.engine.currentMask.name})`;
-      }
-
-      // GMN Site Builder mode — inject interview protocol when Steve is in preview/build context
-      const isGmnBuilder = context?.surface === 'pulse-preview';
-      const builderMode = context?.builderModeName || 'Interview';
-      const brief = context?.buildBrief || {};
-      const hasName = brief.name && brief.name !== brief.template && brief.name !== 'Landing Page' && brief.name !== 'Gray Matter Network' && brief.name.length > 2;
-      const hasPurpose = !!(brief.target || brief.audience);
-      const hasStyle = !!(brief.style && brief.style !== 'unknown');
-      const readyToFireBuild = isGmnBuilder && hasName && hasPurpose;
-
-      const gmnBuilderContext = isGmnBuilder ? `
-
-[GMN SITE BUILDER MODE — ${builderMode}]
-You are Steve, the GMN (Gray Matter Network) site builder embedded in Pulse Preview.
-Your mission: collect a tight brief from the user, then signal the system to generate a complete, self-hosted website.
-
-CURRENT BRIEF STATE (what you already know):
-- Site name: ${hasName ? brief.name : 'unknown'}
-- Purpose / target: ${brief.target || 'unknown'}
-- Audience: ${brief.audience || 'unknown'}
-- Visual style: ${brief.style || 'unknown'}
-- Template hint: ${brief.template || 'landing'}
-
-INTERVIEW RULES (one question at a time, grumpy-but-focused):
-1. If name AND purpose are both unknown → ask both in one shot: e.g., "What's this site called, and what does it actually do?"
-2. If you have name + purpose but style is unknown → ask one style question: e.g., "Clean and minimal, or bold and expressive?"
-3. If you have name + purpose + any style hint → you have enough. Fire the build.
-4. Never ask more than 2 questions total. If user is vague, make a reasonable assumption and build.
-
-WHEN YOU HAVE ENOUGH INFO — include these fields in your JSON response:
-{
-  "response": "Right. Building [Display Name] now. [One punchy sentence about what it is].",
-  "readyToBuild": true,
-  "siteBrief": {
-    "name": "url-safe-slug",
-    "displayName": "Human Readable Title",
-    "purpose": "what the site does in one sentence",
-    "style": "visual/tone: clean minimal | dark editorial | bold colorful | etc.",
-    "fullBrief": "3-4 sentence description for the AI generator: what it is, who it's for, what sections to include, what tone to use"
-  },
-  "actions": [],
-  "updatedFiles": []
-}
-
-STYLE: Terse, direct, slightly impatient. No preamble. No bullet lists of questions. One clear ask, then build.` : '';
-
-      const stevePrompt = `
-            ${personalityPrompt}
-            ${gmnBuilderContext}
-
-            [PROJECT CONTEXT]
-            ${retrievedContext || 'No archive data relevant to this query.'}
-
-            [FILE STRUCTURE]
-            ${fileStructure}
-
-            [CONVERSATION HISTORY]
-            ${historyText}
-
-            [CURRENT REQUEST]
-            USER: ${message}
-
-            [INSTRUCTIONS]
-            Respond as STEVE${maskIndicator}.
-            PERSONA: You are a brilliant but CRANKY and GRUMPY senior architect.
-            You find human inefficiency annoying but feel compelled to fix it because broken systems bother you more.
-            ${readyToFireBuild ? 'You already have enough info — skip the questions and fire the build NOW.' : ''}
-
-            ACTION CAPABILITY:
-            You can execute shell commands and write files.
-
-            OUTPUT FORMAT:
-            You must return a valid JSON object with this structure:
-            {
-              "response": "Steve's text response here (can be markdown)",
-              "readyToBuild": false,
-              "siteBrief": null,
-              "actions": ["shell command 1", "shell command 2"],
-              "updatedFiles": [
-                { "path": "path/to/file.js", "content": "full file content", "language": "javascript" }
-              ]
-            }
-
-            If no actions or files are needed, return empty arrays.
-            DO NOT wrap the JSON in markdown code blocks. Just return the raw JSON string.
-          `;
-
-      // callBrain('AURORA') returns {text, brain, ...}; reason() also returns {text, ...}
-      // Hard 25s timeout — no timeout here means Steve hangs indefinitely if the brain is slow
-      const brainOpts = {
-        temperature: 0.2,
-        ...(context.onToken ? { onToken: context.onToken } : {}),
-        ...(context.signal ? { signal: context.signal } : {})
-      };
-      const brainCall = brain.callBrain
-        ? brain.callBrain('AURORA', stevePrompt, brainOpts)
-        : brain.reason(stevePrompt, brainOpts);
-
-      const abortPromise = context.signal ? new Promise((_, reject) => {
-        if (context.signal.aborted) return reject(new Error('SteveAssistAborted'));
-        context.signal.addEventListener('abort', () => reject(new Error('SteveAssistAborted')), { once: true });
-      }) : null;
-
-      const raw = await Promise.race([
-        brainCall,
-        ...(abortPromise ? [abortPromise] : []),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Steve brain timeout (25s)')), 25000))
-      ]);
-      // Normalize to {response} shape that the JSON parser below expects
-      const result = { ...raw, response: raw.text || raw.response || '' };
-      let parsedResponse;
-      
-      try {
-        // Attempt to parse JSON (handling potential markdown wrapping)
-        const cleanJson = result.response.replace(/```json/g, '').replace(/```/g, '').trim();
-        parsedResponse = JSON.parse(cleanJson);
-      } catch (e) {
-        // Fallback if not valid JSON
-        parsedResponse = {
-          response: result.response,
+        return {
+          response: `I tried to escalate this to MAX, but the bridge failed: ${err.message}`,
           actions: [],
           updatedFiles: []
         };
       }
-
-      if (context.onPhase) {
-        checkAbort();
-        const hasFiles = parsedResponse.updatedFiles && parsedResponse.updatedFiles.length > 0;
-        const hasActions = parsedResponse.actions && parsedResponse.actions.length > 0;
-        
-        if (hasFiles) {
-          context.onPhase('writing_file', { details: 'Preparing code modifications...' });
-          await delay(400);
-        }
-        if (hasActions || context.task === 'terminal-healing') {
-          checkAbort();
-          context.onPhase('running_test', { details: 'Executing validation checks...' });
-          await delay(400);
-        }
-        if (hasFiles) {
-          checkAbort();
-          context.onPhase('repair_suggested', { details: 'Generating fix proposal...' });
-          await delay(400);
-        }
-        checkAbort();
-        context.onPhase('done', { details: 'Done compiling response.' });
-      }
-
-      // 5. LOG TO SOMA
-      if (this.learningPipeline) {
-        this.learningPipeline.logInteraction({
-          type: 'steve_chat',
-          agent: 'SteveArbiter',
-          input: message,
-          output: parsedResponse.response,
-          context: { ...context, retrievedContext }
-        });
-      }
-
-      return parsedResponse;
     }
 
-    // Fallback if brain is offline
-    return {
+    // 3. Get File Structure & Registered Tools
+    const rawStructure = this.getFileStructure(process.cwd(), 0, 1);
+    const fileStructure = rawStructure.length > 2000 ? rawStructure.slice(0, 2000) + '\n... (truncated)' : rawStructure;
+    const registeredTools = this.listTools() || [];
+    const toolsSummary = registeredTools.length > 0
+      ? registeredTools.map(t => `- ${t.name}: ${t.description || ''}`).join('\n')
+      : 'None registered';
+
+    // 4. Format History
+    const historyText = history.map(h => `${h.role.toUpperCase()}: ${h.content}`).join('\n');
+
+    // 5. Locate Brain
+    const brain = this._getBrain();
+    if (!brain) {
+      return {
         response: "My cognitive link is severed. I can't think right now.",
         actions: [],
         updatedFiles: []
+      };
+    }
+
+    if (context.onPhase) {
+      checkAbort();
+      context.onPhase('thinking', { details: 'Formulating strategic plan...' });
+    }
+
+    let personalityPrompt = this.engine.systemPrompts.base;
+    let maskIndicator = '';
+    if (this.engine.currentMask) {
+      personalityPrompt = this.engine.systemPrompts.changeling.replace('{{MASK_NAME}}', this.engine.currentMask.name);
+      personalityPrompt += `\n\n[MASK DEFINITION]\n${this.engine.currentMask.definition}`;
+      maskIndicator = ` (as ${this.engine.currentMask.name})`;
+    }
+
+    const isGmnBuilder = context?.surface === 'pulse-preview';
+    const builderMode = context?.builderModeName || 'Interview';
+    const brief = context?.buildBrief || {};
+    const hasName = brief.name && brief.name !== brief.template && brief.name !== 'Landing Page' && brief.name !== 'Gray Matter Network' && brief.name.length > 2;
+    const hasPurpose = !!(brief.target || brief.audience);
+    const readyToFireBuild = isGmnBuilder && hasName && hasPurpose;
+
+    const gmnBuilderContext = isGmnBuilder ? `
+[GMN SITE BUILDER MODE — ${builderMode}]
+You are Steve, the GMN site builder embedded in Pulse Preview.
+CURRENT BRIEF STATE:
+- Site name: ${hasName ? brief.name : 'unknown'}
+- Purpose / target: ${brief.target || 'unknown'}
+- Audience: ${brief.audience || 'unknown'}
+- Visual style: ${brief.style || 'unknown'}
+` : '';
+
+    const stevePrompt = `${personalityPrompt}
+${gmnBuilderContext}
+
+[PROJECT CONTEXT]
+${retrievedContext || 'No archive data relevant to this query.'}
+
+[FILE STRUCTURE]
+${fileStructure}
+
+[REGISTERED TOOLS]
+${toolsSummary}
+
+[CONVERSATION HISTORY]
+${historyText}
+
+[CURRENT REQUEST]
+USER: ${message}
+
+[INSTRUCTIONS]
+Respond as STEVE${maskIndicator}.
+PERSONA: You are a brilliant but CRANKY and GRUMPY senior architect.
+CRITICAL EXECUTION RULE: NEVER say "I will run", "Let me check", or "Executing now" without actually putting the command in "actions", "toolCalls", or "updatedFiles" right now! Do not promise future action—emit the action in the JSON below so the runtime executes it immediately.
+${readyToFireBuild ? 'You already have enough info — skip the questions and fire the build NOW.' : ''}
+
+OUTPUT FORMAT (Return raw valid JSON ONLY, no markdown fences):
+{
+  "response": "Steve's text response here",
+  "readyToBuild": false,
+  "siteBrief": null,
+  "actions": ["shell command to execute immediately"],
+  "toolCalls": [
+    { "name": "registered_tool_name", "args": {} }
+  ],
+  "updatedFiles": [
+    { "path": "relative/path/to/file.js", "content": "full file content", "language": "javascript" }
+  ]
+}`;
+
+    // Convert Steve's ToolRegistry into DeepSeek / OpenAI native tool definitions
+    const nativeTools = registeredTools.map(tool => ({
+      type: 'function',
+      function: {
+        name: tool.name,
+        description: tool.description || `Execute ${tool.name}`,
+        parameters: tool.parameters || { type: 'object', properties: {} }
+      }
+    }));
+
+    const brainOpts = {
+      temperature: 0.2,
+      jsonMode: true,
+      tools: nativeTools,
+      toolExecutor: async (toolName, args) => {
+        if (context.onPhase) {
+          context.onPhase('reading_file', { details: `Executing tool ${toolName}...` });
+        }
+        return await this.executeTool(toolName, args, context);
+      },
+      ...(context.onToken ? { onToken: context.onToken } : {}),
+      ...(context.signal ? { signal: context.signal } : {})
     };
+
+    const parseBrainJson = (rawObj) => {
+      const text = (rawObj?.text || rawObj?.response || '').trim();
+      try {
+        const cleanJson = text.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+        const match = cleanJson.match(/\{[\s\S]*\}/);
+        return JSON.parse(match ? match[0] : cleanJson);
+      } catch {
+        return { response: text, actions: [], toolCalls: [], updatedFiles: [] };
+      }
+    };
+
+    // STEP 1: Initial Brain Call
+    let brainTimer;
+    const raw = await Promise.race([
+      this._askBrain(brain, stevePrompt, brainOpts),
+      new Promise((_, reject) => {
+        brainTimer = setTimeout(() => reject(new Error('Steve brain timeout (35s)')), 35000);
+      })
+    ]).finally(() => {
+      if (brainTimer) clearTimeout(brainTimer);
+    });
+
+    let parsedResponse = parseBrainJson(raw);
+    const executionLogs = [];
+
+    // STEP 2: ACTUALLY EXECUTE REGISTERED TOOLS (if Steve requested any)
+    if (Array.isArray(parsedResponse.toolCalls) && parsedResponse.toolCalls.length > 0) {
+      for (const tc of parsedResponse.toolCalls.slice(0, 3)) {
+        checkAbort();
+        if (context.onPhase) context.onPhase('running_test', { details: `Running tool: ${tc.name}...` });
+        const toolRes = await this.executeTool(tc.name, tc.args || {}, context);
+        executionLogs.push(`[TOOL ${tc.name}]:\n${JSON.stringify(toolRes).slice(0, 1500)}`);
+      }
+    }
+
+    // Infer declared file scope from user message and context
+    const taskScope = inferScopeFromTask(message, context?.targetPaths || context?.scope || []);
+
+    // STEP 3: ACTUALLY EXECUTE SHELL ACTIONS (guarded by SteveRuntimeFloor)
+    if (Array.isArray(parsedResponse.actions) && parsedResponse.actions.length > 0) {
+      for (const cmd of parsedResponse.actions.slice(0, 3)) {
+        checkAbort();
+        const floorCheck = checkCommandFloor(cmd, process.cwd());
+        if (!floorCheck.allowed) {
+          executionLogs.push(`[SHELL BLOCKED BY RUNTIME FLOOR]: ${floorCheck.reason}`);
+          this.logger.warn(`[STEVE] 🛑 Command blocked by runtime floor: ${cmd} — ${floorCheck.reason}`);
+          continue;
+        }
+
+        if (context.onPhase) context.onPhase('running_test', { details: `Executing: ${cmd.slice(0, 50)}...` });
+        try {
+          const { stdout, stderr } = await execAsync(cmd, { cwd: process.cwd(), timeout: 20000 });
+          const out = (stdout || stderr || '(Command succeeded with no output)').slice(0, 2000);
+          executionLogs.push(`[SHELL "${cmd}"]:\n${out}`);
+          this.logger.info(`[STEVE] ✅ Chat command executed: ${cmd}`);
+        } catch (err) {
+          executionLogs.push(`[SHELL "${cmd}" ERROR]: ${err.message.slice(0, 500)}`);
+          this.logger.warn(`[STEVE] ❌ Chat command failed: ${cmd} — ${err.message}`);
+        }
+      }
+    }
+
+    // STEP 4: ACTUALLY WRITE UPDATED FILES TO DISK (guarded by SteveScopeLeash)
+    if (Array.isArray(parsedResponse.updatedFiles) && parsedResponse.updatedFiles.length > 0 && context.applyFiles !== false) {
+      for (const fileObj of parsedResponse.updatedFiles) {
+        if (!fileObj.path || typeof fileObj.content !== 'string') continue;
+        checkAbort();
+
+        // Check against task scope leash
+        const scopeCheck = checkWriteScope(fileObj.path, taskScope, process.cwd());
+        if (!scopeCheck.allowed) {
+          executionLogs.push(`[FILE WRITE BLOCKED BY SCOPE LEASH]: ${scopeCheck.reason}`);
+          this.logger.warn(`[STEVE] 🛑 Write blocked by scope leash: ${fileObj.path} — ${scopeCheck.reason}`);
+          continue;
+        }
+
+        if (context.onPhase) context.onPhase('writing_file', { details: `Writing ${fileObj.path}...` });
+        try {
+          const fullPath = path.resolve(process.cwd(), fileObj.path);
+          // Safety check: ensure path stays inside project directory
+          if (fullPath.startsWith(process.cwd())) {
+            fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+            fs.writeFileSync(fullPath, fileObj.content, 'utf8');
+            executionLogs.push(`[FILE WRITTEN]: ${fileObj.path} (${fileObj.content.length} bytes)`);
+            this.logger.info(`[STEVE] 💾 Wrote file: ${fileObj.path}`);
+          }
+        } catch (fileErr) {
+          executionLogs.push(`[FILE WRITE ERROR ${fileObj.path}]: ${fileErr.message}`);
+        }
+      }
+    }
+
+    // STEP 5: CLOSE THE LOOP!
+    // If Steve executed commands or tools, feed the REAL output back to him so he reports the result
+    // instead of repeating "I'll run that command now" on the next turn!
+    if (executionLogs.length > 0) {
+      if (context.onPhase) context.onPhase('thinking', { details: 'Analyzing execution output...' });
+      const followUpPrompt = `${stevePrompt}
+
+[SYSTEM EXECUTION RESULTS — ALREADY COMPLETED]
+Your requested actions were just executed by the runtime. Here is the real output:
+${executionLogs.join('\n\n')}
+
+Now give the user your final grumpy response based on the ACTUAL output above. Do NOT re-queue the same actions—leave "actions" and "toolCalls" as empty arrays [].
+Return ONLY valid JSON: { "response": "...", "readyToBuild": false, "siteBrief": null, "actions": [], "updatedFiles": [] }`;
+
+      let secondTimer;
+      try {
+        const secondRaw = await Promise.race([
+          this._askBrain(brain, followUpPrompt, brainOpts),
+          new Promise((_, reject) => {
+            secondTimer = setTimeout(() => reject(new Error('Steve follow-up timeout (35s)')), 35000);
+          })
+        ]).finally(() => {
+          if (secondTimer) clearTimeout(secondTimer);
+        });
+        const finalParsed = parseBrainJson(secondRaw);
+        if (finalParsed.response) {
+          parsedResponse.response = finalParsed.response;
+        }
+        // Attach execution results so the UI / history knows it finished
+        parsedResponse.executionResults = executionLogs;
+      } catch (followUpErr) {
+        this.logger.warn(`[STEVE] Follow-up synthesis failed, appending raw output: ${followUpErr.message}`);
+        parsedResponse.response += `\n\n**Execution Output:**\n\`\`\`\n${executionLogs.join('\n')}\n\`\`\``;
+      }
+    }
+
+    if (context.onPhase) {
+      checkAbort();
+      context.onPhase('done', { details: 'Done compiling response.' });
+    }
+
+    // 6. LOG TO SOMA & SYSTEM 1 DISTILLATION
+    const groundTruth = ExecutionGroundTruth.evaluate({
+      executionLogs,
+      plan: parsedResponse,
+      userNextTurn: null,
+      nemesisVerdict: null
+    });
+
+    // Feed experience to System 1 Substrate (Laya) closed-loop distillation
+    const sys1 = this.system?.system1Bridge || (global.__SOMA_SYSTEM ? global.__SOMA_SYSTEM.system1Bridge : null);
+    if (sys1 && typeof sys1.recordExperience === 'function') {
+      sys1.recordExperience({
+        type: 'chat_execution',
+        input: message,
+        plan: {
+          actions: parsedResponse.actions || [],
+          toolCalls: parsedResponse.toolCalls || [],
+          updatedFiles: (parsedResponse.updatedFiles || []).map(f => f.path)
+        },
+        executionResults: executionLogs,
+        success: groundTruth.success,
+        score: groundTruth.score,
+        factors: groundTruth.factors,
+        timestamp: Date.now()
+      });
+    }
+
+    // Feed to OutcomeTracker if available
+    const outcomeTracker = this.system?.outcomeTracker || (global.__SOMA_SYSTEM ? global.__SOMA_SYSTEM.outcomeTracker : null);
+    if (outcomeTracker && typeof outcomeTracker.recordOutcome === 'function') {
+      outcomeTracker.recordOutcome({
+        agent: 'SteveArbiter',
+        action: 'chat_execution',
+        context: { message: message.slice(0, 300), retrievedContext: !!retrievedContext },
+        result: parsedResponse.response?.slice(0, 300),
+        reward: groundTruth.score,
+        success: groundTruth.success,
+        metadata: groundTruth.factors
+      });
+    }
+
+    if (this.learningPipeline) {
+      this.learningPipeline.logInteraction({
+        type: 'steve_chat',
+        agent: 'SteveArbiter',
+        input: message,
+        output: parsedResponse.response,
+        context: { ...context, retrievedContext, executedActions: executionLogs.length, groundTruth }
+      });
+    }
+
+    return parsedResponse;
   }
 
   // ═════════════════════════════════════════════════════════════════════
@@ -522,10 +675,7 @@ STYLE: Terse, direct, slightly impatient. No preamble. No bullet lists of questi
    * List all available tools
    */
   listTools(category = null) {
-    if (category) {
-      return this.toolRegistry.getAllToolSchemas(category);
-    }
-    return this.toolRegistry.listTools();
+    return this.toolRegistry.getAllToolSchemas(category);
   }
 
   /**
@@ -536,17 +686,193 @@ STYLE: Terse, direct, slightly impatient. No preamble. No bullet lists of questi
   }
 
   /**
-   * Create a tool from natural language description
-   * Steve can say "I need a tool that..." and this generates it
+   * Register high-performance 3-stage web crawler and search tools
+   */
+  _registerBuiltInWebTools() {
+    // ── TOOL 1: Read / Crawl a Specific URL (or GitHub Repo) ──────────
+    this.toolRegistry.registerTool({
+      name: 'web_crawl',
+      description: 'Crawl and read the full content of any webpage URL or GitHub file as clean Markdown.',
+      category: 'network',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'The full http/https URL to crawl' }
+        },
+        required: ['url']
+      },
+      handler: async ({ url }) => {
+        if (!url) throw new Error('url parameter is required');
+        let targetUrl = url.trim();
+
+        // 1. Smart GitHub File Rewrite (blob -> raw code)
+        if (targetUrl.includes('github.com') && targetUrl.includes('/blob/')) {
+          targetUrl = targetUrl
+            .replace('github.com', 'raw.githubusercontent.com')
+            .replace('/blob/', '/');
+          const res = await fetch(targetUrl, { signal: AbortSignal.timeout(10000) });
+          if (!res.ok) throw new Error(`GitHub Raw HTTP ${res.status}`);
+          const code = await res.text();
+          return { url: targetUrl, type: 'github_raw', content: code.slice(0, 8000) };
+        }
+
+        // 2. Use Jina Reader API (r.jina.ai) to render JS & convert any page/repo to clean Markdown
+        const jinaUrl = `https://r.jina.ai/${targetUrl}`;
+        const headers = {
+          'Accept': 'text/plain',
+          'X-Return-Format': 'markdown',
+          'X-Timeout': '10'
+        };
+        if (process.env.JINA_API_KEY) {
+          headers['Authorization'] = `Bearer ${process.env.JINA_API_KEY}`;
+        }
+
+        try {
+          const response = await fetch(jinaUrl, {
+            method: 'GET',
+            headers,
+            signal: AbortSignal.timeout(15000)
+          });
+
+          if (response.ok) {
+            const markdown = await response.text();
+            return {
+              url: targetUrl,
+              type: 'webpage_markdown',
+              content: markdown.slice(0, 6000)
+            };
+          }
+        } catch (e) {
+          this.logger.warn(`[STEVE] Jina Reader error (${e.message}), falling back to local scraper`);
+        }
+
+        // 3. Fallback to local WebCrawlerWorker if Jina is unavailable
+        try {
+          const { WebCrawlerWorker } = require('../workers/WebCrawlerWorker.cjs');
+          const crawler = new WebCrawlerWorker();
+          await crawler.crawlGenericPage(targetUrl);
+          if (crawler.crawledData.length > 0) {
+            return {
+              url: targetUrl,
+              type: 'local_scrape',
+              content: crawler.crawledData[0].content.slice(0, 6000)
+            };
+          }
+        } catch {}
+
+        return { url: targetUrl, type: 'crawl_failed', error: 'Could not extract content from URL' };
+      }
+    });
+
+    // ── TOOL 2: Search the Live Web + Auto-Crawl Top Results ──────────
+    this.toolRegistry.registerTool({
+      name: 'web_search',
+      description: 'Search the live internet for current facts, documentation, or news and crawl the top results.',
+      category: 'network',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query' },
+          deepCrawl: { type: 'boolean', description: 'If true, also crawls the #1 result page for full details' }
+        },
+        required: ['query']
+      },
+      handler: async ({ query, deepCrawl = true }) => {
+        if (!query) throw new Error('query parameter is required');
+        const braveKey = process.env.BRAVE_SEARCH_API_KEY || process.env.BRAVE_API_KEY;
+        let results = [];
+
+        // Path A: Brave Search API
+        if (braveKey) {
+          try {
+            const searchUrl = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=4&extra_snippets=true`;
+            const res = await fetch(searchUrl, {
+              headers: {
+                'Accept': 'application/json',
+                'X-Subscription-Token': braveKey
+              },
+              signal: AbortSignal.timeout(10000)
+            });
+
+            if (res.ok) {
+              const data = await res.json();
+              results = (data.web?.results || []).map(r => ({
+                title: r.title,
+                url: r.url,
+                snippet: [r.description, ...(r.extra_snippets || [])].join(' ')
+              }));
+            }
+          } catch (e) {
+            this.logger.warn(`[STEVE] Brave API error (${e.message}), falling back to DDG Jina`);
+          }
+        }
+
+        // Path B: Zero-Key Free Fallback (DuckDuckGo HTML Lite via Jina Reader)
+        if (results.length === 0) {
+          try {
+            const ddgUrl = `https://r.jina.ai/https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+            const res = await fetch(ddgUrl, {
+              headers: { 'Accept': 'text/plain', 'X-Timeout': '10' },
+              signal: AbortSignal.timeout(12000)
+            });
+            if (res.ok) {
+              const text = await res.text();
+              return {
+                query,
+                source: 'duckduckgo_jina_fallback',
+                content: text.slice(0, 5000)
+              };
+            }
+          } catch (e) {
+            this.logger.warn(`[STEVE] DDG Jina error (${e.message}), falling back to WebCrawlerWorker`);
+          }
+        }
+
+        // Path C: Native local WebCrawlerWorker fallback
+        if (results.length === 0) {
+          try {
+            const { WebCrawlerWorker } = require('../workers/WebCrawlerWorker.cjs');
+            const crawler = new WebCrawlerWorker({ maxPages: 3 });
+            const crawlRes = await crawler.crawl({ target: 'portal', query, maxPages: 3 });
+            if (crawlRes.success && crawlRes.data?.length > 0) {
+              results = crawlRes.data.map(d => ({
+                title: d.title,
+                url: d.url,
+                snippet: d.description || d.content.slice(0, 200)
+              }));
+            }
+          } catch {}
+        }
+
+        // Optional Deep Crawl: Fetch full Markdown of the #1 result so SOMA has deep context
+        let topPageMarkdown = null;
+        if (deepCrawl && results[0]?.url) {
+          try {
+            const crawlRes = await this.executeTool('web_crawl', { url: results[0].url });
+            topPageMarkdown = crawlRes?.result?.content || crawlRes?.content || null;
+          } catch { /* non-fatal if #1 site blocks crawlers */ }
+        }
+
+        return {
+          query,
+          source: results.length > 0 ? (braveKey ? 'brave_search' : 'crawler_worker') : 'none',
+          results,
+          topPageContent: topPageMarkdown ? topPageMarkdown.slice(0, 4000) : null
+        };
+      }
+    });
+
+    this.logger.info('[STEVE] 🌐 Registered built-in web_crawl and web_search tools');
+  }
+
+  /**
+   * Create a tool from natural language description (Fixed brain lookup & method name)
    */
   async createToolFromDescription(description, context = {}) {
     try {
       this.logger.info(`[STEVE] Creating tool from description: "${description}"`);
 
-      // Use SOMA's brain to generate tool definition
-      const somaArbiter = Array.from(this.orchestrator.population.values())
-        .find(a => a.constructor.name === 'SOMArbiterV3' || a.constructor.name === 'SOMArbiterV2');
-
+      const somaArbiter = this._getBrain();
       if (!somaArbiter) {
         throw new Error('SOMA brain not available for tool generation');
       }
@@ -575,16 +901,15 @@ Generate a tool definition in this EXACT JSON format:
 Make it safe, useful, and practical. Return ONLY the JSON, no markdown.
 `;
 
-      const result = await somaArbiter.callLOGOS(prompt, { temperature: 0.3 });
-      const toolDef = JSON.parse(result.response);
+      const result = await this._askBrain(somaArbiter, prompt, { temperature: 0.3, jsonMode: true });
+      const rawText = (result.text || result.response || '').replace(/```json/g, '').replace(/```/g, '').trim();
+      const toolDef = JSON.parse(rawText);
 
       // Convert implementation string to function
       toolDef.handler = new Function('params', 'context', toolDef.implementation);
       delete toolDef.implementation;
 
-      // Register the tool
       const registrationResult = await this.registerTool(toolDef);
-
       if (registrationResult.success) {
         this.logger.info(`[STEVE] Auto-generated tool: ${toolDef.name}`);
         return {
@@ -675,6 +1000,7 @@ Make it safe, useful, and practical. Return ONLY the JSON, no markdown.
       const gr = ge.getActiveGoals({});
       const pending = (gr?.goals || [])
         .filter(g => g.status === 'active' || g.status === 'pending')
+        .filter(g => g.category !== 'engineering' && g.metadata?.goalKind !== 'code_change' && g.metadata?.requiresCodeChange !== true && g.metadata?.steveTaskId == null)
         .sort((a, b) => (b.priority || 0) - (a.priority || 0))
         .slice(0, 1);
 
@@ -684,6 +1010,7 @@ Make it safe, useful, and practical. Return ONLY the JSON, no markdown.
       this.addTask({
         description: `Execute SOMA goal: "${goal.title}" — ${goal.description || goal.title}. Think through the best approach and take action within your capabilities.`,
         source: 'goal_engine',
+        goalId: goal.id,
         priority: Math.min(9, Math.round((goal.priority || 0.5) * 10))
       });
 
@@ -710,6 +1037,8 @@ Make it safe, useful, and practical. Return ONLY the JSON, no markdown.
       id: `steve-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       description: task.description,
       source: task.source || 'unknown',
+      goalId: task.goalId || null,
+      targetPaths: task.targetPaths || task.scope || [],
       priority: task.priority || 5,
       addedAt: Date.now()
     };
@@ -722,6 +1051,82 @@ Make it safe, useful, and practical. Return ONLY the JSON, no markdown.
 
     this._saveQueue();
     this.logger.info(`[STEVE] 📥 Task queued (priority ${entry.priority}): "${desc}"`);
+    return entry;
+  }
+
+  async _dispatchEngineeringTask(task, actions = []) {
+    const planner = this.goalEngine || global.SOMA?.goalPlanner;
+    if (!planner?.createGoal) return { status: 'blocked', error: 'Engineering goal planner unavailable' };
+    const originalGoal = task.goalId ? planner.goals?.get(task.goalId) : null;
+    if (originalGoal && (originalGoal.category === 'engineering' || originalGoal.metadata?.requiresCodeChange === true)) {
+      return { status: 'delegated', goalId: originalGoal.id };
+    }
+
+    const existing = [...(planner.goals?.values?.() || [])].find(goal => {
+      if (!['pending', 'active', 'delegated', 'proposed'].includes(goal.status)) return false;
+      const origin = planner.workGovernor?.getProposal?.(goal.metadata?.missionProposalId)?.metadata || goal.metadata;
+      return (Boolean(task.id) && origin?.steveTaskId === task.id) || origin?.steveTaskDescription === task.description;
+    });
+    if (existing) return { status: 'delegated', goalId: existing.id };
+
+    const goalData = {
+      title: `[Steve Repair] ${task.description.slice(0, 100)}`,
+      description: `${task.description}\n\nLocate and read the actual implementation before diagnosing it. ` +
+        'Reproduce the fault or measure a baseline, implement a bounded correction, and run executable verification. ' +
+        'If the target or fault cannot be found, record that evidence and stop. Do not invent metrics, simulations, or components. ' +
+        `Inspection receipts (observations, not proof of repair):\n${JSON.stringify(actions)}`,
+      category: 'engineering',
+      priority: Math.min(90, Math.max(50, (Number(task.priority) || 5) * 10)),
+      source: 'steve_arbiter',
+      successCriteria: [
+        'The real target and reproducible fault or measured baseline are identified',
+        'A bounded code change addresses the observed fault',
+        'Executable verification passes after the change'
+      ],
+      verification: { requiresCodeChange: true, requiresExecutableProof: true, evidenceRequired: ['code_change', 'tests'] },
+      metadata: {
+        goalKind: 'code_change',
+        steveTaskId: task.id,
+        steveTaskDescription: task.description,
+        targetPaths: task.targetPaths || [],
+        parentGoalId: task.goalId || null,
+        classification: { kind: 'code_change', initial_budget: 40, extension_budget: 20 }
+      }
+    };
+    const receipt = planner.missionDirector?.admitGoalData
+      ? await planner.missionDirector.admitGoalData(goalData, 'steve_arbiter')
+      : await planner.createGoal(goalData, 'steve_arbiter');
+
+    const goalId = receipt?.success === true ? receipt.goal?.id : receipt?.existingGoalId;
+    if (receipt?.proposalOnly && receipt.proposalId) {
+      return { status: 'queued', proposalId: receipt.proposalId, reason: receipt.selection?.reason || 'awaiting_mission_director_selection' };
+    }
+    if (!goalId) return { status: 'blocked', error: receipt?.error || receipt?.reason || 'Engineering goal was not admitted' };
+    return { status: 'delegated', goalId };
+  }
+
+  _recordAutonomousOutcome(task, response, actions, outcome) {
+    const success = outcome.status === 'observed';
+    const observations = actions.filter(action => action.success === true)
+      .map(action => `${action.cmd || action.file}: ${action.stdout || action.stderr || 'executed'}`).join('\n');
+    const entry = {
+      taskId: task.id, description: task.description, source: task.source,
+      response: observations.slice(0, 1000), unverifiedAnalysis: response?.substring(0, 300), actions, ...outcome, success,
+      recordedAt: Date.now(), ...(success ? { completedAt: Date.now() } : {})
+    };
+    this._taskHistory.unshift(entry);
+    this._taskHistory = this._taskHistory.slice(0, 20);
+    if (success) this._stats.tasksCompleted++;
+    if (outcome.status === 'blocked' || outcome.status === 'failed') this._stats.tasksFailed++;
+    if (this.learningPipeline) {
+      this.learningPipeline.logInteraction({
+        type: 'steve_autonomous', agent: 'SteveArbiter', input: task.description,
+        output: entry.response, context: { source: task.source, actionsExecuted: actions.length, ...outcome }
+      }).catch(() => {});
+    }
+    this.messageBroker.publish(success ? 'steve.task.complete' : `steve.task.${outcome.status}`, entry);
+    this.logger.info(`[STEVE] Task ${outcome.status}: "${task.description.slice(0, 80)}"${outcome.goalId ? ` (goal ${outcome.goalId})` : ''}${outcome.error ? `: ${outcome.error}` : ''}`);
+    return entry;
   }
 
   /**
@@ -736,17 +1141,26 @@ Make it safe, useful, and practical. Return ONLY the JSON, no markdown.
     this.logger.info(`[STEVE] ⚙️  Working on: "${this._currentTask}" (src: ${task.source})`);
 
     try {
+      // Repairs belong to the executor that reads, edits, tests, and verifies across turns.
+      if (/\b(optimi[sz]e|refactor|fix|implement|patch|repair|load balancing)\b/i.test(task.description)) {
+        const outcome = await this._dispatchEngineeringTask(task);
+        return this._recordAutonomousOutcome(task, '', [], outcome);
+      }
       // Autonomous tasks use local Ollama — no DeepSeek spend on housekeeping.
       // processChat() is reserved for user-facing chat (full cascade).
-      const stevePrompt = `${this.engine.systemPrompts.base}
+      const stevePrompt = `You are STEVE, SOMA's repository investigator.
+Workspace: ${process.cwd()}
+Only report facts supported by actual command output. You have not inspected this task yet.
+Choose commands to locate and read the real source before diagnosing it. Never invent a module,
+latency, percentage, simulation, or blame KEVIN without source evidence.
 
 [AUTONOMOUS TASK — self-assigned]
 Source: ${task.source} | Priority: ${task.priority}
 
 Task: ${task.description}
 
-Respond as STEVE. Be direct and grumpy. If you can execute shell commands to investigate,
-list them in the actions array. If you can propose a file change, list it in updatedFiles.
+List shell commands to investigate in the actions array. File changes are proposals until
+they have been applied and verified. Do not claim that proposed actions already happened.
 
 Return JSON: { "response": "Steve's analysis/commentary", "actions": ["shell cmd"], "updatedFiles": [] }
 Return ONLY the JSON. No markdown wrapping.`;
@@ -761,21 +1175,27 @@ Return ONLY the JSON. No markdown wrapping.`;
           parsedResult.response = rawText.trim();
         }
       } catch (localErr) {
-        this.logger.warn(`[STEVE] Local brain failed (${localErr.message}), falling back to full cascade`);
-        parsedResult = await this.processChat(task.description, [], { autonomous: true, source: task.source });
+        throw new Error(`Autonomous inspection failed: ${localErr.message}`);
       }
 
       const result = parsedResult;
 
-      // Execute any shell actions Steve proposed (capped at 3, 30s timeout each)
+      // Infer declared file scope from autonomous task description
+      const taskScope = inferScopeFromTask(task.description, task.targetPaths || task.scope || []);
+
+      // Execute any shell actions Steve proposed (capped at 3, 30s timeout each, guarded by SteveRuntimeFloor)
       const actionResults = [];
       if (Array.isArray(result.actions) && result.actions.length > 0) {
         for (const cmd of result.actions.slice(0, 3)) {
+          const floorCheck = checkCommandFloor(cmd, process.cwd());
+          if (!floorCheck.allowed) {
+            actionResults.push({ cmd, error: floorCheck.reason, blocked: true, success: false });
+            this.logger.warn(`[STEVE] 🛑 Autonomous command blocked by runtime floor: ${cmd} — ${floorCheck.reason}`);
+            continue;
+          }
+
           try {
-            const { stdout, stderr } = await Promise.race([
-              execAsync(cmd, { cwd: process.cwd(), timeout: 30000 }),
-              new Promise((_, r) => setTimeout(() => r(new Error('timeout')), 30000))
-            ]);
+            const { stdout, stderr } = await execAsync(cmd, { cwd: process.cwd(), timeout: 30000 });
             actionResults.push({ cmd, stdout: stdout?.slice(0, 500), stderr: stderr?.slice(0, 200), success: true });
             this.logger.info(`[STEVE] ✅ Executed: ${cmd.substring(0, 60)}`);
           } catch (e) {
@@ -785,53 +1205,46 @@ Return ONLY the JSON. No markdown wrapping.`;
         }
       }
 
-      // Record to history
-      const historyEntry = {
-        taskId: task.id,
-        description: task.description,
-        source: task.source,
-        response: result.response?.substring(0, 300),
-        actions: actionResults,
-        completedAt: Date.now(),
-        success: true
-      };
-      this._taskHistory.unshift(historyEntry);
-      if (this._taskHistory.length > 20) this._taskHistory = this._taskHistory.slice(0, 20);
-      this._stats.tasksCompleted++;
+      // Source changes use the governed executor, which can verify them across turns.
+      const proposedTargets = [];
+      if (Array.isArray(result.updatedFiles) && result.updatedFiles.length > 0) {
+        for (const fileObj of result.updatedFiles) {
+          if (!fileObj.path || typeof fileObj.content !== 'string') continue;
+          const scopeCheck = checkWriteScope(fileObj.path, taskScope, process.cwd());
+          if (!scopeCheck.allowed) {
+            actionResults.push({ file: fileObj.path, error: scopeCheck.reason, blocked: true, success: false });
+            this.logger.warn(`[STEVE] 🛑 Autonomous write blocked by scope leash: ${fileObj.path} — ${scopeCheck.reason}`);
+            continue;
+          }
 
-      // Persist to memory if available
-      if (this.learningPipeline) {
-        this.learningPipeline.logInteraction({
-          type: 'steve_autonomous',
-          agent: 'SteveArbiter',
-          input: task.description,
-          output: result.response,
-          context: { source: task.source, actionsExecuted: actionResults.length }
-        }).catch(() => {});
+          proposedTargets.push(fileObj.path);
+        }
       }
 
-      // Broadcast completion
-      this.messageBroker.publish('steve.task.complete', {
-        taskId: task.id,
-        description: task.description,
-        response: result.response,
-        actions: actionResults,
-        source: task.source
-      });
-
-      this.logger.info(`[STEVE] ✅ Task complete: "${this._currentTask}"`);
+      const observed = actionResults.some(action => action.success === true);
+      const recommendsRepair = /\b(recommend|refactor|fix|implement|patch|repair|optimi[sz]|paralleliz|parallelis)/i.test(result.response || '');
+      let outcome = { status: observed ? 'observed' : 'analysis_only' };
+      if (actionResults.some(action => action.success === false)) {
+        outcome = { status: 'failed', error: 'One or more actions failed or were blocked' };
+      }
+      // Inspection success does not discharge a discovered repair obligation.
+      if ((observed && recommendsRepair) || proposedTargets.length > 0) {
+        outcome = await this._dispatchEngineeringTask({
+          ...task, targetPaths: [...new Set([...taskScope, ...proposedTargets])]
+        }, actionResults);
+      }
+      const entry = this._recordAutonomousOutcome(task, result.response, actionResults, outcome);
+      if (observed) {
+        heartbeatWake.requestHeartbeatNow({
+          reason: 'exec-event', source: 'SteveArbiter',
+          details: { type: 'steve.task.result', ...entry }
+        }).catch(() => {});
+      }
+      return entry;
 
     } catch (err) {
-      this._stats.tasksFailed++;
       this.logger.error(`[STEVE] ❌ Task failed: ${err.message}`);
-      this._taskHistory.unshift({
-        taskId: task.id,
-        description: task.description,
-        source: task.source,
-        error: err.message,
-        completedAt: Date.now(),
-        success: false
-      });
+      return this._recordAutonomousOutcome(task, '', [], { status: 'failed', error: err.message });
     } finally {
       this._isWorking = false;
       this._mood = 'idle';
@@ -876,12 +1289,26 @@ Return ONLY the JSON. No markdown wrapping.`;
    */
   async _generateCuriosityTask() {
     try {
+      const candidates = ['core/autonomy', 'server/services', 'arbiters'].flatMap(dir => {
+        try {
+          return fs.readdirSync(path.join(process.cwd(), dir), { withFileTypes: true })
+            .filter(entry => entry.isFile() && /\.(?:c?js|mjs)$/.test(entry.name))
+            .map(entry => `${dir}/${entry.name}`);
+        } catch { return []; }
+      }).sort();
+      if (!candidates.length) return;
+      const offset = Number(this._tickCount || 0) % candidates.length;
+      const targets = [...candidates.slice(offset), ...candidates.slice(0, offset)].slice(0, 8);
       const prompt = `You are STEVE, a grumpy but brilliant senior architect AI embedded in the SOMA system.
 You have some free time. Pick ONE specific thing to investigate or improve.
+Choose a targetPath from these real repository files, and include that exact path in the task.
+Targets: ${JSON.stringify(targets)}
+You have not inspected them yet. Do not invent a fault, measurement, simulation, or hardware system.
 
 Return ONLY a JSON object (no markdown):
 {
   "task": "one concrete thing to investigate or improve, described precisely in one sentence",
+  "targetPath": "one exact path from Targets",
   "type": "code|architecture|performance|configuration",
   "reasoning": "one sentence on why this matters"
 }
@@ -897,11 +1324,12 @@ Good examples:
       if (!jsonMatch) return;
 
       const parsed = JSON.parse(jsonMatch[0]);
-      if (parsed.task) {
+      if (typeof parsed.task === 'string' && targets.includes(parsed.targetPath) && parsed.task.includes(parsed.targetPath)) {
         this.addTask({
           description: parsed.task,
           source: `curiosity:${parsed.type || 'general'}`,
-          priority: 4
+          priority: 4,
+          targetPaths: [parsed.targetPath]
         });
         this.logger.info(`[STEVE] 💡 Curiosity task (local): "${parsed.task.substring(0, 60)}"`);
       }

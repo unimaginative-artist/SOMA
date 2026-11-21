@@ -173,7 +173,7 @@ async function runStudioMaturityPackTests() {
                 bio: updatedBio,
                 axis: {
                     status: 'online',
-                    handle: 'owner_prime'
+                    handle: 'barry_prime'
                 }
             }
         })

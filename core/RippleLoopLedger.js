@@ -228,8 +228,61 @@ export class RippleLoopLedger {
             result: updated.result,
             lesson: updated.lesson
         });
+
+        // Surgically append verified outcome to original markdown reflection
+        this.appendOutcomeToReflection(updated);
+
         if (failed) this.writeFailedPredictionReflection(updated);
         return updated;
+    }
+
+    appendOutcomeToReflection(check = {}) {
+        if (!check.fingerprint) return;
+        const filePath = path.join(REFLECTION_DIR, `ripple.${check.fingerprint}.md`);
+        if (!fs.existsSync(filePath)) return;
+        try {
+            const currentContent = fs.readFileSync(filePath, 'utf8');
+            if (currentContent.includes('## Verified Outcome Check')) return; // Already appended
+            const dateStr = new Date(check.assessedAt || Date.now()).toISOString().split('T')[0];
+            const observations = (check.result?.observations || [])
+                .map(o => `  • ${o.asset}: expected ${o.expected || 'movement'}, change=${o.changePct ?? 'n/a'}% (match: ${o.ok === true ? '✅' : o.ok === false ? '❌' : '⚠️'})`)
+                .join('\n');
+            const scoreStr = check.result?.graded ? `${check.result.hits}/${check.result.graded} (${Math.round((check.result.accuracy || 0) * 100)}%)` : 'Data pending';
+            const appendBlock = [
+                '',
+                `## Verified Outcome Check (${dateStr})`,
+                `- **Status**: ${check.status || 'assessed'}`,
+                `- **Accuracy**: ${scoreStr}`,
+                `- **Verdict Lesson**: ${check.lesson || 'Evaluation completed.'}`,
+                `- **Observed Instruments**:`,
+                observations || '  • No observations recorded.'
+            ].join('\n');
+            fs.appendFileSync(filePath, appendBlock, 'utf8');
+        } catch (e) {
+            console.warn('[RippleLoopLedger] Could not append outcome to markdown:', e.message);
+        }
+    }
+
+    async sweepDueOutcomeChecks({ limit = 5, force = false } = {}) {
+        const checks = this.readOutcomeChecks();
+        const now = Date.now();
+        const dueList = checks.filter(c => {
+            if (c.status !== 'pending') return false;
+            if (force) return true;
+            const due = Date.parse(c.dueAt || 0);
+            return due && due <= now;
+        }).slice(0, limit);
+
+        const results = [];
+        for (const check of dueList) {
+            try {
+                const assessed = await this.assessOutcomeCheck(check.id, { force });
+                results.push({ id: check.id, fingerprint: check.fingerprint, status: assessed.status, hits: assessed.result?.hits, graded: assessed.result?.graded });
+            } catch (err) {
+                results.push({ id: check.id, error: err.message });
+            }
+        }
+        return { checked: results.length, pendingTotal: checks.filter(c => c.status === 'pending').length, results };
     }
 
     writePredictionReflection(prediction = {}, check = null) {
@@ -367,4 +420,6 @@ export class RippleLoopLedger {
     }
 }
 
-export default new RippleLoopLedger();
+const rippleLoopLedgerInstance = new RippleLoopLedger();
+export const rippleLoopLedger = rippleLoopLedgerInstance;
+export default rippleLoopLedgerInstance;

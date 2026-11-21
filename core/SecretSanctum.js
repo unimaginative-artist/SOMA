@@ -1,24 +1,25 @@
 import crypto from 'node:crypto';
-import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
+import {CredentialCipher,CredentialJsonStore,credentialError,isCredentialEnvelope,validCredentialName} from './CredentialStorage.js';
 
 /**
  * SecretSanctum - "The Vault of SOMA"
  * 
- * Securely stores and manages API keys and credentials.
- * Keys are encrypted at rest using a hardware-derived master key.
+ * Authenticated credential storage. No plaintext cache or automatic legacy migration.
+ * Production requires an operator-managed external key; desktop can use a local random key.
  */
 export class SecretSanctum {
-    constructor() {
-        this.vaultPath = path.join(process.cwd(), '.soma', 'secrets.vault');
-        this.masterKey = this._deriveMasterKey();
+    constructor({root=process.cwd(),vaultPath=path.join(root,'.soma','secrets.vault'),cipher=null,allowLegacyReads=true}={}) {
+        this.vaultPath = path.resolve(vaultPath);
+        this.cipher=cipher||new CredentialCipher({root});
+        this.store=new CredentialJsonStore({root,filename:this.vaultPath});
+        this.allowLegacyReads=allowLegacyReads;
         this.isLocked = false;
-        this.cache = new Map();
     }
 
     /**
-     * Derive a key unique to this machine (Hardware ID + Username)
+     * Legacy-read compatibility only. This predictable key never encrypts a new record.
      */
     _deriveMasterKey() {
         const secret = os.hostname() + os.userInfo().username + (process.env.SOMA_SALT || 'lobster_soul');
@@ -29,42 +30,26 @@ export class SecretSanctum {
      * Store a new secret in the vault
      */
     async storeSecret(key, value) {
-        if (this.isLocked) throw new Error('Vault is LOCKED');
-
-        const iv = crypto.randomBytes(16);
-        const cipher = crypto.createCipheriv('aes-256-cbc', this.masterKey, iv);
-        
-        let encrypted = cipher.update(value, 'utf8', 'hex');
-        encrypted += cipher.final('hex');
-
-        this.cache.set(key, value);
-        await this._saveToDisk(key, { encrypted, iv: iv.toString('hex') });
+        if(this.isLocked) throw new Error('Vault is LOCKED');
+        if(!validCredentialName(key)||typeof value!=='string'||!value) throw credentialError('CREDENTIAL_STORAGE_INVALID');
+        return this.store.transaction(records=>{
+            // Validate the existing key and records before creating/updating any key material.
+            for(const [name,record] of Object.entries(records)) {
+                this._decode(name,record);
+                if(!isCredentialEnvelope(record)) throw credentialError('LEGACY_CREDENTIAL_MIGRATION_REQUIRED');
+            }
+            const record=this.cipher.encrypt(value,'sanctum:'+key);this.cipher.decrypt(record,'sanctum:'+key);
+            records[key]=record;return {records,receipt:{status:'stored',formatVersion:2}};
+        });
     }
 
     /**
      * Retrieve a secret (Only if not locked)
      */
     async getSecret(key) {
-        if (this.isLocked) {
-            console.error(`🚨 ACCESS DENIED: Vault is LOCKED. Key ${key} requested.`);
-            return null;
-        }
-
-        // Return from cache if possible
-        if (this.cache.has(key)) return this.cache.get(key);
-
-        // Otherwise load and decrypt from disk
-        const data = await this._loadFromDisk(key);
-        if (!data) return null;
-
-        const { encrypted, iv } = data;
-        const decipher = crypto.createDecipheriv('aes-256-cbc', this.masterKey, Buffer.from(iv, 'hex'));
-        
-        let decrypted = decipher.update(encrypted, 'hex', 'utf8');
-        decrypted += decipher.final('utf8');
-
-        this.cache.set(key, decrypted);
-        return decrypted;
+        if(this.isLocked) return null;
+        if(!validCredentialName(key)) throw credentialError('CREDENTIAL_STORAGE_INVALID');
+        const records=this.store.read();return Object.hasOwn(records,key)?this._decode(key,records[key]):null;
     }
 
     /**
@@ -72,37 +57,37 @@ export class SecretSanctum {
      */
     lock() {
         this.isLocked = true;
-        this.cache.clear();
-        console.warn('🔒 SECRET SANCTUM HAS BEEN LOCKED. Credentials purged from memory.');
     }
 
     unlock() {
         this.isLocked = false;
-        console.info('🔓 Secret Sanctum unlocked.');
     }
 
-    async _saveToDisk(key, data) {
+    _decode(name,record,{migration=false}={}) {
+        if(isCredentialEnvelope(record)) return this.cipher.decrypt(record,'sanctum:'+name);
+        if(!migration&&(!this.allowLegacyReads||this.cipher.isProduction())) throw credentialError('LEGACY_CREDENTIAL_MIGRATION_REQUIRED');
+        if(!record||!/^[\da-f]{32}$/i.test(record.iv||'')||typeof record.encrypted!=='string'||!/^(?:[\da-f]{32})+$/i.test(record.encrypted)) throw credentialError('CREDENTIAL_AUTH_FAILED');
         try {
-            let vault = {};
-            try {
-                const existing = await fs.readFile(this.vaultPath, 'utf8');
-                vault = JSON.parse(existing);
-            } catch (e) {}
-
-            vault[key] = data;
-            await fs.mkdir(path.dirname(this.vaultPath), { recursive: true });
-            await fs.writeFile(this.vaultPath, JSON.stringify(vault, null, 2));
-        } catch (e) {}
+            const decipher=crypto.createDecipheriv('aes-256-cbc',this._deriveMasterKey(),Buffer.from(record.iv,'hex'));
+            return Buffer.concat([decipher.update(Buffer.from(record.encrypted,'hex')),decipher.final()]).toString('utf8');
+        } catch {throw credentialError('CREDENTIAL_AUTH_FAILED');}
     }
-
-    async _loadFromDisk(key) {
-        try {
-            const data = await fs.readFile(this.vaultPath, 'utf8');
-            const vault = JSON.parse(data);
-            return vault[key];
-        } catch (e) {
-            return null;
-        }
+    describe() {
+        const values=Object.values(this.store.read());return {recordCount:values.length,modern:values.filter(isCredentialEnvelope).length,
+            legacy:values.filter(v=>!isCredentialEnvelope(v)).length,production:this.cipher.isProduction()};
+    }
+    async migrateLegacy() {
+        if(this.isLocked) throw new Error('Vault is LOCKED');
+        return this.store.transaction(records=>{
+            let count=0;const next={};
+            for(const [name,record] of Object.entries(records)) {
+                const value=this._decode(name,record,{migration:true});
+                if(isCredentialEnvelope(record)) next[name]=record;
+                else {next[name]=this.cipher.encrypt(value,'sanctum:'+name);if(this.cipher.decrypt(next[name],'sanctum:'+name)!==value) throw credentialError('CREDENTIAL_AUTH_FAILED');count++;}
+            }
+            if(!count) return {write:false,receipt:{status:'already_current',migrated:0}};
+            return {records:next,backup:true,receipt:{status:'migrated',migrated:count,formatVersion:2,legacyAuthenticityVerified:false}};
+        });
     }
 }
 

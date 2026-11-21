@@ -64,11 +64,11 @@ test('DiscordVoiceGateway: handleUserSpeech dispatches to live agent and synthes
     const gateway = new DiscordVoiceGateway({ liveAgent: mockLiveAgent });
     const result = await gateway.handleUserSpeech('Can you inspect MAX repository?', {
         textChannel: mockTextChannel,
-        user: { username: 'owner_' }
+        user: { username: 'undeca_' }
     });
 
     assert.equal(turnInput, 'Can you inspect MAX repository?');
     assert.ok(result.reply.includes('Inspected MAX repository'));
-    assert.ok(sentMessage.includes('owner_'));
+    assert.ok(sentMessage.includes('undeca_'));
     assert.ok(sentMessage.includes('Inspected MAX repository'));
 });

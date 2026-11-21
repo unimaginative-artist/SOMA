@@ -35,6 +35,7 @@ try {
     const { DiscordArbiter } = await load('arbiters/DiscordArbiter.js');
     const system = { asiKernel: { getStatus: () => status.kernel, getCycles: () => [] },
         selfEvolutionDirector: { getStatus: () => status.selfEvolution },
+        improvementScorecard: { getStatus: () => status.improvementScorecard },
         maxBridge: { maxPath: process.env.MAX_PATH || path.join(root, '..', 'MAX') } };
     const arbiter = new DiscordArbiter({ masterId: 'probe-owner', system });
     arbiter._recordDiscordInteraction = async record => { report.results.at(-1).record = { action: record.action, metadata: record.metadata }; };
@@ -47,7 +48,7 @@ try {
         assert.equal(result.handled, true);
         assert.ok(row.reply);
     }
-    assert.match(report.results[0].reply, /recorded cycle window/);
+    assert.match(report.results[0].reply, /Retained verified RSI improvements:/);
     assert.ok(report.results[1].record.metadata.reads.length > 0, 'Actual MAX source read required');
 
     if (process.argv.includes('--model')) {

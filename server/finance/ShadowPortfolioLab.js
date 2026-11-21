@@ -5,6 +5,35 @@ import { conservativeReturnInterval } from './TradingResearchValidator.js';
 import { backtestBars } from './CompiledStrategyBacktester.js';
 import { barTimestampMs } from './TradingDataFreshness.js';
 
+const MAX_ACTIVE_CANDIDATES = 64;
+const STALE_ZERO_TRADE_MS = 14 * 24 * 60 * 60 * 1000;
+
+function compactCandidate(candidate = {}) {
+    if (!candidate || typeof candidate !== 'object') return {};
+    const cs = candidate.compiledStrategy;
+    return {
+        id: candidate.id || null,
+        key: candidate.key || null,
+        strategyId: candidate.strategyId || cs?.strategyId || null,
+        symbol: candidate.symbol || cs?.symbol || null,
+        assetClass: candidate.assetClass || cs?.assetClass || 'crypto',
+        regime: candidate.regime || candidate.targetRegime || null,
+        economicsVersion: candidate.economicsVersion || cs?.economicsVersion || null,
+        paperOnly: candidate.paperOnly !== false,
+        offlineOnly: Boolean(candidate.offlineOnly),
+        sealedHoldoutStartTimestamp: candidate.sealedHoldoutStartTimestamp || null,
+        compiledStrategy: cs ? {
+            id: cs.id || null,
+            strategyId: cs.strategyId || candidate.strategyId || null,
+            symbol: cs.symbol || candidate.symbol || null,
+            assetClass: cs.assetClass || candidate.assetClass || 'crypto',
+            paperOnly: cs.paperOnly !== false,
+            economicsVersion: cs.economicsVersion || candidate.economicsVersion || null,
+            dsl: cs.dsl ? structuredClone(cs.dsl) : {}
+        } : undefined
+    };
+}
+
 function candidateFingerprint(candidate) {
     return crypto.createHash('sha256').update(JSON.stringify({
         symbol: candidate.symbol, strategyId: candidate.strategyId,
@@ -18,8 +47,69 @@ export class ShadowPortfolioLab {
     constructor({ statePath = path.join(process.cwd(), 'data', 'trading', 'shadow-portfolios.json'), now = Date.now } = {}) {
         this.statePath = statePath;
         this.now = now;
-        this.state = { schemaVersion: 1, candidates: {} };
-        try { this.state = JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch {}
+        this.state = { schemaVersion: 2, candidates: {} };
+        try {
+            const loaded = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+            if (loaded && typeof loaded === 'object') {
+                this.state = {
+                    schemaVersion: 2,
+                    candidates: loaded.candidates && typeof loaded.candidates === 'object' ? loaded.candidates : {}
+                };
+                this._compactInMemory();
+            }
+        } catch {}
+    }
+
+    _compactInMemory() {
+        const entries = Object.entries(this.state.candidates || {});
+        const nowMs = this.now();
+        const survivors = [];
+        for (const [id, portfolio] of entries) {
+            if (!portfolio || typeof portfolio !== 'object') continue;
+            portfolio.candidate = compactCandidate(portfolio.candidate || { id, strategyId: portfolio.strategyId, symbol: portfolio.symbol });
+            if (Array.isArray(portfolio.legacyClosedTrades)) {
+                portfolio.legacyExcludedCount = Number(portfolio.legacyExcludedCount || 0) + portfolio.legacyClosedTrades.length;
+                delete portfolio.legacyClosedTrades;
+            }
+            delete portfolio.equityCurve;
+            if (Array.isArray(portfolio.closedTrades)) {
+                portfolio.closedTrades = portfolio.closedTrades
+                    .filter(trade => Number.isFinite(Number(trade?.pnl)))
+                    .slice(-500)
+                    .map(trade => {
+                        const { bars, rawPayload, equityCurve, ...rest } = trade;
+                        return { ...rest, pnl: Number(trade.pnl) };
+                    });
+            } else {
+                portfolio.closedTrades = [];
+            }
+            if (Array.isArray(portfolio.recordedTradeKeys)) {
+                portfolio.recordedTradeKeys = portfolio.recordedTradeKeys.slice(-1000);
+            } else {
+                portfolio.recordedTradeKeys = [];
+            }
+            const enrolledAt = Number(portfolio.enrolledAtMs) || Date.parse(portfolio.createdAt || '') || nowMs;
+            const hasTrades = portfolio.closedTrades.length > 0;
+            const isStaleEmpty = !hasTrades && (nowMs - enrolledAt > STALE_ZERO_TRADE_MS);
+            if (isStaleEmpty) continue;
+            survivors.push([id, portfolio, hasTrades ? 1 : 0, enrolledAt]);
+        }
+        survivors.sort((a, b) => (b[2] - a[2]) || (b[1].closedTrades.length - a[1].closedTrades.length) || (b[3] - a[3]));
+        const nextCandidates = {};
+        for (const [id, portfolio] of survivors.slice(0, MAX_ACTIVE_CANDIDATES)) {
+            nextCandidates[id] = portfolio;
+        }
+        this.state.schemaVersion = 2;
+        this.state.candidates = nextCandidates;
+    }
+
+    compact() {
+        this._compactInMemory();
+        this._save();
+        return {
+            candidates: Object.keys(this.state.candidates || {}).length,
+            statePath: this.statePath
+        };
     }
 
     register(candidate = {}, { initialBarTimestamp = null, historyStartTimestamp = null } = {}) {
@@ -29,7 +119,7 @@ export class ShadowPortfolioLab {
             const enrolledAtMs = this.now();
             this.state.candidates[id] = {
                 id, strategyId: candidate.strategyId, symbol: candidate.symbol,
-                candidate: structuredClone(candidate),
+                candidate: compactCandidate(candidate),
                 candidateFingerprint: candidateFingerprint(candidate),
                 replayVersion: 3,
                 enrolledAtMs,
@@ -57,15 +147,16 @@ export class ShadowPortfolioLab {
         if (portfolio.replayVersion !== 3) {
             // Old replay liquidated every batch and used $1 as the notional.
             // Version 2 also admitted backfilled, already-completed candles.
-            // Preserve observations for audit, exclude them from readiness.
-            portfolio.legacyClosedTrades = [
-                ...(portfolio.legacyClosedTrades || []), ...(portfolio.closedTrades || [])
-            ].slice(-2000);
+            // Preserve observation count for audit, exclude them from readiness.
+            portfolio.legacyExcludedCount = Number(portfolio.legacyExcludedCount || 0)
+                + (portfolio.legacyClosedTrades?.length || 0)
+                + (portfolio.closedTrades?.length || 0);
+            delete portfolio.legacyClosedTrades;
             portfolio.closedTrades = [];
             portfolio.recordedTradeKeys = [];
             portfolio.replayVersion = 3;
             portfolio.enrolledAtMs = this.now();
-            portfolio.candidate = structuredClone(candidate);
+            portfolio.candidate = compactCandidate(candidate);
             portfolio.candidateFingerprint = candidateFingerprint(candidate);
             portfolio.prospectiveStartTimestamp = Math.max(portfolio.enrolledAtMs, latestTimestamp || 0);
             portfolio.historyStartTimestamp = barTimestampMs(ordered[0]) || null;
@@ -118,8 +209,8 @@ export class ShadowPortfolioLab {
                 source: 'prospective_shadow_replay', key
             });
         }
-        portfolio.closedTrades = portfolio.closedTrades.filter(trade => Number.isFinite(Number(trade.pnl))).slice(-2000);
-        portfolio.recordedTradeKeys = Array.from(known).slice(-4000);
+        portfolio.closedTrades = portfolio.closedTrades.filter(trade => Number.isFinite(Number(trade.pnl))).slice(-500);
+        portfolio.recordedTradeKeys = Array.from(known).slice(-1000);
         portfolio.lastEvaluatedBar = latestTimestamp;
         portfolio.lastReplayAt = new Date().toISOString();
         portfolio.replayBlockedReason = null;
@@ -137,7 +228,7 @@ export class ShadowPortfolioLab {
             timestamp: trade.timestamp || new Date().toISOString(), pnl, notional,
             return: pnl / notional, source: trade.source || 'paper_shadow_fill'
         });
-        portfolio.closedTrades = portfolio.closedTrades.slice(-2000);
+        portfolio.closedTrades = portfolio.closedTrades.slice(-500);
         this._save();
         return this.status(id);
     }
@@ -171,7 +262,7 @@ export class ShadowPortfolioLab {
             lastReplayAt: portfolio.lastReplayAt || null,
             replayVersion: portfolio.replayVersion || 1,
             replayBlockedReason: portfolio.replayBlockedReason || null,
-            legacyExcludedTrades: portfolio.legacyClosedTrades?.length || (portfolio.replayVersion !== 3 ? portfolio.closedTrades?.length : 0) || 0
+            legacyExcludedTrades: Number(portfolio.legacyExcludedCount || portfolio.legacyClosedTrades?.length || (portfolio.replayVersion !== 3 ? portfolio.closedTrades?.length : 0) || 0)
         };
     }
 
@@ -184,9 +275,10 @@ export class ShadowPortfolioLab {
     }
 
     _save() {
+        this._compactInMemory();
         fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
         const temporary = `${this.statePath}.${process.pid}.tmp`;
-        fs.writeFileSync(temporary, JSON.stringify(this.state, null, 2));
+        fs.writeFileSync(temporary, JSON.stringify(this.state));
         fs.renameSync(temporary, this.statePath);
     }
 }

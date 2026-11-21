@@ -19,7 +19,15 @@ const brain = {
     }
 };
 const adapter = createDiscordConversationAdapter({ system: {}, brain });
-const cases = [
+const cases = process.argv.includes('--transcript') ? [
+    { id: 'bee_identity_correction', input: 'The beebots are your trading system', history: [
+        { bot: false, content: 'What about your beebots?' }
+    ] },
+    { id: 'tomorrow_correction', input: 'No it is tomorrow and i issued these fixes', history: [
+        { bot: false, content: 'Its tomorrow you should recheck' },
+        { bot: true, content: "I'll ensure everything is ready for our session tomorrow. Any specific areas you want to focus on?" }
+    ] }
+] : [
     { id: 'greeting', input: 'Hows it going', history: [] },
     { id: 'free_choice', input: 'Ok what else would you like to work on', history: [] },
     { id: 'unfinished_idea', input: 'Well no I have nothing planned I think its something thats going to sit above your existing architecture but I have yet to figure that out', history: [{ bot: false, content: 'We want to design toward a more cognitive substrate.' }] },

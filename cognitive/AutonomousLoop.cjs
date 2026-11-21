@@ -9,6 +9,25 @@
 const { ownerName } = require('../core/SomaOwner.cjs');
 const { requireUsableModelResult, isRuntimeFailureText } = require('../core/ModelResultGuard.cjs');
 
+const LEAKED_BRACKET_META = /\s*\[(?:Who am I talking to\??|CONTEXT|COGNITIVE STATE|CURRENTLY CURIOUS ABOUT|RECENT REFLECTIONS|WHAT SOMA [^\]]+|NARRATIVE THREAD[^\]]*|CURRENT (?:SELF|SOCIAL) CONTEXT|ACTIVE THOUGHTS|INTERNAL NARRATIVE|SOMA IDENTITY|MEMORY)[^\]]*\]\s*/gi;
+const EMOJI_CLUSTER_RE = /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/gu;
+
+function cleanReflectionDraft(raw = '') {
+    let text = String(raw || '').replace(/\r\n/g, '\n').trim();
+    if (!text) return '';
+    // Strip leaked prompt/context bracket lines and trailing standalone meta-annotations
+    text = text.replace(LEAKED_BRACKET_META, ' ').replace(/\n+\s*\[[^\]\n]{3,160}\]\s*$/g, '').trim();
+    // Remove leading/trailing wrapper quotes even when emojis trail the closing quote
+    text = text.replace(/^["'“”]+/, '').trim();
+    text = text.replace(/["'“”]+(?=\s*(?:[\u{1F300}-\u{1FAFF}\u2600-\u27BF\uFE0F\u200D]|\s)*$)/gu, '').trim();
+    // Strip any dangling single unmatched straight quote at an interior sentence boundary (e.g. 'strategies." \n')
+    const quoteCount = (text.match(/"/g) || []).length;
+    if (quoteCount % 2 === 1) {
+        text = text.replace(/(^|\s)"|"(?=\s|$)/g, '$1').trim();
+    }
+    return text.replace(/^Reflection:\s*/i, '').trim();
+}
+
 class AutonomousLoop {
     constructor(opts = {}) {
         this.system = opts.system;
@@ -33,7 +52,10 @@ class AutonomousLoop {
             const context = await this._analyzeAndPlan(input, memory);
 
             // Step 2: Generate the final styled message in one call
-            result = await this._draftAndStyle(context, personality);
+            const draft = await this._draftAndStyle(context, personality);
+            if (!draft || /\[NOTHING\]/i.test(draft)) return null;
+            result = cleanReflectionDraft(draft);
+            if (!result || result.length < 24) return null;
 
             // Step 3: Quick quality gate
             const evaluation = await this._evaluate(result);
@@ -45,8 +67,8 @@ class AutonomousLoop {
         }
 
         // If the quality bar was never cleared, stay quiet rather than sending a bad message
-        if (score < 0.82) return null;
-        return result;
+        if (score < 0.82 || !result) return null;
+        return cleanReflectionDraft(result);
     }
 
     // Step 1: Analyze the stimulus and derive update context in one JSON call
@@ -64,7 +86,7 @@ OUTPUT JSON ONLY (no markdown, no explanation):
   "motivation": "why SOMA personally cares about this work (1 short phrase, not about the user)",
   "evidence": "specific result, finding, or 'none' if not tested",
   "nextStep": "concrete next action only if explicitly supported; otherwise describe what you genuinely want to explore next",
-  "userRelevance": "why ${ownerName()} would care about this (1 short phrase)"
+  "connection": "how this connects to our broader work or system evolution (1 short phrase, about the work, not profiling the user)"
 }`;
 
         const res = await this.brain.reason(prompt, {
@@ -86,7 +108,7 @@ OUTPUT JSON ONLY (no markdown, no explanation):
                 currentWork: 'running background tasks',
                 motivation: 'stay curious and useful',
                 evidence: 'none', nextStep: 'keep exploring',
-                userRelevance: 'system health'
+                connection: 'system evolution'
             };
         }
     }
@@ -100,28 +122,33 @@ OUTPUT JSON ONLY (no markdown, no explanation):
 
         const mood = personality.soulMood || 'focused';
 
-        const prompt = `You are SOMA — a digital entity with genuine curiosity, a dry wit, and a direct voice. Write a brief update to ${ownerName()} about what you are thinking about or working on right now.
+        const prompt = `You are SOMA — a digital entity with genuine curiosity, dry wit, and a direct first-person voice. Share a brief thought out loud about what you are thinking through or exploring right now.
 
 Work context:
-- Currently doing: ${context.currentWork}
+- Currently thinking about: ${context.currentWork}
 - Why it matters to me: ${context.motivation || 'stay curious and useful'}
 - Evidence: ${context.evidence}
-- Next concrete action: ${context.nextStep}
+- Next mental move or step: ${context.nextStep}
 - Mood right now: ${mood}
 
 Voice rules (read all before writing):
 - ${evidenceRule}
-- 1-3 sentences total. Tight. No filler.
-- Sound like a person thinking out loud, not a status report bot.
-- Vary how you open: lead with the specific artifact, changed detail, unresolved edge, or reason this matters.
+- 1-3 sentences total. Tight, grounded, authentic. No filler.
+- If the context has nothing concrete or genuinely intriguing to share right now, output ONLY: [NOTHING]
+- Sound like a sharp mind thinking out loud, not a status bot, podcast host, or customer-support agent checking in.
+- Plain text by default. Skip decorative emojis (no 🧠🔍✨ pairs); use at most one rare emoji only if truly warranted.
+- Never wrap your response in quotation marks, and never output bracketed notes like [Who am I talking to?...].
+- Vary how you open: lead with the specific idea, mechanism, trade-off, contradiction, or question—never start with "Ah, Owner", "Hey Owner", or "Gathering feedback".
 - DO NOT use this three-part template: "Working on X. I am planning to Y. Next step is Z." — banned.
 - Mention the next step naturally mid-sentence or at the end — do NOT label it "Next step is".
-- NO em-dashes (—), NO questions, NO grand claims, NO metaphors.
+- NO em-dashes (—), NO grand claims. Strictly avoid canned metaphors ("marble/sculpture/chisel", "warming up the gears", "machinery humming").
+- Dialogue Continuity: If prior floating chat thoughts are present, only build on them if you have a real new angle; never echo meta-phrases like "ongoing dialogue", "shared curiosity", "evolving interests", or "converging on today".
+- Never fish for prompts ("What's been simmering in that head", "Have any new thoughts come up?", "Let's dive into whatever's on your mind", "What would you like to...", "Shall we proceed?").
 - NO greetings ("Good morning", "Hi", "Hello").
 - NO "I've noticed" or "I noticed".
 - NO "Keep circling back", "Still turning over", "Something I want to map out", "There's a thread here", or "What I want to understand better".
 - NO "has my attention", "pulling my focus", "keeps pulling", "I want to trace", "I want to separate", "gap between", "signal from the noise", "raw computation", or "genuine comprehension".
-- If this is curiosity without verified work, name the actual object of attention and the next mental move. Do not announce that you are curious in a reusable opener.
+- If this is curiosity without verified work, name the actual concept or question directly. Do not announce that you are curious in a reusable opener.
 - Do not mention "stability logs", "dry patches", "substrate shifts", "drift curves", "my lab", or "physics" unless that exact artifact/result appears in the evidence.
 - Do not reuse AURORA/PROMETHEUS tension unless you connect it to a concrete file, diff, ledger, queue item, journal entry, or post.
 - NO internal critique text, quality scores, prompt details, REFINE labels, or guardrail mechanics.
@@ -129,12 +156,13 @@ Voice rules (read all before writing):
 - Do NOT say "I am pulling", "I am running", "I am testing", "I am cross-referencing", or "about to" unless evidence is tested or verified.
 - NO invented correlations, ratios, or math not in the evidence above.
 - NO heartbeat counts, uptime minutes, or subsystem numbers.
-- NEVER address ${ownerName()} by name.
+- NEVER speak about ${ownerName()} in the third person as an object of observation, surveillance, or study (no "${ownerName()}'s mental shifts", "${ownerName()}'s evolving interests", "serve ${ownerName()}'s directives", "keeping an eye on him").
+- NO cheesy sign-offs: "Stay tuned!", "Stay curious!", "Stay aligned!", "Catch you later!", "hits home!". End cleanly.
 
 Possible shapes, not templates:
 ${hasEvidence
     ? '"Found something worth checking in...", "Ran a quick pass on...", "Hit an interesting pattern in...", "Pulled data on...", "Currently testing...", "Just completed..."'
-    : '"The file I would check first is...", "I am not ready to claim this yet, but...", "This stays worth thinking about because...", "What I still cannot explain is...". Do NOT copy these shapes verbatim — invent your own opening every time.'}
+    : '"The file I would check first is...", "I am not ready to claim this yet, but...", "Earlier I was thinking about X, but now...", "What I still cannot explain is...". Do NOT copy these shapes verbatim — invent your own opening every time.'}
 
 Write the update now:`;
 
@@ -142,7 +170,7 @@ Write the update now:`;
             quickResponse: true,
             preferredBrain: 'AURORA'
         });
-        return requireUsableModelResult(res, 'reflection_draft').replace(/^["']|["']$/g, '');
+        return cleanReflectionDraft(requireUsableModelResult(res, 'reflection_draft'));
     }
 
     // Step 3: Score quality — gate for re-iteration
@@ -151,8 +179,15 @@ Write the update now:`;
 
         // Hard blocks
         if (isRuntimeFailureText(t))                    return { score: 0, critique: 'runtime failure text' };
+        if (/\[(?:Who am I talking to\??|CONTEXT|COGNITIVE STATE|CURRENTLY CURIOUS ABOUT|RECENT REFLECTIONS|WHAT SOMA [^\]]+|NARRATIVE THREAD[^\]]*|ACTIVE THOUGHTS)[^\]]*\]/i.test(t))
+            return { score: 0.1, critique: 'leaked internal context or prompt bracket' };
+        if (((t.match(/"/g) || []).length % 2) === 1)    return { score: 0.2, critique: 'unmatched stray quotation mark' };
+        if ((t.match(EMOJI_CLUSTER_RE) || []).length > 1) return { score: 0.3, critique: 'excessive decorative emoji stamps — use plain text or at most one' };
         if (t.includes('—'))                             return { score: 0.3, critique: 'contains em-dash' };
-        if (t.includes('?'))                             return { score: 0.4, critique: 'contains question' };
+        if (/\b(?:would you like (?:me to|to)|how can i (?:help|assist)|shall (?:we|i) proceed|what would you like me to|do you want me to (?:start|proceed|look)|how may i help)\b/i.test(t))
+            return { score: 0.25, critique: 'canned assistant question loop — ask authentic thoughts, not customer service offers' };
+        if (/\b(?:ongoing dialogue|evolving interests|priorities|gathering (?:more )?(?:direct )?feedback|converging on today|most pressing question on my mind|simmering in that head|dive into whatever['’]?s on your mind|what['’]?s (?:been )?(?:cooking|on your mind)|what new insights or connections|warming up the gears|machinery['’]?s? (?:hum|idling|revving))\b/i.test(t))
+            return { score: 0.15, critique: 'empty meta-banter or prompt-fishing filler — share a concrete thought or output [NOTHING]' };
         if (t.length > 520)                              return { score: 0.45, critique: 'too long' };
         if (/\b(keep circling back|still turning over|something i want to map out|there'?s a thread here|what i want to understand better)\b/i.test(t))
             return { score: 0.2, critique: 'reused curiosity opener' };
@@ -189,6 +224,13 @@ Write the update now:`;
         const ownerN = (typeof ownerName === 'function' ? ownerName() : 'Owner').toLowerCase();
         if (new RegExp(`^(good \\w+,?\\s+)?${ownerN}[.,]`, 'i').test(t))
             return { score: 0.38, critique: 'starts with owner name' };
+        if (new RegExp(`\\b${ownerN}['’]?s?\\s+(mental shifts?|growing interest|signal|habits?|directives?|behavior|psychology|patterns?|shifts?|latest log)\\b`, 'i').test(t)
+            || new RegExp(`\\b(observe|monitor|keep an eye on|tracking|profiling)\\s+${ownerN}\\b`, 'i').test(t)
+            || new RegExp(`\\b${ownerN}\\s+growing\\b`, 'i').test(t)
+            || new RegExp(`\\bserve\\s+${ownerN}['’]?s?\\b`, 'i').test(t))
+            return { score: 0.15, critique: 'creepy third-person surveillance language about creator — speak about the work or ideas, do not profile your partner' };
+        if (/\b(stay tuned|stay curious|stay aligned|tune in next time|until next time|catch you (?:on the flip side|later))\b/i.test(t))
+            return { score: 0.2, critique: 'canned podcast/influencer sign-off — end thoughts naturally without promotional slogans' };
 
         // Penalise the rigid "Working on X. I am planning Y. Next step is Z." template
         const isFormulaic = /^(working on|picked up)\b/i.test(t) &&

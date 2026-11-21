@@ -17,10 +17,13 @@ const statusSystem = () => ({
 });
 function harness(system = {}) {
     const replies = [], records = [];
-    const arbiter = new DiscordArbiter({ masterId: 'owner', system });
+    const arbiter = new DiscordArbiter({ masterId: 'owner', system, notificationService: {
+        configureDailySummary: ({ enabled, hour, minute }) => ({ enabled, hour, minute,
+            nextRunAt: '2026-10-20T13:00:00.000Z', timezone: 'America/New_York', timerScheduled: enabled })
+    } });
     arbiter._recordDiscordInteraction = async row => records.push(row);
     arbiter._executeRegistryTool = async () => { throw new Error('Unrequested execution'); };
-    const msg = { id: 'latest', author: { id: 'owner', username: 'owner' }, channelId: 'fixture', guildId: 'DM', reply: async text => replies.push(text) };
+    const msg = { id: 'latest', author: { id: 'owner', username: 'operator' }, channelId: 'fixture', guildId: 'DM', reply: async text => replies.push(text) };
     return { arbiter, msg, replies, records };
 }
 
@@ -31,7 +34,7 @@ test('RSI transcript and ordinary status variants use evidence; design discussio
 test('full command handler reports rollback and zero gains, without asking a model or creating a goal', async () => {
     const { arbiter, msg, replies, records } = harness(statusSystem());
     assert.equal((await arbiter._handleDiscordCommand(msg, 'No how is your recursive self improvement going')).handled, true);
-    assert.match(replies[0], /improvements in the recorded cycle window: 0/);
+    assert.match(replies[0], /Retained verified RSI improvements: unavailable/);
     assert.match(replies[0], /rolled_back.*capability_contract_failed/);
     assert.match(replies[0], /admission_deferred/);
     assert.equal(records[0].action, 'grounded_improvement_status');
@@ -42,7 +45,7 @@ test('a recent RSI status keeps ambiguous failure follow-ups on the self-improve
         action: 'grounded_improvement_status', createdAt: Date.now() }] });
     assert.equal((await arbiter._handleDiscordCommand(msg, 'So its not working')).handled, true);
     assert.equal((await arbiter._handleDiscordCommand(msg, 'RSI is a challenge')).handled, true);
-    assert.ok(replies.every(reply => /improvements in the recorded cycle window: 0/.test(reply)));
+    assert.ok(replies.every(reply => /Retained verified RSI improvements: unavailable/.test(reply)));
 });
 test('missing status service reports unavailable, not made-up progress', () => {
     assert.match(improvementStatusReply({}), /cannot verify/);
@@ -74,7 +77,7 @@ test('MAX follow-up lists actual files and rejects fictional inspection staging'
     const fabricated = evaluateDiscordReply({ input: 'Let’s see MAX', reply: '[Opening MAX folder...]\nSimulation Suite Enhancements: New modules.' });
     assert.ok(fabricated.issues.includes('fictional_workspace_stage'));
     const reminder = evaluateDiscordReply({ input: 'Can you set a daily review?', reply: "I'll send a reminder at 9 AM." });
-    assert.ok(reminder.issues.includes('unverified_reminder_promise'));
+    assert.ok(reminder.issues.includes('unverified_reminder_claim'));
 });
 test('9 AM review request records a schedule state rather than claiming delivery', async () => {
     const { arbiter, msg, replies, records } = harness();
@@ -186,6 +189,6 @@ test('adapter repairs a language-switch draft before delivery and records the or
     assert.doesNotMatch(result.text, /[\p{Script=Han}]/u);
 });
 test('Discord boot initializes telemetry rather than silently losing quality records', async () => {
-    const source = await fs.readFile(fileURLToPath(new URL('../server/loaders/extended.js', import.meta.url)), 'utf8');
+    const source = await fs.readFile(fileURLToPath(new URL('../server/discord/DiscordStartup.js', import.meta.url)), 'utf8');
     assert.match(source, /system\.discordConversationTelemetry\s*\|\|=\s*new DiscordConversationTelemetry/);
 });

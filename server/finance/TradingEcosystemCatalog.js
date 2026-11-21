@@ -1,8 +1,14 @@
 import crypto from 'node:crypto';
-import { TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
+import { DEFAULT_LIQUID_EQUITY_ETFS, TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
 
 export const ECOSYSTEM_VERSION = 'paper-ecosystem-v2-2026-09-09';
 export const ECOSYSTEM_SYMBOLS = Object.freeze(['SOL-USD', 'BTC-USD', 'ETH-USD']);
+export const MISSION_CRYPTO_SYMBOLS = Object.freeze(['SOL-USD', 'BTC-USD', 'ETH-USD', 'LTC-USD', 'LINK-USD', 'AVAX-USD']);
+export const MISSION_EQUITY_SYMBOLS = DEFAULT_LIQUID_EQUITY_ETFS;
+export const MISSION_SUPPORTED_SYMBOLS = Object.freeze([
+    ...MISSION_CRYPTO_SYMBOLS,
+    ...MISSION_EQUITY_SYMBOLS
+]);
 export const ECOSYSTEM_LANES = Object.freeze([
     { id: 'holding', label: 'Holding', strategyId: 'standard_portfolio', timeframe: '1H', researchOnly: false, description: 'Deliberate trend experiment; up to eight hours per position.' },
     { id: 'fast', label: 'Fast confluence', strategyId: 'scalping_confluence', timeframe: '1Min', researchOnly: false, description: 'Completed-candle Bollinger / RSI / MACD; fractional paper positions.' },

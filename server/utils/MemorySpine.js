@@ -23,7 +23,7 @@ const DOMAIN_RULES = [
     ['presence_home', /\b(Erin|home|wife|webcam|presence|Command Bridge|desktop|speaker|microphone|voice)\b/i],
     ['vision', /\b(vision|visual|image|webcam|screen|frame|object|perception|camera)\b/i],
     ['research', /\b(research|paper|folio|hypothesis|evidence|experiment|p-value|null model|literature|medical|TP53|PCSK9)\b/i],
-    ['user_owner', /\b(Owner|user asked|Owner|partner|owner)\b/i]
+    ['user_barry', /\b(Owner|user asked|operator|partner|owner)\b/i]
 ];
 
 const STRONG_SIGNAL_RULES = [
@@ -948,7 +948,7 @@ function sectorCode(category = '') {
         tooling: 'TOOL',
         presence_home: 'HOME',
         vision: 'VIS',
-        user_owner: 'OWNER',
+        user_barry: 'Owner',
         general: 'GEN'
     };
     return map[category] || 'GEN';

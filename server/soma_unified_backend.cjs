@@ -261,7 +261,9 @@ class SomaUnifiedBackend {
               total: 9,
               health: report.performance.systemHealth,
               velocity: report.performance.learningVelocity,
-              optimizations: report.performance.codeOptimizations
+              optimizations: report.performance.codeOptimizations,
+              optimizationStatus: report.performance.codeOptimizationStatus,
+              engineeringTasksCompleted: report.performance.engineeringTasksCompleted
             },
             synergies: report.synergies,
             uptime: report.asi.uptime

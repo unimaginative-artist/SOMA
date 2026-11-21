@@ -33,31 +33,33 @@ class KevinSecurityAudit {
         this.dataDir = options.dataDir || path.join(process.cwd(), 'data', 'kevin');
         this.configDir = options.configDir || path.join(process.cwd(), 'config');
         this.findings = [];
+        this.coverage = {};
+        this.exec = options.exec || execAsync;
     }
 
     /**
      * Run full security audit
      */
     async runAudit(kevinInstance = null) {
-        this.findings = [];
+        const run = new KevinSecurityAudit({ dataDir: this.dataDir, configDir: this.configDir, exec: this.exec });
+        return run._runAudit(kevinInstance);
+    }
+
+    async _runAudit(kevinInstance) {
         const startTime = Date.now();
 
         console.log('[SecurityAudit] Starting Kevin security audit...');
 
-        // 1. Configuration checks
-        await this._auditConfiguration(kevinInstance);
-
-        // 2. File permission checks
-        await this._auditFilePermissions();
-
-        // 3. Credential checks
-        await this._auditCredentials();
-
-        // 4. Network/access checks
-        await this._auditNetworkAccess(kevinInstance);
-
-        // 5. Allowlist checks
-        await this._auditAllowlists(kevinInstance);
+        for (const [id, method] of Object.entries({ configuration: '_auditConfiguration', sensitiveFilePermissions: '_auditFilePermissions',
+            credentials: '_auditCredentials', networkSettings: '_auditNetworkAccess', allowlists: '_auditAllowlists' })) {
+            try {
+                await this[method](kevinInstance);
+                this.coverage[id] ||= { status: 'checked' };
+            } catch {
+                this._gap(id, 'Check failed');
+            }
+        }
+        const gaps = Object.values(this.coverage).filter(check => check.status === 'not_checked').length;
 
         const duration = Date.now() - startTime;
 
@@ -68,8 +70,9 @@ class KevinSecurityAudit {
             critical: this.findings.filter(f => f.severity === Severity.CRITICAL).length,
             warnings: this.findings.filter(f => f.severity === Severity.WARN).length,
             info: this.findings.filter(f => f.severity === Severity.INFO).length,
-            passed: this.findings.length === 0 ||
-                    this.findings.every(f => f.severity === Severity.INFO)
+            passed: !gaps && this.findings.every(f => f.severity === Severity.INFO),
+            status: gaps ? 'incomplete' : this.findings.some(f => f.severity !== Severity.INFO) ? 'findings' : 'no_issues_in_checked_scope',
+            gaps
         };
 
         console.log(`[SecurityAudit] Complete: ${summary.critical} critical, ${summary.warnings} warnings`);
@@ -77,10 +80,13 @@ class KevinSecurityAudit {
         return {
             success: true,
             summary,
+            coverage: this.coverage,
             findings: this.findings,
             timestamp: new Date().toISOString()
         };
     }
+
+    _gap(check, reason) { this.coverage[check] = { status: 'not_checked', reason }; }
 
     /**
      * Add a finding
@@ -163,6 +169,10 @@ class KevinSecurityAudit {
      * Audit file permissions on sensitive files
      */
     async _auditFilePermissions() {
+        if (process.platform === 'win32') {
+            this._gap('sensitiveFilePermissions', 'Windows ACLs were not checked; Unix mode bits do not establish access on Windows');
+            return;
+        }
         const sensitiveFiles = [
             path.join(this.configDir, 'kevin_notifications.json'),
             path.join(this.dataDir, 'sender_allowlist.json'),
@@ -197,10 +207,7 @@ class KevinSecurityAudit {
                             `Run: chmod 600 "${filePath}"`
                         );
                     }
-                } catch (e) {
-                    // Windows doesn't support Unix permissions the same way
-                    // Skip this check on Windows
-                }
+                } catch { this._gap('sensitiveFilePermissions', 'At least one file could not be inspected'); }
             }
         }
     }
@@ -239,9 +246,7 @@ class KevinSecurityAudit {
                             );
                         }
                     }
-                } catch (e) {
-                    // Ignore read errors
-                }
+                } catch { this._gap('credentials', 'At least one configuration file could not be read'); }
             }
         }
 
@@ -285,7 +290,14 @@ class KevinSecurityAudit {
             );
         }
 
-        const listening = await this._getListeningPorts();
+        let listening;
+        try {
+            listening = await this._getListeningPorts();
+            this.coverage.listeningPorts = { status: 'checked', count: listening.length };
+        } catch (error) {
+            this._gap('listeningPorts', error.killed || error.code === 'ETIMEDOUT' ? 'Listening-port check timed out' : 'Listening-port data unavailable or invalid');
+            return;
+        }
         const risky = listening.filter(row => {
             const local = String(row.localAddress || '');
             const globallyBound = local === '0.0.0.0' || local === '::' || local === '*';
@@ -303,32 +315,32 @@ class KevinSecurityAudit {
     }
 
     async _getListeningPorts() {
-        try {
             if (process.platform === 'win32') {
-                const { stdout } = await execAsync('powershell -NoProfile -Command "Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort,OwningProcess | ConvertTo-Json -Compress"', { timeout: 5000 });
-                const parsed = stdout.trim() ? JSON.parse(stdout) : [];
+                const { stdout } = await this.exec('powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "$ErrorActionPreference = \'Stop\'; ConvertTo-Json -InputObject @(Get-NetTCPConnection -State Listen | Select-Object LocalAddress,LocalPort,OwningProcess) -Compress"', { timeout: 5000, windowsHide: true });
+                const parsed = JSON.parse(stdout);
+                if (!Array.isArray(parsed) || parsed.some(row => !row || typeof row.LocalAddress !== 'string' || !Number.isInteger(row.LocalPort))) {
+                    throw new Error('Unexpected listening port data');
+                }
                 return (Array.isArray(parsed) ? parsed : [parsed]).map(row => ({
                     localAddress: row.LocalAddress,
                     port: Number(row.LocalPort),
                     pid: Number(row.OwningProcess)
                 })).filter(row => row.port);
             }
-            const { stdout } = await execAsync('netstat -tunlp 2>/dev/null || netstat -an', { timeout: 5000 });
+            const { stdout } = await this.exec('netstat -an', { timeout: 5000 });
+            if (!/active internet connections|proto\s+recv-q/i.test(stdout)) throw new Error('Unexpected socket table');
             return stdout.split(/\r?\n/)
-                .filter(line => /\bLISTEN\b/i.test(line))
+                .filter(line => /\bLISTEN\b|\bLISTENING\b/i.test(line))
                 .map(line => {
                     const parts = line.trim().split(/\s+/);
-                    const address = parts[3] || parts[0] || '';
+                    const address = parts[3] || '';
                     return {
-                        localAddress: address.replace(/:\d+$/, ''),
-                        port: Number((address.match(/:(\d+)$/) || [])[1]),
+                        localAddress: address.replace(/[:.]\d+$/, ''),
+                        port: Number((address.match(/[:.](\d+)$/) || [])[1]),
                         raw: line
                     };
                 })
                 .filter(row => row.port);
-        } catch {
-            return [];
-        }
     }
 
     /**

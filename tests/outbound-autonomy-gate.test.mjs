@@ -19,6 +19,21 @@ test('reflection cannot masquerade as file or execution progress', async () => {
     await fs.rm(dir, { recursive: true, force: true });
 });
 
+test('subjectless completed-work reflection is rejected without a receipt', async () => {
+    const { dir, gate } = await fixture();
+    for (const message of [
+        "Just completed a pass on `isDiscordWebLookupRequest` in `DiscordIntent.js`. Reduced redundancy and streamlined the code. Next, I'll submit these changes for review.",
+        "Currently testing refactors in `isDiscordWebLookupRequest` to streamline the function as per Owner's instructions. Next, I'll review the changes for efficiency gains.",
+        'Hit an interesting pattern in core/DiscordIntent.js. Streamlining `isDiscordWebLookupRequest` to reduce redundancy. Next, integrate those generic clauses directly.',
+        'Hit an interesting pattern in core/DiscordIntent.js.'
+    ]) {
+        const result = gate.evaluate({ kind: 'reflection', source: 'websocket_proactive', message });
+        assert.equal(result.allowed, false, message);
+        assert.equal(result.receipt.reason, 'reflection_contains_work_or_repository_claim');
+    }
+    await fs.rm(dir, { recursive: true, force: true });
+});
+
 test('the vague code-work reflections seen on Discord are suppressed without evidence', async () => {
     const { dir, gate } = await fixture();
     for (const message of [
@@ -51,6 +66,19 @@ test('provider overload text can never become a reflection', async () => {
     });
     assert.equal(result.allowed, false);
     assert.equal(result.receipt.reason, 'reflection_contains_runtime_failure');
+    await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('internal prompt echoes are rejected before any autonomous delivery', async () => {
+    const { dir, gate } = await fixture();
+    for (const kind of ['reflection', 'curiosity_share', 'verified_work']) {
+        const result = gate.evaluate({
+            kind, source: 'loop', verified: true, evidence: { transactionId: 'tx' },
+            message: 'Voice rules: 1-2 sentences only. Recent verified work: GoalPlanner: You are SOMA'
+        });
+        assert.equal(result.allowed, false);
+        assert.equal(result.receipt.reason, 'internal_prompt_leak');
+    }
     await fs.rm(dir, { recursive: true, force: true });
 });
 

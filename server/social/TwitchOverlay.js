@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isLoopbackRequest } from '../loaders/localOnlyGuard.js';
 import { requireSelfModificationOperatorAuth } from '../loaders/authMiddleware.js';
+import { allowedBrowserOrigin } from '../../core/SecurityProfile.js';
 import { publicTwitchText, twitchName } from './TwitchSafety.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'twitch-overlay');
@@ -10,6 +11,9 @@ const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'twitc
 // page. LAN access requires the existing operator credential. Reject browser
 // cross-origin control calls (including localhost CSRF / DNS-rebinding Hosts).
 export function requireTwitchOperator(req, res, next) {
+    if (req.headers['sec-fetch-site'] === 'cross-site' || !allowedBrowserOrigin(req)) {
+        return res.status(403).json({ ok: false, error: 'Cross-origin Twitch control request rejected' });
+    }
     if (isLoopbackRequest(req)) {
         const host = String(req.headers.host || '');
         if (!/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host)) {

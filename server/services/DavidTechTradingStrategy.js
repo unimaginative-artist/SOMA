@@ -15,7 +15,7 @@ export class DavidTechTradingStrategy {
         this.initialCapital = options.initialCapital || 10000;
         this.capital = this.initialCapital;
         this.leverage = options.leverage || 2.5;
-        this.historyDir = options.historyDir || 'C:\Users\YOUR_USER/Desktop/The Stack/SOMA/data/trading/historical-cache';
+        this.historyDir = options.historyDir || 'C:/Users/owner/Desktop/The Stack/SOMA/data/trading/historical-cache';
     }
 
     calculateEMA(values, period) {

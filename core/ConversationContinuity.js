@@ -15,7 +15,8 @@ export function continuityKind(text) {
 export function continuityScope(actor) {
     if (!actor?.id) return null;
     if (actor.private !== true && !actor.audience) return null;
-    return createHash('sha256').update(JSON.stringify([actor.id, actor.private === true ? 'private' : actor.audience])).digest('hex');
+    return createHash('sha256').update(JSON.stringify([actor.continuityUserId || actor.id, actor.private === true ? 'private' : actor.audience,
+        ...(actor.organizationVerified === true && actor.organizationId ? [`organization:${actor.organizationId}`] : [])])).digest('hex');
 }
 
 /** Small quotation-based continuity, alongside Mnemonic/WorkingMemory, not a replacement.

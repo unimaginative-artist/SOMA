@@ -1574,6 +1574,7 @@ const PERSONAS = {
 };
 
 const SLASH_CMDS = [
+  { cmd:'/task',    desc:'Run an isolated coding task with a receipt' },
   { cmd:'/swarm',   desc:'Run as parallel swarm job' },
   { cmd:'/debate',  desc:'Pro/con/verdict analysis'  },
   { cmd:'/persona', desc:'Switch persona'            },
@@ -7628,8 +7629,112 @@ function App() {
   });
   // Agent task tracker — null | { task, goalId, steps:[], status:'running'|'done'|'failed' }
   const [agentTask, setAgentTask] = useState(null);
+  const [pulseTasks, setPulseTasks] = useState([]);
+  const [pulseSchedules, setPulseSchedules] = useState([]);
+  const [selectedPulseTask, setSelectedPulseTask] = useState(null);
   const agentTaskTimer = useRef(null);
   const currentActivityGoalRef = useRef(null); // tracks goalId of the active activity message
+
+  useEffect(() => {
+    if (!connected) return;
+    let live = true;
+    const refresh = async () => {
+      try {
+        const response = await fetch(`${maxUrl}/api/pulse/tasks`, { headers: authHdrs(true) });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (live) setPulseTasks(data.tasks || []);
+        const schedulesResponse = await fetch(`${maxUrl}/api/pulse/task-schedules`, { headers: authHdrs(true) });
+        if (live && schedulesResponse.ok) setPulseSchedules((await schedulesResponse.json()).schedules || []);
+      } catch {}
+    };
+    refresh();
+    const timer = setInterval(refresh, 4000);
+    return () => { live = false; clearInterval(timer); };
+  }, [connected, maxUrl]);
+
+  useEffect(() => {
+    if (!connected || !selectedPulseTask?.id) return;
+    const timer = setInterval(() => openPulseTask(selectedPulseTask.id), 4000);
+    return () => clearInterval(timer);
+  }, [connected, maxUrl, selectedPulseTask?.id]);
+
+  const openPulseTask = async id => {
+    try {
+      const response = await fetch(`${maxUrl}/api/pulse/tasks/${encodeURIComponent(id)}`, { headers: authHdrs(true) });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      setSelectedPulseTask((await response.json()).task);
+    } catch (error) {
+      setSelectedPulseTask({ id, status: 'unavailable', error: error.message, events: [], checks: [] });
+    }
+  };
+
+  const pulseTaskInput = prompt => {
+    const instruction = String(prompt || '').replace(/^\/task\s*/i, '').trim();
+    const mentions = [...instruction.matchAll(/@([\w./-]+)/g)].map(match => match[1]);
+    const creations = [...instruction.matchAll(/\+([\w./-]+)/g)].map(match => match[1]);
+    const newProject = /\b(?:build|create)\b/i.test(instruction) && /\b(?:website|page|app|project)\b/i.test(instruction);
+    if (newProject && !creations.length && !mentions.length) {
+      creations.push(`workspace/projects/pulse-${Date.now()}/index.html`);
+    }
+    const activePath = activeTabPath || activeTab || '';
+    const current = !newProject && /^(?:workspace\/projects\/|frontend\/(?:apps|public)\/|docs\/|research\/|tests\/)/i.test(activePath) ? activePath : '';
+    const tests = mentions.filter(name => /^tests\/.*\.test\.(?:mjs|cjs|js)$/.test(name));
+    const files = [...new Set([current, ...mentions].filter(name => name && !tests.includes(name)))].slice(0, 8);
+    return { instruction, files, createPaths: creations, tests };
+  };
+
+  const startPulseTask = async prompt => {
+    const { instruction, files, createPaths, tests } = pulseTaskInput(prompt);
+    if (!instruction) return;
+    try {
+      const response = await fetch(`${maxUrl}/api/pulse/tasks`, {
+        method: 'POST', headers: authHdrs(),
+        body: JSON.stringify({ instruction, files, createPaths, tests }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.error || `HTTP ${response.status}`);
+      setInput('');
+      setMessages(messages => [...messages,
+        { id: nextMsgId(), role: 'user', text: instruction },
+        { id: nextMsgId(), role: 'max', text: `Task ${data.task.id} queued in an isolated worktree. The task record below will show the actual outcome.`, persona: 'architect' },
+      ]);
+      await openPulseTask(data.task.id);
+    } catch (error) {
+      setMessages(messages => [...messages, { id: nextMsgId(), role: 'max', text: `Task rejected: ${error.message}`, persona: 'paranoid' }]);
+    }
+  };
+
+  const schedulePulseTask = async prompt => {
+    const task = pulseTaskInput(prompt);
+    if (!task.instruction) return;
+    try {
+      const response = await fetch(`${maxUrl}/api/pulse/task-schedules`, {
+        method: 'POST', headers: authHdrs(), body: JSON.stringify({ ...task, intervalMinutes: 1440 }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.error || `HTTP ${response.status}`);
+      setInput('');
+      setPulseSchedules(schedules => [...schedules, data.schedule]);
+      setMessages(messages => [...messages, { id: nextMsgId(), role: 'max', persona: 'architect',
+        text: `Scheduled ${data.schedule.id}. First isolated run: ${data.schedule.nextRunAt}. No run has happened yet.` }]);
+    } catch (error) {
+      setMessages(messages => [...messages, { id: nextMsgId(), role: 'max', persona: 'paranoid', text: `Schedule rejected: ${error.message}` }]);
+    }
+  };
+
+  const applyPulseTask = async id => {
+    try {
+      const response = await fetch(`${maxUrl}/api/pulse/tasks/${encodeURIComponent(id)}/apply`, { method:'POST', headers: authHdrs() });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.error || `HTTP ${response.status}`);
+      setSelectedPulseTask(data.task);
+      setMessages(messages => [...messages, { id: nextMsgId(), role:'max', persona:'architect',
+        text:`Applied verified task ${id} to clean target files. Review its receipt and current Git diff.` }]);
+    } catch (error) {
+      setMessages(messages => [...messages, { id: nextMsgId(), role:'max', persona:'paranoid', text:`Apply refused: ${error.message}` }]);
+    }
+  };
   const openFileRef   = useRef(null);  // kept fresh each render — lets SSE handler call openFile
   const messagesEndRef = useRef(null);
   const activeAbortControllerRef = useRef(null);
@@ -8192,6 +8297,12 @@ function App() {
   const sendMessage=async(overrideText)=>{
     const text=(overrideText??input).trim();
     if(!text||isThinking) return;
+    if (!showPreview && /^\/task\s+/i.test(text)) { await startPulseTask(text); return; }
+    if (!showPreview && /^(?:please\s+)?(?:fix|implement|build|refactor|add|create|repair|update)\b/i.test(text)
+      && /\b(?:code|file|app|component|bug|test|function|route|feature|project|repo|module|page|website|script)\b/i.test(text)) {
+      await startPulseTask(text);
+      return;
+    }
     if(!overrideText) setInput('');
     setSlashSuggestions([]);
     const isPreview = showPreview;
@@ -9692,6 +9803,49 @@ function App() {
           })()}
 
           <AgentTaskBar task={agentTask}/>
+          {!showPreview && (pulseTasks.length > 0 || pulseSchedules.length > 0) && (
+            <div style={{padding:'6px 12px',borderTop:'1px solid var(--border)',maxHeight:210,overflowY:'auto',fontSize:11}}>
+              <div style={{color:'var(--muted)',marginBottom:4}}>Coding tasks · persisted receipts</div>
+              {pulseTasks.slice(0, 4).map(task => (
+                <button key={task.id} onClick={()=>openPulseTask(task.id)}
+                  style={{display:'block',width:'100%',textAlign:'left',padding:'4px 6px',marginBottom:3,background:'var(--s2)',border:'1px solid var(--border)',borderRadius:4,color:'var(--text)',cursor:'pointer'}}>
+                  <strong style={{color:task.status==='verified'?'var(--green)':task.status==='failed'||task.status==='blocked'?'var(--red)':'var(--amber)'}}>{task.status}</strong>
+                  {' · '}{task.instruction.slice(0,75)}
+                </button>
+              ))}
+              {pulseSchedules.filter(schedule => schedule.enabled).slice(0, 2).map(schedule => (
+                <div key={schedule.id} style={{padding:'3px 6px',color:'var(--muted)'}}>
+                  Scheduled daily · next {schedule.nextRunAt}
+                  <button onClick={async()=>{
+                    await fetch(`${maxUrl}/api/pulse/task-schedules/${encodeURIComponent(schedule.id)}/disable`, { method:'POST', headers:authHdrs() });
+                    setPulseSchedules(items=>items.map(item=>item.id===schedule.id?{...item,enabled:false}:item));
+                  }} style={{marginLeft:8}}>Disable</button>
+                </div>
+              ))}
+              {selectedPulseTask && (
+                <div style={{padding:8,background:'var(--s1)',border:'1px solid var(--border)',borderRadius:4,whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>
+                  <div><strong>{selectedPulseTask.status}</strong> · {selectedPulseTask.id}</div>
+                  <div>Phase: {selectedPulseTask.phase || 'unknown'}</div>
+                  {selectedPulseTask.error && <div style={{color:'var(--red)'}}>{selectedPulseTask.error}</div>}
+                  {selectedPulseTask.worktreePath && <div>Worktree: {selectedPulseTask.worktreePath}</div>}
+                  {(selectedPulseTask.checks || []).map((check,i)=><div key={i}>{check.command}: exit {check.code}</div>)}
+                  {(selectedPulseTask.checks || []).map((check,i)=><details key={`log-${i}`}><summary>{check.command} output · {check.isolation || 'unknown'} isolation</summary>
+                    <pre style={{maxHeight:130,overflow:'auto',fontSize:10}}>{(check.stdout || '') + (check.stderr || '')}</pre>
+                  </details>)}
+                  {selectedPulseTask.comparison && <div>Baseline → candidate: {JSON.stringify(selectedPulseTask.comparison)}</div>}
+                  {selectedPulseTask.receiptPath && <div>Receipt: {selectedPulseTask.receiptPath}</div>}
+                  {selectedPulseTask.browser?.screenshot && <div>Browser screenshot: {selectedPulseTask.browser.screenshot}</div>}
+                  {selectedPulseTask.browser?.screenshot && <a href={`${maxUrl}/api/pulse/tasks/${encodeURIComponent(selectedPulseTask.id)}/screenshot`} target="_blank" rel="noreferrer">Open browser screenshot</a>}
+                  {(selectedPulseTask.events || []).slice(-6).map((event,i)=><div key={i}>{event.at}: {event.phase}</div>)}
+                  {selectedPulseTask.diff && <pre style={{maxHeight:130,overflow:'auto',fontSize:10}}>{selectedPulseTask.diff}</pre>}
+                  {selectedPulseTask.status==='verified' && !selectedPulseTask.appliedAt &&
+                    <button onClick={()=>applyPulseTask(selectedPulseTask.id)}>Apply verified diff</button>}
+                  {selectedPulseTask.appliedAt && <div>Applied: {selectedPulseTask.appliedAt}</div>}
+                  <button onClick={()=>openPulseTask(selectedPulseTask.id)}>Refresh receipt</button>
+                </div>
+              )}
+            </div>
+          )}
           {!connected&&(
             <div style={{padding:'6px 14px',flexShrink:0}}>
               <div style={{background:'rgba(239,68,68,.08)',border:'1px solid rgba(239,68,68,.2)',borderRadius:6,padding:'6px 10px',fontSize:11.5,color:'var(--muted)',display:'flex',alignItems:'center',gap:6}}>
@@ -9723,6 +9877,10 @@ function App() {
                 value={input} onChange={handleInputChange} onKeyDown={handleKeyDown} rows={1}
                 onInput={e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,110)+'px';}}
               />
+              {!showPreview && <button className="send-btn" onClick={()=>startPulseTask(input)} disabled={!connected || !input.trim()}
+                title="Run as an isolated coding task with test and receipt evidence" style={{fontSize:10,width:'auto',padding:'0 7px'}}>Run task</button>}
+              {!showPreview && <button className="send-btn" onClick={()=>schedulePulseTask(input)} disabled={!connected || !input.trim()}
+                title="Schedule this isolated coding task once per day" style={{fontSize:10,width:'auto',padding:'0 7px'}}>Schedule daily</button>}
               {isThinking ? (
                 <button className="send-btn stop-btn" onClick={handleAbort} style={{display:'flex',alignItems:'center',justifyContent:'center',backgroundColor:'#ef4444',color:'white'}} title="Stop Generation">
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M6 19h12V5H6v14z"/></svg>

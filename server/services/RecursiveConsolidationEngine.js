@@ -1,11 +1,11 @@
 import fs from 'fs';
 import path from 'path';
+import { scheduleMedicalLivingLibraryRefresh } from '../research/MedicalLivingLibrary.js';
 
 const ROOT = process.cwd();
 const REFLECTIONS_DIR = path.join(ROOT, 'data', 'vault', 'reflections');
 const THESES_DIR = path.join(ROOT, 'data', 'vault', 'theses');
 const ARCHIVE_DIR = path.join(ROOT, 'data', 'vault', 'archive');
-const LIVING_MEDICAL_PATH = path.join(THESES_DIR, 'LivingMedicalThesis.md');
 const LIVING_MANUSCRIPT_PATH = path.join(THESES_DIR, 'SignalAndNoiseMasterManuscript.md');
 const BATCH_THRESHOLD = 5; // Consolidate whenever 5+ new notes accumulate
 
@@ -18,7 +18,8 @@ function ensureDirs() {
 }
 
 export class RecursiveConsolidationEngine {
-    constructor() {
+    constructor({ refreshMedicalLibrary = scheduleMedicalLivingLibraryRefresh } = {}) {
+        this.refreshMedicalLibrary = refreshMedicalLibrary;
         ensureDirs();
     }
 
@@ -31,21 +32,28 @@ export class RecursiveConsolidationEngine {
         const results = [];
 
         try {
-            if (fs.existsSync(LIVING_MEDICAL_PATH)) {
-                const med = fs.readFileSync(LIVING_MEDICAL_PATH, 'utf8');
-                if (med.toLowerCase().includes(q)) {
-                    const sections = med.split('\n## ');
-                    for (const sec of sections) {
-                        if (sec.toLowerCase().includes(q)) {
-                            results.push({
-                                source: 'LivingMedicalThesis.md',
-                                domain: 'Medical / Biology',
-                                snippet: sec.slice(0, 500).trim()
-                            });
-                        }
-                    }
-                }
+            // The older single thesis contains unverified "verified" claims and
+            // filename-only updates. Use the living papers built from source folios.
+            const library = path.join(ROOT, 'data', 'medical-lab', 'living-papers');
+            const index = JSON.parse(fs.readFileSync(path.join(library, 'index.json'), 'utf8'));
+            const terms = q.split(/\W+/).filter(term => term.length > 2);
+            const papers = (index.papers || []).filter(p =>
+                terms.some(term => `${p.target} ${p.strand} ${p.id}`.toLowerCase().includes(term)));
+            for (const paper of papers.slice(0, 4)) {
+                const content = fs.readFileSync(path.join(ROOT, paper.path), 'utf8');
+                results.push({
+                    source: paper.path,
+                    domain: 'Medical / Biology',
+                    status: 'living_research_hypotheses',
+                    snippet: content.slice(0, 1200).trim()
+                });
             }
+
+        } catch (err) {
+            if (err.code !== 'ENOENT') console.error('[RecursiveConsolidation] Medical living-paper search error:', err.message);
+        }
+
+        try {
 
             if (fs.existsSync(LIVING_MANUSCRIPT_PATH)) {
                 const sagas = fs.readFileSync(LIVING_MANUSCRIPT_PATH, 'utf8');
@@ -63,7 +71,7 @@ export class RecursiveConsolidationEngine {
                 }
             }
         } catch (err) {
-            console.error('[RecursiveConsolidation] Search error:', err.message);
+            console.error('[RecursiveConsolidation] Story search error:', err.message);
         }
 
         return results;
@@ -172,24 +180,13 @@ export class RecursiveConsolidationEngine {
     }
 
     /**
-     * Consolidate new medical notes into the Living Medical Thesis and archive raw notes
+     * Archive new medical notes; the scheduled library build updates living papers.
      */
     consolidateMedical(medicalFiles) {
         if (!medicalFiles.length) return null;
 
-        console.log(`[RecursiveConsolidation] 🧬 Integrating ${medicalFiles.length} medical notes into Living Medical Thesis...`);
-        let thesis = fs.existsSync(LIVING_MEDICAL_PATH)
-            ? fs.readFileSync(LIVING_MEDICAL_PATH, 'utf8')
-            : '# SOMA Living Medical Thesis\n\n';
-
-        const newClaims = [];
+        console.log(`[RecursiveConsolidation] 🧬 Archiving ${medicalFiles.length} medical notes for living-paper synthesis...`);
         for (const item of medicalFiles) {
-            const lines = item.content.split('\n');
-            const titleLine = lines.find(l => l.startsWith('# ') || l.startsWith('title:')) || item.filename;
-            const title = titleLine.replace(/^#\s*/, '').replace(/^title:\s*["']?/, '').replace(/["']?$/, '').trim();
-
-            newClaims.push(`* **${title}** (from \`${item.filename}\`): Ingested and reconciled into active target knowledge.`);
-
             // Move processed note to archive
             const dest = path.join(ARCHIVE_DIR, 'medical', item.filename);
             try {
@@ -199,12 +196,7 @@ export class RecursiveConsolidationEngine {
             }
         }
 
-        const appendBlock = `\n\n### Integrated Session Updates (${new Date().toISOString()})\n${newClaims.join('\n')}\n`;
-        thesis += appendBlock;
-        fs.writeFileSync(LIVING_MEDICAL_PATH, thesis, 'utf8');
-
-        console.log(`[RecursiveConsolidation] ✅ Updated LivingMedicalThesis.md & archived ${medicalFiles.length} notes.`);
-        return { updated: true, count: medicalFiles.length };
+        return { archived: true, count: medicalFiles.length };
     }
 
     /**
@@ -249,6 +241,11 @@ export class RecursiveConsolidationEngine {
         const { medicalFiles, storyFiles } = this.scanVault();
         const medResult = this.consolidateMedical(medicalFiles);
         const storyResult = this.consolidateStory(storyFiles);
+        const timer = setTimeout(() => {
+            Promise.resolve().then(() => this.refreshMedicalLibrary({ root: ROOT })).catch(error =>
+                console.error('[RecursiveConsolidation] Medical living-paper refresh failed:', error.message));
+        }, 60_000);
+        timer.unref?.();
         return { medResult, storyResult };
     }
 }

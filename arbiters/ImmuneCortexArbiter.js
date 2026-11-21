@@ -86,7 +86,12 @@ export class ImmuneCortexArbiter extends BaseArbiterV4 {
         for (const key of keys) {
             const val = process.env[key];
             if (val) {
-                await this.sanctum.storeSecret(key, val);
+                try {await this.sanctum.storeSecret(key, val);}
+                catch(error) {
+                    if(error.code!=='LEGACY_CREDENTIAL_MIGRATION_REQUIRED') throw error;
+                    this.auditLogger.warn('Legacy credential storage is read-only pending explicit migration; environment keys were not copied.');
+                    break;
+                }
             }
         }
     }

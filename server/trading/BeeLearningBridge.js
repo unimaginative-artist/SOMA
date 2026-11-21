@@ -111,24 +111,35 @@ export class BeeLearningBridge {
             rawWeights[b] = scores[b] / (sumScores || 1);
         }
 
-        // Clip weights to bounds [minCapitalShare, maxCapitalShare]
-        let finalWeights = {};
-        let excess = 0;
-        for (const b of bees) {
-            if (rawWeights[b] > this.maxCapitalShare) {
-                excess += (rawWeights[b] - this.maxCapitalShare);
-                finalWeights[b] = this.maxCapitalShare;
-            } else if (rawWeights[b] < this.minCapitalShare) {
-                finalWeights[b] = this.minCapitalShare;
-            } else {
-                finalWeights[b] = rawWeights[b];
+        // Project onto bounded simplex: minCapitalShare <= w[b] <= maxCapitalShare, sum(w) === 1.0
+        const finalWeights = { ...rawWeights };
+        const clamped = new Set();
+        for (let iter = 0; iter < bees.length + 2; iter++) {
+            let changed = false;
+            for (const b of bees) {
+                if (clamped.has(b)) continue;
+                if (finalWeights[b] > this.maxCapitalShare) {
+                    finalWeights[b] = this.maxCapitalShare;
+                    clamped.add(b);
+                    changed = true;
+                } else if (finalWeights[b] < this.minCapitalShare) {
+                    finalWeights[b] = this.minCapitalShare;
+                    clamped.add(b);
+                    changed = true;
+                }
             }
+            const clampedSum = [...clamped].reduce((s, b) => s + finalWeights[b], 0);
+            const freeBees = bees.filter(b => !clamped.has(b));
+            const remaining = Math.max(0, 1 - clampedSum);
+            if (!freeBees.length) break;
+            const freeSum = freeBees.reduce((s, b) => s + finalWeights[b], 0);
+            for (const b of freeBees) {
+                finalWeights[b] = freeSum > 0 ? (finalWeights[b] / freeSum) * remaining : (remaining / freeBees.length);
+            }
+            if (!changed) break;
         }
-
-        // Normalize so sum is exactly 1.0
-        const totalW = Object.values(finalWeights).reduce((a, b) => a + b, 0);
         for (const b of bees) {
-            finalWeights[b] = Number((finalWeights[b] / totalW).toFixed(4));
+            finalWeights[b] = Number(Math.min(this.maxCapitalShare, Math.max(this.minCapitalShare, finalWeights[b])).toFixed(4));
         }
 
         return {

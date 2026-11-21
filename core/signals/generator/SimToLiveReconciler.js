@@ -4,7 +4,9 @@ import tradeLogger from '../../../server/finance/TradeLogger.js';
 import { compileMarketLabLedger, normalizeSymbol } from '../../../server/finance/MarketStrategyCompiler.js';
 import { normalizeStrategyId } from '../../../server/finance/TradingPerformanceGuard.js';
 import simCalibrationTracker from '../../../server/finance/SimCalibrationTracker.js';
-import { eligiblePaperTrade } from '../../../server/finance/TradeEvidenceScope.js';
+import { auditPaperTrades } from '../../../server/finance/TradeEvidenceScope.js';
+import { profitFactorEvidence, tradeIdentity } from '../../../server/finance/PaperTradeIntegrity.js';
+import { hasRealOutOfSampleEvidence } from '../../../server/finance/PromotionLadder.js';
 export { eligiblePaperTrade } from '../../../server/finance/TradeEvidenceScope.js';
 
 const ROOT = process.cwd();
@@ -33,7 +35,7 @@ function strategyKey(strategyId, symbol) {
 
 function canonicalSymbol(symbol) {
     const normalized = normalizeSymbol(symbol);
-    if (['BTC', 'ETH', 'SOL'].includes(normalized)) return `${normalized}-USD`;
+    if (['BTC', 'ETH', 'SOL', 'LTC', 'LINK', 'AVAX'].includes(normalized)) return `${normalized}-USD`;
     return normalized;
 }
 
@@ -88,13 +90,43 @@ function summarizePaperTrades(trades = [], { baseCapital = 10000 } = {}) {
         losses: losses.length,
         totalPnl: Number(totalPnl.toFixed(2)),
         winRate: closed.length ? Number(((wins.length / closed.length) * 100).toFixed(2)) : 0,
-        profitFactor: grossLoss > 0 ? Number((grossProfit / grossLoss).toFixed(3)) : (grossProfit > 0 ? Infinity : 0),
+        ...profitFactorEvidence(closed.map(trade => finite(trade.pnl, 0))),
         grossProfit: Number(grossProfit.toFixed(2)),
         grossLoss: Number(grossLoss.toFixed(2)),
         avgPnl: closed.length ? Number((totalPnl / closed.length).toFixed(4)) : 0,
         maxDrawdownUsd: Number(Math.abs(maxDrawdownUsd).toFixed(2)),
         maxDrawdownPct: Number(((Math.abs(maxDrawdownUsd) / Math.max(1, baseCapital)) * 100).toFixed(2))
     };
+}
+
+function computeContinuousAuditedDrawdownPct(auditedTrades = [], baseCapital = 10000) {
+    if (!Array.isArray(auditedTrades) || auditedTrades.length === 0 || !Number.isFinite(baseCapital) || baseCapital <= 0) {
+        return null;
+    }
+    const closed = auditedTrades
+        .filter(trade => String(trade?.status || 'closed').toLowerCase() === 'closed')
+        .slice()
+        .sort((a, b) => {
+            const ta = Date.parse(a?.exit_time || a?.closed_at || a?.timestamp || a?.entry_time || 0) || 0;
+            const tb = Date.parse(b?.exit_time || b?.closed_at || b?.timestamp || b?.entry_time || 0) || 0;
+            return (ta - tb) || ((Number(a?.id) || 0) - (Number(b?.id) || 0));
+        });
+    if (closed.length === 0) return null;
+
+    let equity = baseCapital;
+    let peak = baseCapital;
+    let maxDrawdownPct = 0;
+    for (const trade of closed) {
+        const pnl = finite(trade?.pnl ?? trade?.netPnl, NaN);
+        if (!Number.isFinite(pnl)) continue;
+        equity += pnl;
+        if (equity > peak) peak = equity;
+        if (peak > 0) {
+            const dd = Math.min(100, Math.max(0, ((peak - equity) / peak) * 100));
+            if (dd > maxDrawdownPct) maxDrawdownPct = dd;
+        }
+    }
+    return Number(maxDrawdownPct.toFixed(2));
 }
 
 function paperVerdict(stats, policy) {
@@ -105,13 +137,15 @@ function paperVerdict(stats, policy) {
     if (stats.winRate < policy.minPaperWinRate) {
         reasons.push(`paper win rate ${stats.winRate}% < ${policy.minPaperWinRate}%`);
     }
-    if (stats.profitFactor < policy.minPaperProfitFactor) {
+    if (stats.profitFactorStatus !== 'comparable' || stats.profitFactor < policy.minPaperProfitFactor) {
         reasons.push(`paper profit factor ${stats.profitFactor} < ${policy.minPaperProfitFactor}`);
     }
     if (stats.totalPnl <= policy.minPaperPnlUsd) {
         reasons.push(`paper P&L ${stats.totalPnl} <= ${policy.minPaperPnlUsd}`);
     }
-    if (stats.maxDrawdownPct > policy.maxPaperDrawdownPct) {
+    if (!Number.isFinite(stats.maxDrawdownPct)) {
+        reasons.push('continuous candidate equity evidence unavailable');
+    } else if (stats.maxDrawdownPct > policy.maxPaperDrawdownPct) {
         reasons.push(`paper drawdown ${stats.maxDrawdownPct}% > ${policy.maxPaperDrawdownPct}%`);
     }
     return {
@@ -188,8 +222,7 @@ export class SimToLiveReconciler {
 
     _groupTrades(trades) {
         const byPair = new Map();
-        for (const trade of trades) {
-            if (!eligiblePaperTrade(trade)) continue;
+        for (const trade of auditPaperTrades(trades).included) {
             const key = strategyKey(trade.strategy, trade.symbol);
             if (!byPair.has(key)) byPair.set(key, []);
             byPair.get(key).push(trade);
@@ -230,7 +263,14 @@ export class SimToLiveReconciler {
             const symbol = extractSymbol(entry);
             const key = strategyKey(strategyId, symbol);
             const paperCapital = strategyId.startsWith('beebots_') ? 333.34 : this.baseCapital;
-            const stats = summarizePaperTrades(tradesByPair.get(key) || [], { baseCapital: paperCapital });
+            const binding = entry.promotionEvidenceBinding;
+            const exact = trade => {
+                const identity = tradeIdentity(trade);
+                return binding && ['strategyId', 'strategyVersion', 'parameterHash', 'symbol', 'timeframe'].every(k => binding[k] === identity[k]);
+            };
+            const exactTrades = (tradesByPair.get(key) || []).filter(exact);
+            const stats = summarizePaperTrades(exactTrades, { baseCapital: paperCapital });
+            const auditedMaxDd = computeContinuousAuditedDrawdownPct(exactTrades, paperCapital);
             const sim = entry.validation?.simulation || {};
             const base = {
                 key,
@@ -249,7 +289,11 @@ export class SimToLiveReconciler {
                     averageDollarPnl: finite(entry.paperAccount?.averageDollarPnl ?? entry.metrics?.averageDollarPnl, 0),
                     reasons: sim.reasons || []
                 },
-                paper: stats,
+                paper: {
+                    ...stats,
+                    maxDrawdownPct: auditedMaxDd,
+                    maxDrawdownStatus: auditedMaxDd === null ? 'unavailable_missing_equity_baseline' : 'continuous_equity'
+                },
                 compiledStrategy: entry.compiledStrategy || null
             };
 
@@ -292,8 +336,15 @@ export class SimToLiveReconciler {
                 continue;
             }
 
-            const verdict = paperVerdict(stats, this.policy);
-            if (verdict.passed) {
+            const verdict = paperVerdict(base.paper, this.policy);
+            const sameCandidate = binding?.strategyId === strategyId && binding?.symbol === symbol
+                && binding?.strategyVersion === (entry.strategyVersion || entry.compiledStrategy?.id);
+            const holdoutBound = sameCandidate && hasRealOutOfSampleEvidence(entry.holdout, { expectedBinding: binding });
+            const incomplete = closedTrades.filter(trade => strategyKey(trade.strategy, trade.symbol) === key
+                && !((tradesByPair.get(key) || []).includes(trade) && exact(trade))).length;
+            if (!holdoutBound) verdict.reasons.push('candidate-bound holdout is missing or does not match');
+            if (incomplete) verdict.reasons.push('incomplete or mixed-version paper evidence');
+            if (verdict.reasons.length === 0) {
                 const item = {
                     ...base,
                     state: 'paper_incumbent',
@@ -337,6 +388,7 @@ export class SimToLiveReconciler {
         quarantined.sort((a, b) => a.priorityScore - b.priorityScore);
 
         const report = {
+            evidenceIntegrityVersion: 1,
             success: true,
             generatedAt,
             policy: this.policy,
@@ -372,7 +424,7 @@ export class SimToLiveReconciler {
     }
 }
 
-export { DEFAULT_POLICY, summarizePaperTrades, paperVerdict, strategyKey };
+export { DEFAULT_POLICY, summarizePaperTrades, computeContinuousAuditedDrawdownPct, paperVerdict, strategyKey };
 
 if (process.argv[1] && process.argv[1].endsWith('SimToLiveReconciler.js')) {
     const reconciler = new SimToLiveReconciler();

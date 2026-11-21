@@ -50,6 +50,9 @@ class AuthoritativeGoalLoop {
 
     this._active.add(goal.id);
     const measurement = this.measure(goal);
+    const conversationRevision = goal.metadata?.conversationTask?.revision;
+    const revised = () => conversationRevision != null && (goal.metadata?.conversationTask?.revision !== conversationRevision
+      || execResult?.conversationRevision != null && execResult.conversationRevision !== conversationRevision);
     let execResult;
     let executionReceipt = null;
     let completionVerification = null;
@@ -83,6 +86,8 @@ class AuthoritativeGoalLoop {
         });
       }
 
+      if (revised()) execResult = { ...execResult, done: false, success: false, needsContinuation: true,
+        state: 'pending', stopReason: 'conversation_task_revised', result: 'Task instructions changed; continue with the current revision.' };
       executionReceipt = await hooks.writeReceipt(goal, execResult, {
         lifecycleState: execResult.done ? 'awaiting_verification' : lifecycleFor(goal, execResult)
       });
@@ -90,6 +95,7 @@ class AuthoritativeGoalLoop {
 
       if (execResult.done) {
         completionVerification = await hooks.verify(goal, execResult);
+        if (revised()) completionVerification = { verified: false, checks: [{ check: 'current_conversation_revision', passed: false }] };
         if (!completionVerification.verified) {
           const failed = (completionVerification.checks || [])
             .filter(check => !check.passed)
@@ -132,7 +138,8 @@ class AuthoritativeGoalLoop {
           verification: completionVerification
         });
         goal.metadata = { ...(goal.metadata || {}), latestExecutionReceipt: executionReceipt.path };
-        completion = await this.system?.goalPlanner?.completeGoal?.(goal.id, {
+        completion = revised() ? { success: false, error: 'Conversation task was revised during settlement.' } : await this.system?.goalPlanner?.completeGoal?.(goal.id, {
+          expectedConversationRevision: conversationRevision,
           result: execResult.result || 'Goal verified and completed.',
           verification: completionVerification?.goalVerification || undefined,
           evidence: completionVerification?.evidence || undefined,
@@ -161,6 +168,13 @@ class AuthoritativeGoalLoop {
         }
       };
       this.system?.goalPlanner?._saveToDisk?.();
+
+      // Conversation consumes the existing settlement authority. Neither a
+      // model's DONE nor a successful inspection can settle an engineering task.
+      this.system?.conversationTasks?.settleGoal?.(goal, {
+        execResult, verification: completionVerification, complete: completion?.success === true,
+        attemptRevision: execResult.conversationRevision ?? conversationRevision
+      });
 
       await this.system?.realityLoop?.observeGoalAttempt?.({
         goal, execResult, receipt: executionReceipt.receipt,

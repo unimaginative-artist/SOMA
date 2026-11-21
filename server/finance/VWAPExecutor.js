@@ -9,6 +9,8 @@
  */
 
 import alpacaService from './AlpacaService.js';
+import marketDataService from './marketDataService.js';
+import riskGateway from './RiskGateway.js';
 
 const MIN_SLICE_VALUE  = 500;   // Only slice orders ≥ $500 notional
 const DEFAULT_SLICES   = 6;     // Child orders per execution
@@ -100,13 +102,15 @@ class VWAPExecutor {
 
                 try {
                     const fill = await this._singleOrder(symbol, side, sliceQty, livePrice, paperMode);
-                    if (fill.status === 'filled' || fill.status === 'partially_filled') {
+                    if (fill.status === 'filled' || fill.status === 'partially_filled' || fill.status === 'accepted' || fill.status === 'new') {
                         fills.push(fill);
                         totalFilled = Math.round((totalFilled + (fill.qty || sliceQty)) * 10000) / 10000;
                         console.log(`[VWAP] Slice ${i + 1}/${slices}: ${sliceQty} @ $${fill.price.toFixed(4)} | Total: ${totalFilled}`);
                     }
                 } catch (sliceErr) {
                     console.warn(`[VWAP] Slice ${i + 1} failed:`, sliceErr.message);
+                    if (!paperMode && fills.length === 0) throw sliceErr;
+                    if (!paperMode) break;
                 }
 
                 if (i < slices - 1 && !cancelled) {
@@ -154,24 +158,40 @@ class VWAPExecutor {
     async _singleOrder(symbol, side, qty, price, paperMode) {
         const slippage = side === 'buy' ? price * 1.0012 : price * 0.9988;
 
-        if (!paperMode && alpacaService?.isConnected && alpacaService?.client) {
-            try {
-                const order = await alpacaService.client.createOrder({
-                    symbol:         symbol.replace('-', '/'),
-                    qty,
-                    side,
-                    type:           'limit',
-                    limit_price:    slippage.toFixed(4),
-                    time_in_force:  'gtc',
-                });
-                return { orderId: order.id, qty, price: parseFloat(order.limit_price || slippage), status: order.status };
-            } catch (e) {
-                // Fallback to paper simulation if broker call fails
-                console.warn(`[VWAP] Broker error, simulating:`, e.message);
+        if (!paperMode) {
+            if (!alpacaService?.isConnected) {
+                throw new Error(`[VWAP] Live execution rejected: broker not connected for ${symbol} (fail-closed)`);
             }
+            const brokerSymbol = String(symbol || '').includes('-USD')
+                ? symbol.replace('-', '/')
+                : symbol;
+            const order = await alpacaService.executeOrder(
+                brokerSymbol,
+                side,
+                qty,
+                'limit',
+                'gtc',
+                Number(slippage.toFixed(4))
+            );
+            return {
+                orderId: order.id,
+                qty: parseFloat(order.filled_qty || order.qty || qty),
+                price: parseFloat(order.filled_avg_price || order.limit_price || slippage),
+                status: order.status || 'accepted',
+            };
         }
 
-        // Paper / simulation
+        // Explicit paper / simulation mode only
+        await riskGateway.validateOrder({
+            symbol,
+            side,
+            qty,
+            price: slippage,
+            broker: 'vwap_paper',
+            intent: 'entry',
+            isExit: false
+        });
+
         return {
             orderId: `vwap_paper_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             qty,
@@ -186,18 +206,11 @@ class VWAPExecutor {
 
         if (!paperMode) {
             try {
-                const controller = new AbortController();
-                setTimeout(() => controller.abort(), 2000);
-                const res = await fetch(
-                    `http://localhost:${process.env.PORT || 3001}/api/market/price/${encodeURIComponent(symbol)}`,
-                    { signal: controller.signal }
-                );
-                if (res.ok) {
-                    const data = await res.json();
-                    if (data.price) {
-                        this._priceCache.set(symbol, { price: data.price, ts: Date.now() });
-                        return data.price;
-                    }
+                const latest = await marketDataService.getLatestPrice(symbol);
+                const livePrice = Number(latest?.price || latest);
+                if (Number.isFinite(livePrice) && livePrice > 0) {
+                    this._priceCache.set(symbol, { price: livePrice, ts: Date.now() });
+                    return livePrice;
                 }
             } catch { /* ignore */ }
         }

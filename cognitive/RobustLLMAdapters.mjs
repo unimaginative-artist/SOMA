@@ -4,6 +4,8 @@
 
 import https from 'https';
 import http from 'http';
+import { inferenceRoute } from '../core/InferenceRoutingPolicy.js';
+import deepSeekGateway from '../server/core/DeepSeekGateway.js';
 
 const GEMINI_KEY = process.env.GEMINI_API_KEY;
 const DEEPSEEK_KEY = process.env.DEEPSEEK_API_KEY;
@@ -59,6 +61,7 @@ async function callOllama(prompt, opts = {}) {
 
 // ============= GEMINI ADAPTER (PRIORITY 1) =============
 async function callGemini(prompt, opts = {}) {
+    if (!inferenceRoute(opts, prompt).cloudAllowed) throw new Error('Background/casual inference is local-only');
     if (!GEMINI_KEY) {
         throw new Error('GEMINI_API_KEY not configured');
     }
@@ -121,64 +124,20 @@ async function callGemini(prompt, opts = {}) {
 
 // ============= DEEPSEEK ADAPTER (PRIORITY 2) =============
 async function callDeepSeek(prompt, opts = {}) {
+    if (!inferenceRoute(opts, prompt).cloudAllowed) throw new Error('Background/casual inference is local-only');
     if (!DEEPSEEK_KEY) {
         throw new Error('DEEPSEEK_API_KEY not configured');
     }
 
-    const payload = JSON.stringify({
-        model: 'deepseek-chat',
-        messages: [
-            { role: 'user', content: prompt }
-        ],
-        temperature: opts.temperature || 0.8,
-        max_tokens: opts.maxTokens || 1024,
-        top_p: 0.95
+    const { data } = await deepSeekGateway.complete({
+        apiKey: DEEPSEEK_KEY, messages: [{ role: 'user', content: prompt }],
+        temperature: opts.temperature ?? 0.8, maxTokens: opts.maxTokens || 1024,
+        priority: 'human', actor: 'RobustAdapters', action: 'intensive_foreground',
+        signal: opts.signal, timeoutMs: 30000,
     });
-
-    return new Promise((resolve, reject) => {
-        const options = {
-            hostname: 'api.deepseek.com',
-            port: 443,
-            path: '/v1/chat/completions',
-            method: 'POST',
-            rejectUnauthorized: false,
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${DEEPSEEK_KEY}`,
-                'Content-Length': Buffer.byteLength(payload)
-            },
-            timeout: 30000
-        };
-
-        const req = https.request(options, (res) => {
-            let data = '';
-            res.on('data', chunk => data += chunk);
-            res.on('end', () => {
-                try {
-                    const result = JSON.parse(data);
-                    if (result.choices && result.choices[0]) {
-                        const text = result.choices[0].message.content;
-                        resolve({
-                            text,
-                            confidence: 0.75,
-                            meta: { role: 'deepseek', model: 'deepseek-chat' }
-                        });
-                    } else if (result.error) {
-                        reject(new Error(`DeepSeek API error: ${result.error.message}`));
-                    } else {
-                        reject(new Error('No DeepSeek response'));
-                    }
-                } catch (e) {
-                    reject(new Error(`DeepSeek parse error: ${e.message}`));
-                }
-            });
-        });
-
-        req.on('error', reject);
-        req.on('timeout', () => reject(new Error('DeepSeek timeout')));
-        req.write(payload);
-        req.end();
-    });
+    const text = data.choices?.[0]?.message?.content;
+    if (!text) throw new Error('No DeepSeek response');
+    return { text, confidence: 0.75, meta: { role: 'deepseek', model: data.model || 'deepseek-chat' } };
 }
 
 // ============= ROBUST ADAPTERS WITH FALLBACK =============

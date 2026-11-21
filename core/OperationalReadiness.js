@@ -8,6 +8,8 @@ export function buildOperationalReadiness(system = {}) {
     return {
         generatedAt: new Date().toISOString(),
         core: { state: system.ready ? 'ready' : 'initializing' },
+        chat: { state: !system.ready || globalThis.__SOMA_CHAT_SIDECAR_READY === false ? 'initializing'
+            : globalThis.__SOMA_CHAT_SIDECAR_READY === true ? 'ready' : 'unprobed' },
         extended: {
             state: phase.extended || 'unknown',
             error: phase.extendedError || null

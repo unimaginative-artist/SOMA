@@ -682,12 +682,18 @@ const KnowledgeApp = ({ brainStats }) => {
                 assignment={selectedPersona ? getPersonaBrainAssignment(selectedPersona) : null}
                 onClose={() => setSelectedPersona(null)}
                 onActivate={async (p) => {
-                    await fetch('/api/identity/active', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ name: p.name || p.label })
-                    });
-                    addLog(`Persona activated: ${p.name || p.label}`, BrainType.PROMETHEUS, 0.1);
+                    try {
+                        const response = await fetch('/api/identity/active', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ name: p.name || p.label })
+                        });
+                        const result = await response.json();
+                        if (!response.ok || !result.success || !result.active) throw new Error(result.error || 'Selection not confirmed');
+                        addLog(`Persona routing hint set: ${result.active.name}`, BrainType.PROMETHEUS, 0.1);
+                    } catch (error) {
+                        addLog(`Persona selection failed: ${error.message}`, BrainType.LOGOS, 0.05);
+                    }
                 }}
                 onUpdate={async (updates) => {
                     if (!selectedPersona) return;
@@ -697,11 +703,11 @@ const KnowledgeApp = ({ brainStats }) => {
                         body: JSON.stringify({ name: selectedPersona.name || selectedPersona.label, updates })
                     });
                     const data = await res.json().catch(() => null);
-                    if (data?.success) {
+                    if (res.ok && data?.success) {
                         setPersonas(prev => prev.map(p => (p.name === data.persona.name ? data.persona : p)));
                         setSelectedPersona(data.persona);
                         addLog(`Persona updated: ${data.persona.name}`, BrainType.LOGOS, 0.05);
-                    }
+                    } else addLog(`Persona update failed: ${data?.error || 'Update not confirmed'}`, BrainType.LOGOS, 0.05);
                 }}
             />
 

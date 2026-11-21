@@ -1,4 +1,10 @@
 import tradeLogger from './TradeLogger.js';
+import {
+    normalizeRegime,
+    classifyStrategyArchetype,
+    regimeMatchesAllowed,
+    isCryptoSymbol
+} from './RegimeTaxonomy.js';
 
 export const TOXIC_STRATEGIES = Object.freeze(new Set([
     'full_aggression',
@@ -252,10 +258,24 @@ class TradingPerformanceGuard {
         return this._lastReport;
     }
 
-    evaluateTradeRisk({ symbol, strategyId, entryPrice, stopLoss, takeProfit, side = 'long', regime = null }) {
+    evaluateTradeRisk({
+        symbol,
+        strategyId,
+        dsl = null,
+        isDCA = false,
+        allowedRegimes = null,
+        entryPrice,
+        stopLoss,
+        takeProfit,
+        side = null,
+        action = null,
+        adx: explicitAdx = null,
+        regime = null
+    }) {
         const requestedStrategy = normalizeStrategyId(strategyId);
         if (TOXIC_STRATEGIES.has(requestedStrategy) || requestedStrategy.startsWith('paper_canary_full_aggression')) {
-            return { allowed: false, action: 'quarantine', reason: `Strategy '${requestedStrategy}' is blacklisted.` };
+            const reason = `Strategy '${requestedStrategy}' is blacklisted.`;
+            return { allowed: false, action: 'quarantine', reason, reasons: [reason] };
         }
 
         const entry = Number(entryPrice);
@@ -263,39 +283,84 @@ class TradingPerformanceGuard {
         const target = Number(takeProfit);
 
         if (!entry || !stop || !target || entry <= 0) {
-            return { allowed: false, action: 'block', reason: 'Invalid or missing price levels (entry, stopLoss, takeProfit).' };
+            const reason = 'Invalid or missing price levels (entry, stopLoss, takeProfit).';
+            return { allowed: false, action: 'block', reason, reasons: [reason] };
         }
 
-        const isLong = side.toLowerCase() === 'long';
+        const effectiveSide = side || action || 'long';
+        const sideLower = String(effectiveSide).toLowerCase();
+        const isLong = sideLower === 'long' || sideLower === 'buy';
         const risk = isLong ? (entry - stop) : (stop - entry);
         const reward = isLong ? (target - entry) : (entry - target);
 
         if (risk <= 0) {
-            return { allowed: false, action: 'block', reason: `Stop loss ${stop} is invalid for ${side} at entry ${entry}.` };
+            const reason = `Stop loss ${stop} is invalid for ${effectiveSide} at entry ${entry}.`;
+            return { allowed: false, action: 'block', reason, reasons: [reason] };
         }
         if (reward <= 0) {
-            return { allowed: false, action: 'block', reason: `Take profit ${target} is invalid for ${side} at entry ${entry}.` };
+            const reason = `Take profit ${target} is invalid for ${effectiveSide} at entry ${entry}.`;
+            return { allowed: false, action: 'block', reason, reasons: [reason] };
         }
 
+        const archetype = classifyStrategyArchetype(requestedStrategy, dsl);
+        const maxStopPct = isDCA
+            ? 5.0
+            : (dsl?.exit?.stopLossPct ? Math.max(2.0, Number(dsl.exit.stopLossPct) * 100 + 0.5) : 2.0);
         const riskPct = (risk / entry) * 100;
-        if (riskPct > 2.0) {
-            return { allowed: false, action: 'block', reason: `Risk per trade ${riskPct.toFixed(2)}% exceeds max allowable 2.0%.` };
+        if (riskPct > maxStopPct + 1e-6) {
+            const reason = `Risk per trade ${riskPct.toFixed(2)}% exceeds max allowable ${maxStopPct.toFixed(1)}%.`;
+            return { allowed: false, action: 'block', reason, reasons: [reason] };
         }
 
+        const minRequiredRR = (isDCA || ['mean_reversion', 'scalping', 'carry'].includes(archetype)) ? 1.25 : 2.0;
         const riskRewardRatio = reward / risk;
-        if (riskRewardRatio < 2.0) {
-            return { allowed: false, action: 'block', reason: `Risk:Reward ratio ${riskRewardRatio.toFixed(2)} is below minimum required 2.0R.` };
+        if (riskRewardRatio + 1e-6 < minRequiredRR) {
+            const rrText = Number.isInteger(minRequiredRR) ? minRequiredRR.toFixed(1) : minRequiredRR.toFixed(2);
+            const reason = `Risk:Reward ratio ${riskRewardRatio.toFixed(2)} is below minimum required ${rrText}R (${archetype}).`;
+            return { allowed: false, action: 'block', reason, reasons: [reason] };
         }
 
         if (regime) {
-            const regimeType = regime.regime || regime;
-            const adx = regime.adxProxy != null ? regime.adxProxy : 0;
-            if (['RANGING', 'VOLATILE', 'CRASH'].includes(regimeType) || adx < 0.25) {
-                return { allowed: false, action: 'block', reason: `Regime gate blocked: market is ${regimeType} (ADX: ${adx.toFixed(2)} < 0.25). Trend entry forbidden.` };
+            const normRegime = normalizeRegime(regime.regime || regime);
+            const rawAdx = Number(explicitAdx ?? regime.adxProxy ?? regime.adx ?? regime.metrics?.adx ?? 25);
+            // Normalize legacy [0..1] ADX proxy vs canonical [0..100] Wilder ADX
+            const adx = rawAdx > 0 && rawAdx <= 1.0 ? rawAdx * 100 : rawAdx;
+            const effectiveAllowed = allowedRegimes || dsl?.entry?.allowedRegimes || null;
+            const hasExplicitRegimes = Array.isArray(effectiveAllowed) && effectiveAllowed.length > 0 && !effectiveAllowed.includes('ALL');
+
+            if (normRegime === 'CRASH' && isLong && !(hasExplicitRegimes && regimeMatchesAllowed('CRASH', effectiveAllowed))) {
+                const reason = `Regime gate blocked: market is in CRASH (ADX: ${adx.toFixed(1)}). Long entry forbidden.`;
+                return { allowed: false, action: 'block', reason, reasons: [reason] };
+            }
+
+            if (hasExplicitRegimes && !regimeMatchesAllowed(normRegime, effectiveAllowed)) {
+                const reason = `Regime gate blocked: market regime ${normRegime} not in strategy allowedRegimes [${effectiveAllowed.join(', ')}].`;
+                return {
+                    allowed: false,
+                    action: 'block',
+                    reason,
+                    reasons: [reason]
+                };
+            }
+
+            // Block non-DCA trend/hybrid entries when market is RANGING chop (ADX < 20), while allowing mean_reversion & scalping
+            if (!hasExplicitRegimes && !isDCA && !['mean_reversion', 'scalping'].includes(archetype) && normRegime === 'RANGING' && adx < 20) {
+                const reason = `Regime gate blocked: market is RANGING with weak trend strength (ADX: ${adx.toFixed(1)} < 20). Trend entry skipped.`;
+                return {
+                    allowed: false,
+                    action: 'block',
+                    reason,
+                    reasons: [reason]
+                };
             }
         }
 
-        return { allowed: true, riskPct: Number(riskPct.toFixed(2)), riskRewardRatio: Number(riskRewardRatio.toFixed(2)) };
+        return {
+            allowed: true,
+            archetype,
+            riskPct: Number(riskPct.toFixed(2)),
+            riskRewardRatio: Number(riskRewardRatio.toFixed(2))
+        };
     }
 
     getStatus() {

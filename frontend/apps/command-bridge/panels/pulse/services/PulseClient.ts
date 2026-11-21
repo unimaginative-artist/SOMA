@@ -313,6 +313,14 @@ export class PulseClient {
     });
   }
 
+  createCodingTask(input: { instruction: string; files?: string[]; createPaths?: string[]; tests?: string[] }) {
+    return this.call('/tasks', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  listCodingTasks() { return this.call('/tasks', { method: 'GET' }); }
+  getCodingTask(id: string) { return this.call(`/tasks/${encodeURIComponent(id)}`, { method: 'GET' }); }
+  cancelCodingTask(id: string) { return this.call(`/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST' }); }
+
   /**
    * Generate blueprint using multi-arbiter coordination
    */

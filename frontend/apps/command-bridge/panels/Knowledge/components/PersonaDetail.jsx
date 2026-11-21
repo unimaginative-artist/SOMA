@@ -46,7 +46,12 @@ const PersonaDetail = ({ persona, assignment, onClose, onActivate, onUpdate }) =
                 <div className="max-h-40 overflow-y-auto rounded-xl border border-white/10 bg-black/25 p-3 text-[12px] leading-relaxed text-zinc-300">
                     {persona.description || persona.bio || 'No description available.'}
                 </div>
-                <div className="mt-4">
+                {persona.editable === false && (
+                    <div className="mt-4 text-xs text-zinc-400">
+                        Task-scoped profile. Derived from {persona.sourceProfiles?.join(', ')}.
+                    </div>
+                )}
+                {persona.editable !== false && <div className="mt-4">
                     <label className="text-[9px] uppercase tracking-[0.26em] text-zinc-500">Preferred Brain</label>
                     <select
                         className="mt-2 w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-[10px] text-zinc-200 font-mono"
@@ -59,7 +64,7 @@ const PersonaDetail = ({ persona, assignment, onClose, onActivate, onUpdate }) =
                         <option value="PROMETHEUS">PROMETHEUS</option>
                         <option value="THALAMUS">THALAMUS</option>
                     </select>
-                </div>
+                </div>}
                 {persona.traits && (
                     <div className="mt-4 flex flex-wrap gap-2">
                         {Object.entries(persona.traits).slice(0, 8).map(([k, v]) => (
@@ -70,12 +75,12 @@ const PersonaDetail = ({ persona, assignment, onClose, onActivate, onUpdate }) =
                     </div>
                 )}
                 <div className="mt-6 flex items-center justify-end gap-2">
-                    <button
+                    {persona.editable !== false && <button
                         onClick={() => onActivate?.(persona)}
                         className="px-3 py-1.5 text-[10px] uppercase tracking-widest border border-cyan-400/40 text-cyan-300 rounded-xl hover:bg-cyan-400/10"
                     >
-                        Activate
-                    </button>
+                        Set routing hint
+                    </button>}
                     <button
                         onClick={onClose}
                         className="px-3 py-1.5 text-[10px] uppercase tracking-widest border border-white/10 text-zinc-400 rounded-xl hover:bg-white/5"

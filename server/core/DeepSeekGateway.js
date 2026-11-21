@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import costLedger from './CostLedger.js';
 import computeScheduler from './ComputeScheduler.js';
+import { INFERENCE_ROUTING_POLICY } from '../../core/InferenceRoutingPolicy.js';
 
 const ENDPOINT = 'https://api.deepseek.com/v1/chat/completions';
 const STATE_PATH = path.join(process.cwd(), 'data', 'deepseek-gateway-state.json');
@@ -86,8 +87,11 @@ function combineSignal(signal, timeoutMs) {
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-class DeepSeekGateway {
-    constructor() {
+export class DeepSeekGateway {
+    constructor({ statePath = STATE_PATH, now = () => Date.now(), fetchImpl = (...args) => fetch(...args) } = {}) {
+        this.statePath = statePath;
+        this.now = now;
+        this.fetchImpl = fetchImpl;
         this.endpoint = process.env.DEEPSEEK_ENDPOINT || ENDPOINT;
         // All concurrency arbitration now lives in the ComputeScheduler (the CPU
         // scheduler for SOMA's mind): human calls get reserved headroom, background
@@ -95,15 +99,72 @@ class DeepSeekGateway {
     }
 
     _loadState() {
-        try { return JSON.parse(fs.readFileSync(STATE_PATH, 'utf8')); }
+        try { return JSON.parse(fs.readFileSync(this.statePath, 'utf8')); }
         catch { return { backgroundCircuitUntil: 0, incidents: [] }; }
     }
 
     _saveState(state) {
-        fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
-        const temporary = `${STATE_PATH}.${process.pid}.tmp`;
+        fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
+        const temporary = `${this.statePath}.${process.pid}.tmp`;
         fs.writeFileSync(temporary, JSON.stringify(state, null, 2));
-        fs.renameSync(temporary, STATE_PATH);
+        fs.renameSync(temporary, this.statePath);
+    }
+
+    _assertAccountAvailable() {
+        const account = this._loadState().account || {};
+        if (this._accountProbeInFlight || Number(account.retryAt || 0) > this.now() || Number(account.probeUntil || 0) > this.now()) {
+            const error = new Error('DeepSeek account temporarily unavailable; use local inference until the next eligible request');
+            error.code = 'DEEPSEEK_ACCOUNT_UNAVAILABLE';
+            error.retryAt = Math.max(account.retryAt || 0, account.probeUntil || 0);
+            throw error;
+        }
+    }
+
+    noteAccountUnavailable(reason = 'account_balance_rejected') {
+        const state = this._loadState();
+        const failures = Math.min(8, Number(state.account?.failures || 0) + 1);
+        const base = Math.max(60000, numberEnv('SOMA_DEEPSEEK_ACCOUNT_COOLDOWN_MS', 3600000));
+        state.account = { failures, probeUntil: 0, reason: reason === 'operator_reported_no_credit' ? reason : 'account_balance_rejected',
+            failedAt: this.now(), retryAt: this.now() + Math.min(86400000, base * 2 ** (failures - 1)) };
+        this._saveState(state);
+        return state.account;
+    }
+
+    async _fetchAvailable(url, options) {
+        this._assertAccountAvailable();
+        const initial = this._loadState();
+        const recovering = Boolean(initial.account?.failures);
+        if (recovering) {
+            this._accountProbeInFlight = true;
+            initial.account.probeUntil = this.now() + 120000;
+            this._saveState(initial);
+        }
+        try {
+            const response = await this.fetchImpl(url, options);
+            if (!response.ok) {
+                const message = (await response.text().catch(() => '')).slice(0, 500);
+                const error = new Error(`DeepSeek HTTP ${response.status}: ${message}`);
+                error.status = response.status;
+                throw error;
+            }
+            if (recovering || this._loadState().account?.failures) {
+                const state = this._loadState();
+                state.account = { failures: 0, retryAt: 0, probeUntil: 0, recoveredAt: this.now() };
+                this._saveState(state);
+            }
+            return response;
+        } catch (error) {
+            const balanceError = error.status === 402 || error.status !== 429
+                && /insufficient balance|payment required|quota exceeded|billing/i.test(error.message);
+            if (balanceError) this.noteAccountUnavailable();
+            else if (recovering) {
+                const state = this._loadState();
+                state.account = { ...state.account, failures: Math.max(1, Number(state.account?.failures || 0)), probeUntil: 0,
+                    failedAt: this.now(), retryAt: this.now() + 60000 };
+                this._saveState(state);
+            }
+            throw error;
+        } finally { if (recovering) this._accountProbeInFlight = false; }
     }
 
     _checkAnomaly(priority) {
@@ -137,6 +198,12 @@ class DeepSeekGateway {
     }
 
     _prepare({ model = process.env.DEEPSEEK_MODEL || 'deepseek-flash', messages = [], tools = null, maxTokens = 1024, priority = 'background', actor = 'SOMA', action = 'unknown', dailyCallLimit = null, dailyActorCap = null } = {}) {
+        if (priority !== 'human') {
+            const error = new Error('Background inference is local-only; use the local model');
+            error.code = 'DEEPSEEK_LOCAL_ONLY';
+            throw error;
+        }
+        this._assertAccountAvailable();
         const anomaly = this._checkAnomaly(priority);
         if (!anomaly.ok) {
             const error = new Error(`DeepSeek background request blocked: ${anomaly.reason}`);
@@ -186,7 +253,7 @@ class DeepSeekGateway {
         // starve foreground (human) work. Priority classes: human | goal | idle.
         return computeScheduler.schedule(priority, async () => {
             try {
-                const response = await fetch(this.endpoint, {
+                const response = await this._fetchAvailable(this.endpoint, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
                     body: JSON.stringify(body),
@@ -215,7 +282,7 @@ class DeepSeekGateway {
         if (!apiKey) throw new Error('DEEPSEEK_API_KEY not configured');
         const prepared = this._prepare({ model, messages, maxTokens, priority, actor, action, dailyCallLimit });
         try {
-            const response = await fetch(this.endpoint, {
+            const response = await this._fetchAvailable(this.endpoint, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
                 body: JSON.stringify({
@@ -266,7 +333,7 @@ class DeepSeekGateway {
         const endpoint = derived !== this.endpoint ? derived : 'https://api.deepseek.com/beta/completions';
         return computeScheduler.schedule(priority, async () => {
             try {
-                const response = await fetch(endpoint, {
+                const response = await this._fetchAvailable(endpoint, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
                     body: JSON.stringify({
@@ -299,6 +366,12 @@ class DeepSeekGateway {
         const state = this._loadState();
         return {
             endpoint: this.endpoint,
+            routingPolicy: INFERENCE_ROUTING_POLICY,
+            account: { ...(state.account || { failures: 0, retryAt: 0 }),
+                available: state.account?.failures ? false : state.account?.recoveredAt ? true : null,
+                retryEligible: Number(state.account?.retryAt || 0) <= this.now()
+                    && Number(state.account?.probeUntil || 0) <= this.now() && !this._accountProbeInFlight,
+                recovery: 'one_eligible_request_after_cooldown' },
             backgroundCircuitOpen: state.backgroundCircuitUntil > Date.now(),
             backgroundCircuitUntil: state.backgroundCircuitUntil || 0,
             recentBackground: costLedger.getWindowReport(5 * 60_000, 0, 'background'),

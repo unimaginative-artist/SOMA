@@ -8,6 +8,8 @@ import { isDiscordWorkStatusRequest, needsDiscordOperationalContext, isDiscordSo
 import { inspectDiscordSource } from '../server/discord/DiscordSourceInspection.js';
 import { buildDiscordHistory, cleanDiscordMemories, assessDiscordReply, createDiscordConversationAdapter, identityPrompt } from '../server/discord/DiscordConversationAdapter.js';
 import { classifyDiscordConversationLane } from '../server/discord/DiscordConversationRouting.js';
+import { ConversationContext } from '../core/ConversationContext.js';
+import { ConversationContinuity } from '../core/ConversationContinuity.js';
 
 const discussion = [
     'Ok what else would you like to work on',
@@ -104,14 +106,16 @@ test('failed generation stays visible as a failure rather than receiving success
     const result = await adapter.processQuery('How would a cognitive substrate help?', { isAdmin: true });
     assert.equal(events[0].deterministicRecovery, true);
     assert.equal(events[0].success, false);
-    assert.match(result.response, /reply generation failed/);
+    assert.match(result.response, /didn.t get a reliable answer/);
     assert.doesNotMatch(result.response, /Tell me what.s on your mind/);
 });
 
-test('real Mnemonic envelope, numeric topK and memories reach the actual fast-path persona', async () => {
+test('explicit legacy context preserves the Mnemonic envelope and numeric topK fast-path contract', async () => {
     const calls = [], recalls = [];
+    const system={ mnemonicArbiter: { recall: async (...args) => { recalls.push(args); return { tier: 'cold', results: [{ content: 'Owner enjoys open-ended conversations about the project.', metadata: { authorId: 'owner' } }] }; } } };
+    system.conversationContext=new ConversationContext({system,continuity:new ConversationContinuity({filePath:null}),voiceReferencePath:null});
     const adapter = createDiscordConversationAdapter({
-        system: { mnemonicArbiter: { recall: async (...args) => { recalls.push(args); return { tier: 'cold', results: [{ content: 'Owner enjoys open-ended conversations about the project.', metadata: { authorId: 'owner' } }] }; } } },
+        system,
         brain: { reason: async (prompt, options) => { calls.push(options); return { text: 'We can start with what you want the new layer to connect, and sketch a small experiment together.' }; } }
     });
     const result = await adapter.processQuery('I have not figured the idea out yet', { isAdmin: true, guildId: 'DM', userId: 'owner', visualContext: 'A sketch with three connected circles.' });
@@ -134,7 +138,7 @@ test('private memories are not shared with a different Discord user or public ch
 test('private conversation identity uses immutable owner IDs, not a matching username', () => {
     const arbiter = new DiscordArbiter({ masterId: 'owner' });
     assert.equal(arbiter._isSovereignOperator({ author: { id: 'owner', username: 'renamed-owner' } }), true);
-    assert.equal(arbiter._isSovereignOperator({ author: { id: 'other', username: 'owner' } }), false);
+    assert.equal(arbiter._isSovereignOperator({ author: { id: 'other', username: 'operator' } }), false);
     assert.match(DiscordArbiter.prototype._handleIncomingMessage.toString(), /isAdmin: this\._isSovereignOperator\(msg\)/);
 });
 
@@ -156,7 +160,7 @@ test('source inspection followups reread the actual file and stay scoped to the 
     assert.equal(calls.length, 2);
     assert.match(replies[1], /second version/);
     assert.equal((await arbiter._handleSourceInspection({ ...msg, channelId: 'other' }, 'What did you find?')).handled, false);
-    await arbiter._handleSourceInspection({ ...msg, author: { id: 'imposter', username: 'owner' } }, `Read ${filename}`);
+    await arbiter._handleSourceInspection({ ...msg, author: { id: 'imposter', username: 'operator' } }, `Read ${filename}`);
     assert.equal(calls.length, 2);
     assert.match(replies.at(-1), /owner ID/);
 });

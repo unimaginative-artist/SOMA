@@ -7,6 +7,7 @@ import { EventEmitter } from 'events';
 import { spawn } from 'child_process';
 import fs from 'fs/promises';
 import path from 'path';
+import learningSpine from './LearningSpine.cjs';
 
 /**
  * AutoTrainingCoordinator
@@ -357,9 +358,7 @@ export class AutoTrainingCoordinator extends EventEmitter {
 
     // 1c. Distilled LearningSpine rows are the highest-quality auto-training signal.
     try {
-      const spinePath = path.join(process.cwd(), 'data', 'learning', 'learning-spine-events.jsonl');
-      const content = await fs.readFile(spinePath, 'utf8');
-      totalCount += content.split(/\r?\n/).filter(Boolean).length;
+      totalCount += learningSpine.defaultLearningSpine.approvedTrainingRows().length;
     } catch (error) {
       // Ignore until LearningSpine exists
     }

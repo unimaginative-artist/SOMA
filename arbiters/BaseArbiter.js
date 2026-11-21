@@ -320,6 +320,7 @@ class RateLimiter {
     this.limits = new Map(); // key -> { count, windowMs }
     this.windows = new Map(); // key -> { startTime, count }
     this.cleanupInterval = setInterval(() => this.cleanup(), 60000);
+    this.cleanupInterval.unref?.();
   }
 
   setLimit(key, count, windowMs) {

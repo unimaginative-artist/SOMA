@@ -26,7 +26,7 @@ test('Discord social review commands require an explicit owner ID, not an admin 
         blueskyReviewService: { getStatus() { accessed = true; return { queuedReview: [] }; } },
     });
     arbiter._recordDiscordInteraction = async () => {};
-    const msg = discordMessage({ id: 'impostor', username: 'owner', content: 'review' });
+    const msg = discordMessage({ id: 'impostor', username: 'operator', content: 'review' });
     const result = await arbiter._handleDiscordCommand(msg, 'review');
     assert.equal(result.handled, true);
     assert.equal(accessed, false);

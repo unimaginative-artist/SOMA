@@ -15,7 +15,8 @@ import path from 'path';
 import crypto from 'node:crypto';
 import tradeLogger from '../finance/TradeLogger.js';
 import simToLiveDaemon from '../finance/SimToLiveDaemon.js';
-import { summarizePaperTrades, paperVerdict, strategyKey, eligiblePaperTrade } from '../../core/signals/generator/SimToLiveReconciler.js';
+import { summarizePaperTrades, paperVerdict, strategyKey } from '../../core/signals/generator/SimToLiveReconciler.js';
+import { auditPaperTrades } from '../finance/TradeEvidenceScope.js';
 import { compileMarketLabEntry } from '../finance/MarketStrategyCompiler.js';
 
 const ROOT = process.cwd();
@@ -107,6 +108,36 @@ export function validateSharedTuning(tuning) {
         throw new Error('Boozy RSI thresholds must be ordered');
     }
     return validated;
+}
+
+export function computeAuditedDrawdownPct(auditedTrades = [], baseCapital = 333.34) {
+    if (!Array.isArray(auditedTrades) || auditedTrades.length === 0 || !Number.isFinite(baseCapital) || baseCapital <= 0) {
+        return null;
+    }
+    const closed = auditedTrades
+        .filter(t => String(t?.status || 'closed').toLowerCase() === 'closed')
+        .slice()
+        .sort((a, b) => {
+            const ta = Date.parse(a?.closed_at || a?.timestamp || a?.entry_time || 0) || 0;
+            const tb = Date.parse(b?.closed_at || b?.timestamp || b?.entry_time || 0) || 0;
+            return (ta - tb) || ((Number(a?.id) || 0) - (Number(b?.id) || 0));
+        });
+    if (closed.length === 0) return null;
+
+    let equity = baseCapital;
+    let peak = baseCapital;
+    let maxDrawdownPct = 0;
+    for (const trade of closed) {
+        const pnl = Number(trade?.pnl ?? trade?.netPnl ?? 0);
+        if (!Number.isFinite(pnl)) continue;
+        equity += pnl;
+        if (equity > peak) peak = equity;
+        if (peak > 0) {
+            const dd = Math.min(100, Math.max(0, ((peak - equity) / peak) * 100));
+            if (dd > maxDrawdownPct) maxDrawdownPct = dd;
+        }
+    }
+    return Number(maxDrawdownPct.toFixed(2));
 }
 
 export class BeePrometheusBridge {
@@ -356,17 +387,18 @@ export class BeePrometheusBridge {
 
         for (const [key, def] of Object.entries(BEEBOT_STRATEGY_DEFINITIONS)) {
             const canonicalKey = strategyKey(def.id, def.symbol);
-            const beeTrades = closedTrades.filter(t => eligiblePaperTrade(t) && strategyKey(t.strategy, t.symbol) === canonicalKey);
+            const beeTrades = auditPaperTrades(closedTrades).included.filter(t => strategyKey(t.strategy, t.symbol) === canonicalKey);
             const matchingResearch = researchEntries.filter(entry => strategyKey(entry.strategy?.id || entry.strategyId, entry.asset?.symbol || entry.symbol) === canonicalKey);
             const readyEntries = matchingResearch.filter(entry => entry.source !== 'prometheus-beebots-bridge-registration'
                 && compileMarketLabEntry(entry,
                 this.performanceGuard ? { performanceGuard: this.performanceGuard } : {}).graduation.canPromoteToPaper);
             const researchReady = readyEntries.length > 0;
-            const primaryCandidate = (simReport.liveCandidates || []).some(item =>
+            const primaryCandidate = simReport.evidenceIntegrityVersion === 1 && (simReport.liveCandidates || []).some(item =>
                 item.key === canonicalKey && readyEntries.some(entry => entry.id === item.id));
 
             const stats = summarizePaperTrades(beeTrades, { baseCapital: 333.34 });
-            const verdict = paperVerdict(stats, policy);
+            const auditedMaxDd = computeAuditedDrawdownPct(beeTrades, 333.34);
+            const verdict = paperVerdict({ ...stats, maxDrawdownPct: auditedMaxDd }, policy);
 
             // Determine promotion ladder tier
             let tier = 'RESEARCH_PENDING';
@@ -393,14 +425,18 @@ export class BeePrometheusBridge {
                 symbol: def.symbol,
                 nativePair: def.nativePair,
                 researchReady,
-                paperStats: stats,
+                paperStats: {
+                    ...stats,
+                    maxDrawdownPct: auditedMaxDd,
+                    maxDrawdownStatus: auditedMaxDd === null ? 'unavailable_missing_equity_baseline' : 'continuous_equity'
+                },
                 gates: {
                     tradesPassed: stats.trades >= policy.minPaperTrades,
                     tradesProgressPct: Math.min(100, Number(((stats.trades / policy.minPaperTrades) * 100).toFixed(1))),
                     tradesRemaining: Math.max(0, policy.minPaperTrades - stats.trades),
                     winRatePassed: stats.winRate >= policy.minPaperWinRate,
                     profitFactorPassed: stats.profitFactor >= policy.minPaperProfitFactor,
-                    drawdownPassed: stats.maxDrawdownPct <= policy.maxPaperDrawdownPct
+                    drawdownPassed: auditedMaxDd !== null && auditedMaxDd <= policy.maxPaperDrawdownPct
                 },
                 verdict,
                 tier,

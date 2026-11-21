@@ -34,6 +34,7 @@ function parseJsonObject(text) {
 }
 
 export function normalizeCouncilMemo(lobe, result, { expectedModel = null, strictProvenance = false } = {}) {
+    if (result?.degraded || result?.ok === false) throw new Error(`${lobe} returned a degraded council memo`);
     const text = textOf(result);
     if (!text) throw new Error(`${lobe} produced an empty council memo`);
     const model = result?.model || null;
@@ -56,12 +57,14 @@ export function normalizeCouncilMemo(lobe, result, { expectedModel = null, stric
     };
 }
 
-function extractFinal(review, draft) {
+function extractFinal(review) {
     const text = String(review || '').trim();
-    const verdict = text.match(/\bVERDICT\s*:\s*(ACCEPT|REVISE|REJECT)\b/i)?.[1]?.toUpperCase() || 'REVISE';
+    const verdicts = [...text.matchAll(/(?:^|\n)\s*VERDICT\s*:\s*(ACCEPT|REVISE|REJECT)\b/gi)];
+    const verdict = verdicts.length === 1 ? verdicts[0][1].toUpperCase() : null;
     const final = text.match(/(?:^|\n)\s*FINAL\s*:\s*([\s\S]+)$/i)?.[1]?.trim();
     if (verdict === 'REJECT') throw new Error('SOMA verifier rejected the Qwen draft');
-    return { verdict, text: final || (verdict === 'ACCEPT' ? draft : text) };
+    if (!verdict || !final) throw new Error('SOMA proposal review is incomplete: explicit verdict and FINAL are required');
+    return { verdict, text: final };
 }
 
 export class LargeReasoningCouncil {
@@ -107,7 +110,8 @@ export class LargeReasoningCouncil {
             // specialist models accumulating before the Qwen resource lease.
             localKeepAlive: 0,
             maxTokens: Math.min(Number(context?.lobeMaxTokens || 360), 500),
-            tools: null,
+            tools: [],
+            deliberationOnly: true,
             onToken: null
         };
         if (this.lobeRunner) return this.lobeRunner(lobe, question, options);
@@ -137,8 +141,9 @@ export class LargeReasoningCouncil {
                 0,
                 'human',
                 options.localEndpoint,
-                true,
+                [],
                 {
+                    deliberationOnly: true,
                     traceId: context.outcomeTraceId || context.councilRunId || context.requestId || null,
                     requestId: context.requestId || null,
                     source: `large_council:${lobe}`,
@@ -218,6 +223,7 @@ export class LargeReasoningCouncil {
                 this.runStore?.checkpoint(runId, phaseName, memo);
                 emitProgress(phaseName, index + 1);
             } catch (error) {
+                if (context.signal?.aborted || error.code === 'MODEL_RESOURCE_BUSY' || String(error.code || '').startsWith('INFERENCE_')) throw error;
                 const failure = { lobe, text: '', failed: true, error: error.message, model: LARGE_COUNCIL_MODELS[lobe] };
                 perspectives.push(failure);
                 this.runStore?.checkpoint(runId, phaseName, failure);
@@ -256,6 +262,7 @@ export class LargeReasoningCouncil {
         } else {
             emitProgress('qwen:synthesis', 5, 6, 'resumed');
         }
+        if (!textOf(qwen) || qwen.degraded || qwen.ok === false) throw new Error('Council synthesizer returned no usable proposal');
         this.outcomeTruth?.linkComponent(truthTraceId, { kind: 'synthesizer', id: qwen.model || 'qwen-large', role: 'proposal' });
         this.outcomeTruth?.recordStage(truthTraceId, 'proposal_observed', { componentKind: 'synthesizer', componentId: qwen.model || 'qwen-large', data: { provider: qwen.provider || null } });
 
@@ -286,7 +293,8 @@ export class LargeReasoningCouncil {
         } else {
             emitProgress('logos:verification', 6, 6, 'resumed');
         }
-        const verified = extractFinal(textOf(review), qwen.text);
+        if (review?.degraded || review?.ok === false) throw new Error('SOMA proposal review returned a degraded result');
+        const verified = extractFinal(textOf(review));
         if (!verified.text) throw new Error('SOMA verifier produced an empty final answer');
         const verifierModel = review?.model || LARGE_COUNCIL_MODELS.LOGOS;
         this.outcomeTruth?.linkComponent(truthTraceId, { kind: 'verifier', id: verifierModel, role: 'proposal_review' });
@@ -307,12 +315,16 @@ export class LargeReasoningCouncil {
             runId,
             text: verified.text,
             response: verified.text,
-            brain: 'LOGOS+AURORA+PROMETHEUS+THALAMUS→QWEN27B→LOGOS',
+            brain: `${successful.map(item => item.lobe).join('+')}->QWEN27B->LOGOS`,
             provider: 'local-large-council',
             model: qwen.model,
             confidence: verified.verdict === 'ACCEPT' ? 0.88 : 0.78,
             council: {
                 mode: 'proposal_then_verify',
+                status: successful.length === LARGE_COUNCIL_LOBES.length ? 'completed' : 'partial',
+                participants: successful.map(item => item.lobe),
+                failedLobes: perspectives.filter(item => item.failed).map(item => item.lobe),
+                verifiesExecution: false,
                 lobes: perspectives,
                 qwen: { model: qwen.model, provider: qwen.provider, endpoint: qwen.endpoint, usage: qwen.usage },
                 verifier: { lobe: 'LOGOS', verdict: verified.verdict },

@@ -27,6 +27,7 @@ function runWorker(task) {
         const child = spawn(process.execPath, [WORKER], {
             stdio: ['pipe', 'pipe', 'pipe'],
             env:   { ...process.env },
+            windowsHide: true,
         });
 
         let out = '';

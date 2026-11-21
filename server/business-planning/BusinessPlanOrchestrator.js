@@ -8,6 +8,7 @@ import { createOperatingWorkspace, updateOperatingItem } from './BusinessOperati
 import { buildMarketSizingModel, buildPricingModel, buildSensitivityAnalysis, defaultPricingTiersForFinancial, normalizeMarketAssumptions, normalizePricingTiers } from './BusinessMarketModel.js';
 import BusinessPlanExportService from './BusinessPlanExportService.js';
 import { buildBusinessArbiteriumWorkflow } from './BusinessArbiteriumWorkflow.js';
+import { EVIDENCE_REVIEWER } from '../../config/personas/EvidenceReviewer.js';
 
 const require = createRequire(import.meta.url);
 const { KevinResearchService } = require('../utils/KevinResearchService.cjs');
@@ -96,6 +97,7 @@ function publicJob(job) {
         stages: job.stages,
         participants: job.participants,
         evidence: job.evidence,
+        qualityReview: job.qualityReview || null,
         financialModel: job.financialModel || null,
         marketModel: job.marketModel || null,
         pricingModel: job.pricingModel || null,
@@ -411,7 +413,13 @@ export class BusinessPlanOrchestrator {
 
             await this._stage(job, 'quality_gate', 93, async () => {
                 this._participant(job, 'Investment Committee', 'quality gate');
-                return this._reason(`Audit the proposed business plan against professional investor and operator standards. Check internal consistency, arithmetic logic, scenario assumptions, actionability, evidence labeling, competitive realism, risk coverage, and whether every requested section exists. Return a prioritized revision memo; do not rewrite the plan.\n\nPLAN\n${clip(job.artifacts.synthesis, 38000)}\n\nRED TEAM\n${clip(job.artifacts.red_team, 8000)}`, { preferredBrain: 'LOGOS', job, signal: controller.signal });
+                const memo = await this._reason(`Audit the proposed business plan against professional investor and operator standards. Check internal consistency, arithmetic logic, scenario assumptions, actionability, evidence labeling, competitive realism, risk coverage, and whether every requested section exists. Return a prioritized revision memo; do not rewrite the plan.\n\nPLAN\n${clip(job.artifacts.synthesis, 38000)}\n\nEVIDENCE PACKET\n${clip(job.evidence, 12000)}\n\nDETERMINISTIC MODEL\n${financialModelMarkdown(job.financialModel)}\n\nRED TEAM\n${clip(job.artifacts.red_team, 8000)}`, {
+                    persona: EVIDENCE_REVIEWER, preferredBrain: EVIDENCE_REVIEWER.preferredBrain, job, signal: controller.signal, requireUsableReply: true
+                });
+                job.qualityReview = { persona: EVIDENCE_REVIEWER.name, version: EVIDENCE_REVIEWER.version,
+                    status: 'advisory_memo_returned', independentlyVerified: false };
+                this._participant(job, EVIDENCE_REVIEWER.name, 'evidence reviewer');
+                return memo;
             });
 
             await this._stage(job, 'finalize', 99, async () => {
@@ -547,6 +555,10 @@ export class BusinessPlanOrchestrator {
             source: 'business_plan_orchestrator'
         });
         const text = textOf(result);
+        if (options.requireUsableReply && (result?.degraded || result?.ok === false || result?.success === false
+            || (typeof result !== 'string' && !['text', 'response', 'message', 'result'].some(key => typeof result?.[key] === 'string' && result[key].trim())))) {
+            throw new Error('The evidence reviewer did not return a usable advisory memo');
+        }
         if (!text) throw new Error('A specialist returned an empty analysis');
         return text;
     }

@@ -13,6 +13,7 @@
  */
 import crypto from 'crypto';
 import { ensureOperatorCredential } from './operatorCredential.js';
+import { trustedLocalOperatorRequest } from '../../core/SecurityProfile.js';
 
 const GUARDED = [
     // Shell / command execution
@@ -25,6 +26,7 @@ const GUARDED = [
     /^\/api\/soma\/execute-tool$/,
     /^\/api\/pulse\/steve\/(execute-tool|create-tool)$/,
     /^\/api\/pulse\/workflow\/execute$/,
+    /^\/api\/pulse\/(?:tasks|task-schedules)(?:\/|$)/,
     /^\/api\/arbiterium\/execute-step$/,
     // File writes, patches, self-modification
     /^\/api\/tools\/file\//,
@@ -35,6 +37,7 @@ const GUARDED = [
     /^\/api\/soma\/engineering\/modify$/,
     /^\/api\/soma\/swarm\/code-experiments\/[^/]+\/(run|propose-patch)$/,
     /^\/api\/maintenance\/(patch|restart)$/,
+    /^\/api\/identity\/(active|persona\/update)(\/|$)/,
     // Rewrites .env (API keys, passwords) and live process.env
     /^\/api\/setup\/env$/,
     // Raw workspace/disk reads (source code, .env, arbitrary drives)
@@ -43,31 +46,29 @@ const GUARDED = [
     /^\/api\/conceive\/fs\//,
     // Computer control
     /^\/api\/perception\/vision\/execute-action$/,
+    // Local tabletop media, identity templates and enrollment controls
+    /^\/api\/tabletop(?:\/|$)/,
+    /^\/api\/campaigns(?:\/|$)/,
     // AI coding endpoints (spend DeepSeek budget, read source)
     /^\/api\/pulse\/ai\//,
     // SOMA's private curiosity state (Owner's recent messages) and forced ticks (model spend)
     /^\/api\/curiosity\/mind(\/|$)/,
 ];
 
-const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-
 export function isGuardedPath(pathname = '') {
-    return GUARDED.some((re) => re.test(pathname));
+    return GUARDED.some((re) => re.test(String(pathname).toLowerCase()));
 }
 
 export function isLoopbackRequest(req) {
-    if (!LOOPBACK.has(req.socket?.remoteAddress || '')) return false;
-    // A local reverse proxy must not launder LAN traffic into "local"
-    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
-    return forwarded.every((ip) => LOOPBACK.has(ip));
+    return trustedLocalOperatorRequest(req);
 }
 
-function hasOperatorToken(req) {
-    const expected = ensureOperatorCredential();
-    if (!expected) return false;
+export function hasOperatorToken(req) {
     const header = req.headers.authorization || '';
     const provided = req.headers['x-operator-token'] || (header.startsWith('Bearer ') ? header.slice(7) : '');
     if (!provided) return false;
+    const expected = ensureOperatorCredential();
+    if (!expected) return false;
     const a = Buffer.from(String(provided));
     const b = Buffer.from(expected);
     return a.length === b.length && crypto.timingSafeEqual(a, b);

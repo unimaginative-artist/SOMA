@@ -33,6 +33,7 @@ export class SkillRegistryArbiter extends BaseArbiterV4 {
     async _mapSkills() {
         // Logic to group existing tools into domains (e.g., 'finance', 'git', 'filesystem')
         if (this.toolRegistry) {
+            this.skillManifest.clear();
             const tools = await this.toolRegistry.listTools();
             for (const tool of tools) {
                 const domain = this._inferDomain(tool.name);
@@ -43,6 +44,8 @@ export class SkillRegistryArbiter extends BaseArbiterV4 {
     }
 
     _inferDomain(toolName) {
+        if (toolName.startsWith('library_')) return 'library';
+        if (/web_|_url|scrap|crawl|browse|brave_search|mcp_docs/.test(toolName)) return 'web';
         if (toolName.includes('binance') || toolName.includes('crypto')) return 'finance';
         if (toolName.includes('git') || toolName.includes('repo')) return 'vcs';
         if (toolName.includes('fs') || toolName.includes('file') || toolName.includes('read_') || toolName.includes('write_')) return 'filesystem';
@@ -55,6 +58,7 @@ export class SkillRegistryArbiter extends BaseArbiterV4 {
      * Dynamically select which tools should be in the prompt based on user intent
      */
     async getActiveToolDefinitions(intent) {
+        await this._mapSkills(); // Include capabilities registered after boot.
         const domainsToLoad = new Set(['general']); // Always load general tools
         
         // Match intent to domains
@@ -78,6 +82,8 @@ export class SkillRegistryArbiter extends BaseArbiterV4 {
 
     get intentMap() {
         return {
+            web: ['web', 'online', 'website', 'http', 'url', 'search', 'look up', 'research', 'scrape', 'crawl', 'browse'],
+            library: ['library', 'references', 'pdf', 'book', 'saved', 'index'],
             finance: ['price', 'stock', 'trade', 'portfolio', 'crypto', 'binance', 'market'],
             vcs: ['git', 'commit', 'branch', 'github', 'push', 'pull', 'history', 'revert'],
             filesystem: ['file', 'directory', 'folder', 'read', 'write', 'delete', 'list'],

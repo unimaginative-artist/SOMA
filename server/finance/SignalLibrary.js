@@ -12,6 +12,11 @@
 
 import fs from 'fs';
 import path from 'path';
+import { priceActionEngine } from './PriceActionEngine.js';
+import { calculateMACD, calculateRSI } from './TechnicalIndicators.js';
+import { normalizeRegime } from './RegimeTaxonomy.js';
+import microstructurePipeline from './TradingMicrostructurePipeline.js';
+import tradingFeatureEnricher from './TradingFeatureEnricher.js';
 
 export const SIGNAL_LEARNING_VERSION = 2;
 
@@ -28,8 +33,9 @@ export class SignalLibrary {
             bollinger:      1.0,
             macd:           1.0,
             breakout:       1.0,
-            microstructure: 0.8,   // Noisier — lower initial weight
+            microstructure: 0.8,   // Order-book + candle microstructure
             volumeSurge:    0.9,   // Abnormal volume on directional candles
+            priceAction:    1.1,   // Geometric price action (Tickeron/SMC patterns)
             optionsIV:      0.7,   // IV/VIX regime signal (async, scored externally)
         };
         this._lastIVScore = null; // set by AutonomousTrader after each IV fetch
@@ -41,6 +47,18 @@ export class SignalLibrary {
         this._legacyWeightsNeedBackup = false;
 
         if (load) this._loadWeights();
+    }
+
+    _recenterWeightsIfDrifted() {
+        const keys = Object.keys(this._weights);
+        if (!keys.length) return false;
+        const mean = keys.reduce((s, k) => s + (this._weights[k] || 1.0), 0) / keys.length;
+        if (mean >= 0.55 && mean <= 1.65) return false;
+        const scale = mean > 0 ? (1.0 / mean) : 1.0;
+        for (const k of keys) {
+            this._weights[k] = Math.min(2.0, Math.max(0.2, Number(((this._weights[k] || 1.0) * scale).toFixed(4))));
+        }
+        return true;
     }
 
     _loadWeights() {
@@ -59,11 +77,12 @@ export class SignalLibrary {
                         if (this._weights[k] !== undefined && Number.isFinite(v)) this._weights[k] = Math.min(2, Math.max(0.2, v));
                     }
                 }
+                const healed = this._recenterWeightsIfDrifted();
                 this._processedTradeIds = new Set((saved.processedTradeIds || []).map(String));
                 if (saved.outcomeHistory) {
                     this._outcomeHistory = saved.outcomeHistory.slice(-this._maxHistory);
                 }
-                console.log('[SignalLibrary] Restored learned weights from disk');
+                console.log(`[SignalLibrary] Restored learned weights from disk${healed ? ' (self-healed decayed weight scale)' : ''}`);
             }
         } catch { /* fresh start */ }
     }
@@ -96,9 +115,10 @@ export class SignalLibrary {
      * Run all signals, return ensemble vote
      * @param {Array}  bars         - OHLCV bar array
      * @param {number} currentPrice
+     * @param {Object} [context={}] - Optional { symbol, regime }
      * @returns {{ action, confidence, composite, reason, signals, recommendation }}
      */
-    analyze(bars, currentPrice) {
+    analyze(bars, currentPrice, context = {}) {
         if (!bars || bars.length < 20) {
             return { action: 'HOLD', confidence: 0, composite: 0, reason: 'Insufficient bar data', signals: {}, recommendation: 'HOLD' };
         }
@@ -108,14 +128,15 @@ export class SignalLibrary {
             sma:            this._smaSignal(bars, currentPrice),
             momentum:       this._momentumSignal(bars, currentPrice),
             vpt:            this._vptSignal(bars),
-            bollinger:      this._bollingerSignal(bars, currentPrice),
+            bollinger:      this._bollingerSignal(bars, currentPrice, context),
             macd:           this._macdSignal(bars),
             breakout:       this._breakoutSignal(bars, currentPrice),
-            microstructure: this._microstructureSignal(bars),
+            microstructure: this._microstructureSignal(bars, context),
             volumeSurge:    this._volumeSurgeSignal(bars),
+            priceAction:    this._priceActionSignal(bars, currentPrice),
         };
 
-        return this._ensemble(signals);
+        return this._ensemble(signals, context);
     }
 
     // ── Signal Implementations ────────────────────────────────────────────────
@@ -195,8 +216,8 @@ export class SignalLibrary {
         };
     }
 
-    /** Signal 5: Bollinger Band — mean reversion + squeeze detection */
-    _bollingerSignal(bars, currentPrice) {
+    /** Signal 5: Bollinger Band — mean reversion in normal vol, momentum breakout in volatility squeeze */
+    _bollingerSignal(bars, currentPrice, context = {}) {
         const closes  = bars.map(b => b.close).slice(-20);
         const sma     = this._sma(closes, 20);
         const stddev  = Math.sqrt(closes.reduce((s, v) => s + (v - sma) ** 2, 0) / closes.length);
@@ -216,40 +237,48 @@ export class SignalLibrary {
         const isSqueeze = bw < prevBW * 0.75;
 
         let score = 0, reason = '';
-        if      (pctB < 0.0)  { score = 1.0;  reason = `Below lower BB${isSqueeze ? ' + SQUEEZE' : ''}`; }
-        else if (pctB < 0.15) { score = 0.7;  reason = `Near lower BB (${(pctB*100).toFixed(0)}%)${isSqueeze ? ' + SQUEEZE' : ''}`; }
-        else if (pctB < 0.35) { score = 0.3;  reason = `Lower-mid BB (${(pctB*100).toFixed(0)}%)`; }
-        else if (pctB > 1.0)  { score = -1.0; reason = `Above upper BB${isSqueeze ? ' + SQUEEZE' : ''}`; }
-        else if (pctB > 0.85) { score = -0.7; reason = `Near upper BB (${(pctB*100).toFixed(0)}%)${isSqueeze ? ' + SQUEEZE' : ''}`; }
-        else if (pctB > 0.65) { score = -0.3; reason = `Upper-mid BB (${(pctB*100).toFixed(0)}%)`; }
-        else                  { score = (0.5 - pctB) * 0.4; reason = `Mid BB (${(pctB*100).toFixed(0)}%)`; }
+        if (isSqueeze && pctB > 1.0) {
+            score = 0.85;
+            reason = `Upper BB SQUEEZE BREAKOUT (${(pctB * 100).toFixed(0)}%)`;
+        } else if (isSqueeze && pctB < 0.0) {
+            score = -0.85;
+            reason = `Lower BB SQUEEZE BREAKDOWN (${(pctB * 100).toFixed(0)}%)`;
+        } else if (pctB < 0.0)  { score = 1.0;  reason = `Below lower BB (mean reversion)`; }
+        else if (pctB < 0.15)   { score = 0.7;  reason = `Near lower BB (${(pctB*100).toFixed(0)}%)${isSqueeze ? ' + SQUEEZE' : ''}`; }
+        else if (pctB < 0.35)   { score = 0.3;  reason = `Lower-mid BB (${(pctB*100).toFixed(0)}%)`; }
+        else if (pctB > 1.0)    { score = -1.0; reason = `Above upper BB (mean reversion)`; }
+        else if (pctB > 0.85)   { score = -0.7; reason = `Near upper BB (${(pctB*100).toFixed(0)}%)${isSqueeze ? ' + SQUEEZE' : ''}`; }
+        else if (pctB > 0.65)   { score = -0.3; reason = `Upper-mid BB (${(pctB*100).toFixed(0)}%)`; }
+        else                    { score = (0.5 - pctB) * 0.4; reason = `Mid BB (${(pctB*100).toFixed(0)}%)`; }
 
         return { score: this._clamp(score), reason, meta: { pctB, bw, isSqueeze, upper, lower, sma } };
     }
 
-    /** Signal 6: MACD — trend direction and momentum change */
+    /** Signal 6: MACD — O(N) trend direction and 4-quadrant momentum transition */
     _macdSignal(bars) {
         const closes = bars.map(b => b.close);
         if (closes.length < 26) return { score: 0, reason: 'Need 26+ bars for MACD', meta: {} };
 
-        const ema12   = this._ema(closes, 12);
-        const ema26   = this._ema(closes, 26);
-        const macd    = ema12 - ema26;
-
-        // Approximate signal line: EMA of recent MACD values
-        const macdSeries = [];
-        for (let i = 26; i <= closes.length; i++) {
-            const sl = closes.slice(0, i);
-            macdSeries.push(this._ema(sl, 12) - this._ema(sl, 26));
-        }
-        const signal   = this._ema(macdSeries, 9);
-        const histogram = macd - signal;
+        const { macdLine, signalLine, histogram: histogramArr } = calculateMACD(closes, 12, 26, 9);
+        const macd      = macdLine[macdLine.length - 1] ?? 0;
+        const signal    = signalLine[signalLine.length - 1] ?? 0;
+        const histogram = histogramArr[histogramArr.length - 1] ?? 0;
+        const refPrice  = Math.abs(closes[closes.length - 1] || 1);
 
         let score = 0, reason = '';
-        if (macd > 0 && histogram > 0)       { score = Math.min(0.8, Math.abs(histogram) / (Math.abs(ema26) * 0.005)); reason = `MACD bullish + expanding histogram`; }
-        else if (macd < 0 && histogram < 0)  { score = Math.max(-0.8, -Math.abs(histogram) / (Math.abs(ema26) * 0.005)); reason = `MACD bearish + expanding histogram`; }
-        else if (macd > 0 && histogram < 0)  { score = 0.15;  reason = `MACD positive, histogram contracting`; }
-        else                                  { score = -0.15; reason = `MACD negative, histogram contracting`; }
+        if (macd >= 0 && histogram > 0) {
+            score = Math.min(0.85, Math.max(0.25, Math.abs(histogram) / (refPrice * 0.005)));
+            reason = `MACD bullish + expanding histogram`;
+        } else if (macd <= 0 && histogram < 0) {
+            score = -Math.min(0.85, Math.max(0.25, Math.abs(histogram) / (refPrice * 0.005)));
+            reason = `MACD bearish + expanding histogram`;
+        } else if (macd < 0 && histogram >= 0) {
+            score = 0.30;
+            reason = `MACD bullish crossover below zero`;
+        } else {
+            score = -0.20;
+            reason = `MACD positive, histogram contracting`;
+        }
 
         return { score: this._clamp(score), reason, meta: { macd, signal, histogram } };
     }
@@ -279,8 +308,8 @@ export class SignalLibrary {
         return { score: this._clamp(score), reason, meta: { prevHigh, prevLow, volRatio } };
     }
 
-    /** Signal 8: Market Microstructure — bar body/wick analysis */
-    _microstructureSignal(bars) {
+    /** Signal 8: Market Microstructure — candle body/wick + L2 Order Book Imbalance + Perp Carry */
+    _microstructureSignal(bars, context = {}) {
         const recent = bars.slice(-10);
         let bodyDir  = 0;
         let bodyConv = 0;
@@ -301,11 +330,46 @@ export class SignalLibrary {
         const dnWick  = Math.min(last.open, last.close) - last.low;
         const wickBias = (dnWick - upWick) / lRange; // + = more lower wick = bullish rejection
 
-        const score = this._clamp(bodyDir * 0.65 + wickBias * 0.35);
+        const candleScore = this._clamp(bodyDir * 0.65 + wickBias * 0.35);
+
+        // Live L2 microstructure & funding carry fusion when symbol context / bar enrichment is available
+        let imbalance = Number.isFinite(last?.orderBookImbalance) ? Number(last.orderBookImbalance) : null;
+        let spreadBps = Number.isFinite(last?.spreadBps) ? Number(last.spreadBps) : null;
+        if (imbalance == null && context?.symbol) {
+            const snap = microstructurePipeline.getLatestSnapshot(context.symbol);
+            if (snap && (Date.now() - Number(snap.sampledAt || 0)) <= 15 * 60_000) {
+                imbalance = Number.isFinite(snap.orderBookImbalance) ? Number(snap.orderBookImbalance) : null;
+                spreadBps = Number.isFinite(snap.spreadBps) ? Number(snap.spreadBps) : spreadBps;
+            }
+        }
+        const carry = context?.symbol ? tradingFeatureEnricher.getCachedCarrySignal(context.symbol) : null;
+        const crowdingScore = Number.isFinite(carry?.crowdingScore)
+            ? Number(carry.crowdingScore)
+            : (Number.isFinite(last?.fundingRate) ? this._clamp(-Number(last.fundingRate) * 800) : null);
+
+        let blended = candleScore;
+        const extras = [];
+        if (imbalance != null && crowdingScore != null) {
+            blended = candleScore * 0.55 + this._clamp(imbalance) * 0.30 + this._clamp(crowdingScore) * 0.15;
+            extras.push(`obImb=${imbalance.toFixed(2)}`, `carry=${crowdingScore.toFixed(2)}`);
+        } else if (imbalance != null) {
+            blended = candleScore * 0.65 + this._clamp(imbalance) * 0.35;
+            extras.push(`obImb=${imbalance.toFixed(2)}`);
+        } else if (crowdingScore != null) {
+            blended = candleScore * 0.80 + this._clamp(crowdingScore) * 0.20;
+            extras.push(`carry=${crowdingScore.toFixed(2)}`);
+        }
+
+        if (spreadBps != null && spreadBps > 35) {
+            blended *= 0.75; // Wide spread toxicity dampening
+            extras.push(`wideSpread=${spreadBps.toFixed(1)}bps`);
+        }
+
+        const score = this._clamp(blended);
         return {
             score,
-            reason: `Micro: body=${(bodyConv*100).toFixed(0)}% dir=${bodyDir.toFixed(2)} wickBias=${wickBias.toFixed(2)}`,
-            meta: { bodyDir, bodyConv, wickBias }
+            reason: `Micro: body=${(bodyConv*100).toFixed(0)}% dir=${bodyDir.toFixed(2)} wick=${wickBias.toFixed(2)}${extras.length ? ' ' + extras.join(' ') : ''}`,
+            meta: { bodyDir, bodyConv, wickBias, orderBookImbalance: imbalance, spreadBps, crowdingScore }
         };
     }
 
@@ -329,15 +393,59 @@ export class SignalLibrary {
         return { score, reason, meta: { volRatio, directionStrength, isBullish } };
     }
 
+    /** Signal 10: Geometric Price Action & Market Structure (Tickeron / SMC) */
+    _priceActionSignal(bars, currentPrice) {
+        return priceActionEngine.analyze(bars, currentPrice);
+    }
+
     // ── Ensemble ──────────────────────────────────────────────────────────────
 
-    _ensemble(signals) {
+    _regimeWeightMultiplier(signalName, signals, regime) {
+        if (!regime) return 1.0;
+        const norm = normalizeRegime(regime);
+        if (norm === 'TRENDING_UP' || norm === 'TRENDING_DOWN') {
+            const map = {
+                sma: 1.25,
+                momentum: 1.25,
+                macd: 1.20,
+                breakout: 1.20,
+                volumeSurge: 1.15,
+                rsi: 0.55,
+                bollinger: signals.bollinger?.meta?.isSqueeze ? 1.20 : 0.60
+            };
+            return map[signalName] ?? 1.0;
+        }
+        if (norm === 'RANGING') {
+            const map = {
+                rsi: 1.30,
+                bollinger: 1.30,
+                priceAction: 1.20,
+                microstructure: 1.15,
+                sma: 0.65,
+                breakout: 0.75
+            };
+            return map[signalName] ?? 1.0;
+        }
+        if (norm === 'VOLATILE' || norm === 'CRASH') {
+            const map = {
+                priceAction: 1.25,
+                volumeSurge: 1.20,
+                microstructure: 1.20,
+                sma: 0.70
+            };
+            return map[signalName] ?? 1.0;
+        }
+        return 1.0;
+    }
+
+    _ensemble(signals, context = {}) {
         let weightedSum = 0;
         let totalWeight = 0;
         const details   = {};
 
         for (const [name, sig] of Object.entries(signals)) {
-            const w     = Math.max(0.1, this._weights[name] || 1.0);
+            const baseW = Math.max(0.1, this._weights[name] || 1.0);
+            const w     = baseW * this._regimeWeightMultiplier(name, signals, context?.regime);
             weightedSum += sig.score * w;
             totalWeight += w;
             details[name] = { score: sig.score, reason: sig.reason };
@@ -350,7 +458,7 @@ export class SignalLibrary {
         const inAgreement = Object.values(signals).filter(s =>
             (composite > 0 && s.score > 0.1) || (composite < 0 && s.score < -0.1)
         ).length;
-        const totalSignals = Object.keys(signals).length; // 8 internal + optionsIV tracked externally
+        const totalSignals = Object.keys(signals).length; // 10 internal + optionsIV tracked externally
         const agreementBonus = inAgreement >= 6 ? 0.1 : inAgreement >= 4 ? 0.05 : 0;
 
         const finalConf   = Math.min(0.97, confidence + agreementBonus);
@@ -377,6 +485,7 @@ export class SignalLibrary {
 
     /**
      * Call after a trade closes to update signal weights.
+     * Uses symmetric exponentiated gradient exp(±lr) so balanced wins/losses have zero geometric decay.
      * @param {Object} signalScoresAtEntry  - { rsi: 0.7, sma: -0.2, ... } at trade entry
      * @param {number} pnlPct               - realized P&L as fraction (0.02 = +2%)
      */
@@ -388,26 +497,22 @@ export class SignalLibrary {
             : ['sell', 'short'].includes(String(side).toLowerCase()) ? -1 : 0;
         if (!direction) return false;
 
-        const lr    = 0.04;  // Learning rate
+        const lr    = 0.04;  // Symmetric exponentiated gradient step
         const allScores = {};
         for (const [name, value] of Object.entries(signalScoresAtEntry)) {
-            const score = typeof value === 'number' ? value : value?.score;
-            if (!Number.isFinite(score) || !(name in this._weights)) continue;
-            allScores[name] = score;
+            const rawScore = typeof value === 'number' ? value : value?.score;
+            if (!Number.isFinite(rawScore) || !(name in this._weights)) continue;
+            allScores[name] = this._clamp(rawScore);
         }
         if (!Object.keys(allScores).length) return false;
         for (const [name, score] of Object.entries(allScores)) {
             if (Math.abs(score) < 0.15) continue; // Signal wasn't decisive — skip
             if (pnlPct === 0) continue; // Flat outcomes contain no directional evidence.
-            // Reward agreement with a profitable position, accounting for shorts.
-            // This measures net trade utility, not a calibrated win probability.
             const correct = Math.sign(score) * direction * Math.sign(pnlPct) > 0;
-            if (correct) {
-                this._weights[name] = Math.min(2.0, (this._weights[name] || 1.0) * (1 + lr));
-            } else {
-                this._weights[name] = Math.max(0.2, (this._weights[name] || 1.0) * (1 - lr));
-            }
+            const nextW = (this._weights[name] || 1.0) * (correct ? (1 + lr) : (1 - lr));
+            this._weights[name] = Math.min(2.0, Math.max(0.2, nextW));
         }
+        this._recenterWeightsIfDrifted();
 
         if (id) this._processedTradeIds.add(id);
         this._outcomeHistory.push({ signalScoresAtEntry: allScores, pnlPct, side, tradeId: id, timestamp: Date.now() });
@@ -468,10 +573,7 @@ export class SignalLibrary {
 
     _rsi(closes, n = 14) {
         if (closes.length < n + 1) return 50;
-        const changes = closes.slice(-(n + 1)).map((v, i, a) => i === 0 ? 0 : v - a[i - 1]).slice(1);
-        const avgGain  = changes.filter(c => c > 0).reduce((s, v) => s + v, 0) / n;
-        const avgLoss  = changes.filter(c => c < 0).map(Math.abs).reduce((s, v) => s + v, 0) / n;
-        return avgLoss === 0 ? 100 : 100 - (100 / (1 + avgGain / avgLoss));
+        return calculateRSI(closes, n);
     }
 
     _clamp(v) { return Math.max(-1, Math.min(1, v)); }

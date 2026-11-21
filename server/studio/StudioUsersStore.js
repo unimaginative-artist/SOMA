@@ -68,7 +68,21 @@ function writeJson(file, data) {
 }
 
 class StudioUsersStore {
+    constructor() {
+        this._cache = null;
+        this._cacheSignature = null;
+    }
+
+    _signature() {
+        try {
+            const stat = fs.statSync(FILE, { bigint: true });
+            return `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+        } catch { return 'missing'; }
+    }
+
     _load() {
+        const signature = this._signature();
+        if (this._cache && this._cacheSignature === signature) return this._cache;
         const db = readJson(FILE, null);
         const base = db && Array.isArray(db.users) ? db : { users: [] };
         // ensure seed agents always exist (and stay current)
@@ -76,13 +90,24 @@ class StudioUsersStore {
         for (const s of SEED) {
             const i = base.users.findIndex(u => u.id === s.id);
             if (i === -1) { base.users.push({ ...s, createdAt: now() }); changed = true; }
-            else { base.users[i] = { ...base.users[i], ...s }; changed = true; } // keep agent profiles fresh
+            else {
+                const existing = base.users[i];
+                if (Object.entries(s).some(([key, value]) => JSON.stringify(existing[key]) !== JSON.stringify(value))) {
+                    base.users[i] = { ...existing, ...s };
+                    changed = true;
+                }
+            }
         }
         if (changed) writeJson(FILE, base);
+        this._cache = base;
+        this._cacheSignature = this._signature();
         return base;
     }
-    list() { return this._load().users; }
-    get(id) { return this._load().users.find(u => u.id === id) || null; }
+    list() { return structuredClone(this._load().users); }
+    get(id) {
+        const user = this._load().users.find(u => u.id === id);
+        return user ? structuredClone(user) : null;
+    }
     upsert(user) {
         if (!user || !user.id) throw new Error('user id required');
         const db = this._load();
@@ -90,6 +115,7 @@ class StudioUsersStore {
         if (i === -1) db.users.push({ ...user, createdAt: now() });
         else db.users[i] = { ...db.users[i], ...user };
         writeJson(FILE, db);
+        this._cacheSignature = this._signature();
         return this.get(user.id);
     }
 }

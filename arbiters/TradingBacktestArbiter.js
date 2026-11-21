@@ -15,7 +15,7 @@ export class TradingBacktestArbiter {
         this.system = system;
         this.messageBroker = messageBroker;
         this.historicalDataPath = path.join(process.cwd(), 'data', 'trading', 'historical-cache');
-        this.strategyLedgerPath = path.join(process.cwd(), 'data', 'market-lab', 'strategy-ledger.json');
+        this.strategyLedgerPath = path.join(process.cwd(), 'data', 'market-lab', 'backtest-arbiter-sandbox.json');
         
         // Initialize the real Backtest Engine
         this.backtestEngine = new BacktestEngine({
@@ -36,6 +36,7 @@ export class TradingBacktestArbiter {
     }
 
     async initialize() {
+        if (this.active) return;
         this.logger.info("Initializing Backtest Arbiter...");
         // Ensure directories exist
         await fs.mkdir(path.dirname(this.strategyLedgerPath), { recursive: true }).catch(() => {});
@@ -43,8 +44,10 @@ export class TradingBacktestArbiter {
         
         // Start background polling (every 4 hours)
         this.timer = setInterval(() => this.runSimulationCycle(), 4 * 60 * 60 * 1000);
-        // Run an initial cycle almost immediately after boot
-        setTimeout(() => this.runSimulationCycle(), 10 * 1000);
+        this.timer.unref?.();
+        // Run an initial cycle after boot settles
+        const bootTimer = setTimeout(() => this.runSimulationCycle(), 30 * 1000);
+        bootTimer.unref?.();
     }
 
     async runSimulationCycle() {
@@ -177,16 +180,23 @@ Required keys: stopLossPct, takeProfitPct, leverage, entryConfidenceThreshold.`;
             );
             
             const trades = results.state.metrics.totalTrades || 0;
+            const winRate = results.state.metrics.wins / Math.max(1, trades);
+            const pf = Number(results.state.metrics.profitFactor || 0);
+            const dd = Number(results.state.metrics.maxDrawdown || 1);
+            const realisticScore = trades >= 15
+                ? Math.max(0, Math.min(0.70, (Math.min(pf, 2.5) / 2.5) * 0.4 + winRate * 0.3 + Math.max(0, 1 - dd * 4) * 0.3))
+                : 0;
             return {
                 symbol,
                 totalTrades: trades,
                 trades: trades,
-                winRate: results.state.metrics.wins / Math.max(1, trades),
-                profitFactor: results.state.metrics.profitFactor,
-                maxDrawdown: results.state.metrics.maxDrawdown,
+                winRate,
+                profitFactor: pf,
+                maxDrawdown: dd,
                 netProfit: results.state.metrics.totalPnL,
                 averageDollarPnl: trades > 0 ? (results.state.metrics.totalPnL / trades) : 0,
-                prometheusScore: 0.90 // Assign a high synthetic score for backtested graduation
+                syntheticBacktest: true,
+                prometheusScore: Number(realisticScore.toFixed(4))
             };
         } catch (e) {
             this.logger.error(`Backtest engine failed: ${e.message}`);
@@ -195,10 +205,15 @@ Required keys: stopLossPct, takeProfitPct, leverage, entryConfidenceThreshold.`;
     }
 
     async _injectToLedger(strategy, results) {
+        const targetPath = (path.basename(this.strategyLedgerPath) === 'strategy-ledger.json' && results?.syntheticBacktest !== false)
+            ? path.join(path.dirname(this.strategyLedgerPath), 'backtest-arbiter-sandbox.json')
+            : this.strategyLedgerPath;
+        await fs.mkdir(path.dirname(targetPath), { recursive: true }).catch(() => {});
         let ledger = [];
         try {
-            const data = await fs.readFile(this.strategyLedgerPath, 'utf8');
-            ledger = JSON.parse(data);
+            const data = await fs.readFile(targetPath, 'utf8');
+            const parsed = JSON.parse(data);
+            if (Array.isArray(parsed)) ledger = parsed;
         } catch (e) {
             // File might not exist
         }
@@ -209,6 +224,9 @@ Required keys: stopLossPct, takeProfitPct, leverage, entryConfidenceThreshold.`;
                 symbol: results.symbol || strategy.symbol || 'BTC-USD'
             },
             symbol: results.symbol || strategy.symbol || 'BTC-USD',
+            diagnosticOnly: true,
+            paperPromotionAllowed: false,
+            syntheticBacktest: true,
             metrics: results,
             timestamp: new Date().toISOString()
         });
@@ -216,8 +234,8 @@ Required keys: stopLossPct, takeProfitPct, leverage, entryConfidenceThreshold.`;
         // Keep only top 50
         if (ledger.length > 50) ledger = ledger.slice(-50);
         
-        await fs.writeFile(this.strategyLedgerPath, JSON.stringify(ledger, null, 2), 'utf8');
-        this.logger.info("Injected new strategy into strategy-ledger.json");
+        await fs.writeFile(targetPath, JSON.stringify(ledger, null, 2), 'utf8');
+        this.logger.info("Logged synthetic variant to backtest-arbiter-sandbox.json (diagnostic only)");
     }
 
     async _reportToDiscord(strategy, results) {
@@ -228,13 +246,13 @@ New profitable strategy variant identified!
 **Profit Factor:** ${results.profitFactor.toFixed(2)}
 **Max Drawdown:** ${(results.maxDrawdown * 100).toFixed(1)}%
 **Net Simulated PnL:** $${results.netProfit.toFixed(2)}
-*This variant has been pushed to the strategy ledger for live paper-trading.*`;
+*Logged to diagnostic sandbox only — requires OfflineStrategyEvolutionLab + TradingResearchDirector out-of-sample validation before paper trading.*`;
 
-        if (this.system.discordArbiter && this.system.discordArbiter.sendToMaster) {
+        if (results?.syntheticBacktest !== true && this.system?.discordArbiter?.sendToMaster) {
             await this.system.discordArbiter.sendToMaster(message);
             this.logger.info("Reported to Discord via Master DM");
         } else if (this.messageBroker) {
-            this.messageBroker.emit('soma_notification', { message, source: 'TradingBacktestArbiter' });
+            this.messageBroker.emit('soma_notification', { message, source: 'TradingBacktestArbiter', diagnosticOnly: true });
         }
     }
 

@@ -1,3 +1,7 @@
+import editorialRestoration, { StoryEditorialRestoration } from '../social/StoryEditorialRestoration.js';
+import { editorialDir, activeBookId } from '../social/StoryEditorialPolicy.js';
+import { configuredEditorialBrain } from '../social/StoryEditorialInference.js';
+import { labelWritingExample, exportWritingDataset, writingDatasetStatus } from '../social/StoryWritingDataset.js';
 /**
  * socialRoutes.js
  * POST /api/social/test  — fire a test post to one or all platforms
@@ -770,6 +774,74 @@ export default function createSocialRoutes(system) {
         }
     });
 
+    // Mutations require the existing operator-auth gate; analysis itself never calls a model.
+    router.get('/stories/editorial/status', (_req, res) => res.json({ ok: true, ...editorialRestoration.status() }));
+    router.get('/stories/editorial/report', (_req, res) => {
+        const file = path.join(editorialDir(process.cwd()), 'RESTORATION_REPORT.md');
+        if (!fs.existsSync(file)) return res.status(404).json({ ok: false, error: 'Run editorial analysis first' });
+        res.type('text/markdown').send(fs.readFileSync(file, 'utf8'));
+    });
+    router.post('/stories/editorial/analyze', requireOperatorAuth, (_req, res) => {
+        try { res.json({ ok: true, ...editorialRestoration.analyze(), heldQueueItems: editorialRestoration.holdQueuedLegacyPosts() }); }
+        catch (e) { res.status(409).json({ ok: false, error: e.message }); }
+    });
+    router.post('/stories/editorial/rewrite', requireOperatorAuth, async (req, res) => {
+        try {
+            const pipeline = new StoryEditorialRestoration(process.cwd(), req.body?.bookId || activeBookId(process.cwd()));
+            const brain = configuredEditorialBrain(process.cwd(), pipeline.bookId, system.quadBrain || system.somArbiter || system.brain);
+            const result = req.body?.strategy === 'single-pass'
+                ? await pipeline.rewriteChapter(brain, req.body || {})
+                : await pipeline.writeGuidedChapter(brain, req.body || {});
+            if (result.review.passed) result.reflectionsDraft = pipeline.exportReviewDraft({ chapter: result.candidate.n,
+                contentHash: result.candidate.contentHash, reviewId: result.review.id });
+            res.json({ ok: true, ...result });
+        } catch (e) { res.status(409).json({ ok: false, error: e.message }); }
+    });
+    router.post('/stories/editorial/workshop', requireOperatorAuth, async (req, res) => {
+        try {
+            const pipeline = new StoryEditorialRestoration(process.cwd(), req.body?.bookId || activeBookId(process.cwd()));
+            const brain = configuredEditorialBrain(process.cwd(), pipeline.bookId, system.quadBrain || system.somArbiter || system.brain);
+            res.json({ ok: true, ...await pipeline.writeGuidedChapter(brain, req.body || {}) });
+        } catch (e) { res.status(409).json({ ok: false, error: e.message }); }
+    });
+    router.get('/stories/editorial/learning', (_req, res) => res.json({ ok: true, ...writingDatasetStatus(process.cwd()) }));
+    router.post('/stories/editorial/draft/reflections', requireOperatorAuth, (req, res) => {
+        try {
+            const pipeline = new StoryEditorialRestoration(process.cwd(), req.body?.bookId || activeBookId(process.cwd()));
+            res.json({ ok: true, ...pipeline.exportReviewDraft(req.body || {}) });
+        } catch (e) { res.status(409).json({ ok: false, error: e.message }); }
+    });
+    router.post('/stories/editorial/learning/label', requireOperatorAuth, (req, res) => {
+        try { res.json({ ok: true, label: labelWritingExample(process.cwd(), req.body || {}) }); }
+        catch (e) { res.status(409).json({ ok: false, error: e.message }); }
+    });
+    router.post('/stories/editorial/learning/export', requireOperatorAuth, (req, res) => {
+        try { res.json({ ok: true, ...exportWritingDataset(process.cwd(), req.body || {}) }); }
+        catch (e) { res.status(409).json({ ok: false, error: e.message }); }
+    });
+    router.post('/stories/editorial/approve', requireOperatorAuth, async (req, res) => {
+        try {
+            const pipeline = new StoryEditorialRestoration(process.cwd(), req.body?.bookId || activeBookId(process.cwd()));
+            const result = pipeline.approve(req.body || {});
+            if (result.lifecycle.complete) {
+                try { result.nextBook = await pipeline.planNextBook(configuredEditorialBrain(process.cwd(), pipeline.bookId, system.quadBrain || system.somArbiter || system.brain)); }
+                catch (error) { result.nextBookPlanning = { status: 'pending', reason: error.message }; }
+            }
+            res.json({ ok: true, ...result });
+        }
+        catch (e) { res.status(409).json({ ok: false, error: e.message }); }
+    });
+    router.post('/stories/editorial/next-book', requireOperatorAuth, async (req, res) => {
+        try {
+            const pipeline = new StoryEditorialRestoration(process.cwd(), req.body?.bookId || activeBookId(process.cwd()));
+            res.json({ ok: true, nextBook: await pipeline.planNextBook(configuredEditorialBrain(process.cwd(), pipeline.bookId, system.quadBrain || system.somArbiter || system.brain), req.body || {}) });
+        } catch (e) { res.status(409).json({ ok: false, error: e.message }); }
+    });
+    router.post('/stories/editorial/publishing', requireOperatorAuth, (req, res) => {
+        try { res.json({ ok: true, ...editorialRestoration.setPublishing(req.body || {}) }); }
+        catch (e) { res.status(409).json({ ok: false, error: e.message }); }
+    });
+
     router.get('/stories/status', (_req, res) => {
         const status = storyWorkspace.getStatus();
         socialMemory.updateStoryPlan(status);
@@ -1075,7 +1147,8 @@ export default function createSocialRoutes(system) {
     // ── Discord Bot Management ────────────────────────────────────────────────
     router.get('/discord/bot/status', async (_req, res) => {
         const arbiter = system.discordArbiter;
-        if (!arbiter) return res.json({ ok: true, online: false, reason: 'Not loaded' });
+        if (!arbiter) return res.json({ ok: true, online: false, reason: system.discordStartup?.error || 'Not loaded',
+            startup: system.discordStartup || null, boot: system.bootStatus || null });
         const discord = normalizeDiscordState();
         const cachedChannels = Array.from(arbiter.monitoredChannels);
         let channels = cachedChannels;
@@ -1113,6 +1186,15 @@ export default function createSocialRoutes(system) {
             degradedMode: Boolean(arbiter.connected && !arbiter.messageContentIntent),
             channelModes: Object.fromEntries(arbiter.channelModes || new Map()),
             lastError: arbiter.lastError || null,
+            lastHistoryCapture: arbiter.lastHistoryCapture || null,
+            replyGuardVersion: arbiter.brain?.replyGuardVersion || null,
+            agencyRepairVersion: arbiter.agencyRepairVersion || null,
+            deploymentBundleVersion: arbiter.deploymentBundleVersion || null,
+            localChatTransportVersion: system.quadBrain?.localChatTransportVersion || system.quadBrain?._direct?.localChatTransportVersion || null,
+            liveCandidateReview: { ready: Boolean(arbiter._liveCandidateApprovals),
+                polling: Boolean(arbiter._liveApprovalTimer), lastError: arbiter._liveApprovalLastError || null,
+                authorizesOrders: false },
+            startup: system.discordStartup || null,
             conversationRouting: system.discordConversationTelemetry?.summary?.() || null,
             conversationJobs: arbiter.conversationJobs?.summary?.() || null,
             activity: {
@@ -1211,7 +1293,10 @@ export default function createSocialRoutes(system) {
         const arbiter = system.discordArbiter;
         if (!arbiter) return res.status(503).json({ ok: false, error: 'DiscordArbiter not loaded' });
         try {
-            res.json({ ok: true, messages: await arbiter.readMessages(req.body || {}) });
+            const channelId = String(req.body?.channelId || '').trim();
+            if (!channelId) return res.status(400).json({ ok: false, error: 'channelId required' });
+            const limit = Math.min(Math.max(Number(req.body?.limit) || 10, 1), 50);
+            res.json({ ok: true, messages: await arbiter.readMessages(channelId, limit) });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });
         }

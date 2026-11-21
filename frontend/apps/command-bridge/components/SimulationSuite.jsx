@@ -124,6 +124,37 @@ function SocialCardBody() {
 }
 
 // ── Dual-Node Cluster & RSI Cockpit Components ──────────────────────────────
+function normalizeClusterSnapshot(rawCluster) {
+  if (!rawCluster || typeof rawCluster !== 'object') return null;
+  if (rawCluster.primary || rawCluster.worker) return rawCluster;
+  const totalMem = Number(rawCluster.resources?.totalMemoryBytes || 0);
+  const freeMem = Number(rawCluster.resources?.freeMemoryBytes || 0);
+  const primaryMemPct = totalMem > 0 ? Math.round(((totalMem - freeMem) / totalMem) * 100) : null;
+  const remoteWorker = Array.isArray(rawCluster.coordinator?.workers)
+    ? rawCluster.coordinator.workers[0]
+    : null;
+  const wTotal = Number(remoteWorker?.runtime?.resources?.totalMemoryBytes || 0);
+  const wFree = Number(remoteWorker?.runtime?.resources?.freeMemoryBytes || 0);
+  const workerMemPct = wTotal > 0 ? Math.round(((wTotal - wFree) / wTotal) * 100) : null;
+  const workerState = remoteWorker?.status
+    || (Number(rawCluster.coordinator?.activeRemoteWorkers || 0) > 0 ? 'online' : 'offline');
+  return {
+    primary: {
+      nodeId: rawCluster.nodeId || 'max-prime',
+      memoryPercent: primaryMemPct
+    },
+    worker: {
+      id: remoteWorker?.id || 'machine_b',
+      state: workerState,
+      latencyMs: remoteWorker?.latencyMs ?? null,
+      telemetry: {
+        activeAgents: remoteWorker?.telemetry?.activeAgents ?? (Array.isArray(remoteWorker?.capabilities) ? remoteWorker.capabilities.length : null),
+        memoryUsage: remoteWorker?.telemetry?.memoryUsage ?? workerMemPct
+      }
+    }
+  };
+}
+
 function ClusterTandemCardBody() {
   const [data, setData] = useState(null);
   const [baseline, setBaseline] = useState(null);
@@ -132,12 +163,12 @@ function ClusterTandemCardBody() {
   const refresh = async () => {
     try {
       const [rStatus, rBase] = await Promise.all([
-        fetch('/api/soma/cluster/status'),
+        fetch('/api/maintenance/cluster/status'),
         fetch('/api/soma/rsi/baseline')
       ]);
       if (rStatus.ok) {
         const s = await rStatus.json();
-        setData(s.cluster);
+        setData(normalizeClusterSnapshot(s.cluster));
       }
       if (rBase.ok) {
         const b = await rBase.json();
@@ -172,7 +203,7 @@ function ClusterTandemCardBody() {
         <span className="text-[9px] text-zinc-600 uppercase tracking-wider font-bold">Dual-Node Mesh</span>
         <span className={`flex items-center gap-1 text-[9px] font-mono ${workerOnline ? 'text-cyan-400' : 'text-amber-500'}`}>
           <span className={`w-1.5 h-1.5 rounded-full ${workerOnline ? 'bg-cyan-400 animate-pulse' : 'bg-amber-500'}`} />
-          {workerOnline ? `${worker?.latencyMs || 12}ms lan` : (worker?.state || 'offline')}
+          {workerOnline ? (worker?.latencyMs != null ? `${worker.latencyMs}ms lan` : 'online') : (worker?.state || 'offline')}
         </span>
       </div>
 
@@ -191,7 +222,7 @@ function ClusterTandemCardBody() {
             <span className={workerOnline ? 'text-indigo-400' : 'text-zinc-600'}>{workerOnline ? 'Online' : 'Asleep'}</span>
           </div>
           <div className="text-[10px] font-mono text-indigo-200 truncate mt-0.5">
-            {worker?.telemetry?.activeAgents || 73} Agents
+            {worker?.telemetry?.activeAgents != null ? `${worker.telemetry.activeAgents} Active` : '—'}
           </div>
         </div>
       </div>
@@ -199,7 +230,7 @@ function ClusterTandemCardBody() {
       <div className="mt-auto flex items-center justify-between pt-1 border-t border-white/5">
         <div className="text-[9px] font-mono">
           <span className="text-zinc-500">RSI Base: </span>
-          <span className="text-cyan-300 font-bold">{baseline?.fitnessScore ? Number(baseline.fitnessScore).toFixed(1) : '85.7'}</span>
+          <span className="text-cyan-300 font-bold">{baseline?.fitnessScore != null ? Number(baseline.fitnessScore).toFixed(1) : '—'}</span>
         </div>
         <button
           onClick={triggerRsi}
@@ -224,15 +255,14 @@ function ClusterMeshView() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [rStatus, rBase, rHist, rLedger] = await Promise.all([
-        fetch('/api/soma/cluster/status'),
+      const [rStatus, rBase, rHist] = await Promise.all([
+        fetch('/api/maintenance/cluster/status'),
         fetch('/api/soma/rsi/baseline'),
-        fetch('/api/soma/rsi/history?limit=8'),
-        fetch('/api/soma/cluster/ledger?limit=8')
+        fetch('/api/soma/rsi/history?limit=8')
       ]);
       if (rStatus.ok) {
         const s = await rStatus.json();
-        setCluster(s.cluster);
+        setCluster(normalizeClusterSnapshot(s.cluster));
       }
       if (rBase.ok) {
         const b = await rBase.json();
@@ -241,10 +271,6 @@ function ClusterMeshView() {
       if (rHist.ok) {
         const h = await rHist.json();
         setHistory(h.history || []);
-      }
-      if (rLedger.ok) {
-        const l = await rLedger.json();
-        setLedger(l.ledger || []);
       }
     } catch (e) {
       console.warn('ClusterMeshView load error:', e);
@@ -289,11 +315,15 @@ function ClusterMeshView() {
           params: { initiatedBy: 'SimulationSuite_Cockpit' }
         })
       });
-      const data = await res.json();
-      if (data.success) {
+      if (res.status === 404) {
+        setNotice('Cluster remote dispatch endpoint is unavailable on this node.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
         setNotice(`Task Dispatched to ${data.targetNode}: ${data.latencyMs}ms roundtrip`);
       } else {
-        setNotice(`Offload error: ${data.error}`);
+        setNotice(`Offload error: ${data.error || `HTTP ${res.status}`}`);
       }
       await loadAll();
     } catch (e) {
@@ -322,7 +352,7 @@ function ClusterMeshView() {
             </span>
           </h2>
           <p className="text-xs text-cyan-500/70 font-medium tracking-widest uppercase">
-            Machine A (192.168.1.254) ⇄ Machine B (192.168.1.250) · UCB1 Scaffolding Mutation
+            Machine A (192.0.2.254) ⇄ Machine B (192.0.2.250) · UCB1 Scaffolding Mutation
           </p>
         </div>
         <div className="ml-auto flex items-center gap-2">
@@ -366,10 +396,10 @@ function ClusterMeshView() {
               Online
             </span>
           </div>
-          <div className="text-lg font-mono font-bold text-white mb-1">192.168.1.254:3001</div>
+          <div className="text-lg font-mono font-bold text-white mb-1">192.0.2.254:3001</div>
           <div className="text-xs text-zinc-400 font-mono space-y-1">
             <div className="flex justify-between"><span>Compute:</span> <span className="text-cyan-300">RTX 5070 GPU</span></div>
-            <div className="flex justify-between"><span>Heap Usage:</span> <span className="text-zinc-300">{primary?.memoryPercent || 88}%</span></div>
+            <div className="flex justify-between"><span>Heap Usage:</span> <span className="text-zinc-300">{primary?.memoryPercent != null ? `${primary.memoryPercent}%` : '—'}</span></div>
             <div className="flex justify-between"><span>Role:</span> <span className="text-emerald-400">Arbiter & Orchestrator</span></div>
           </div>
         </div>
@@ -383,13 +413,13 @@ function ClusterMeshView() {
             </span>
             <span className={`flex items-center gap-1 text-[10px] font-mono ${workerOnline ? 'text-indigo-400' : 'text-amber-500'}`}>
               <span className={`w-1.5 h-1.5 rounded-full ${workerOnline ? 'bg-indigo-400 animate-pulse' : 'bg-amber-500'}`} />
-              {workerOnline ? `${worker?.latencyMs || 12}ms LAN` : (worker?.state || 'Asleep')}
+              {workerOnline ? (worker?.latencyMs != null ? `${worker.latencyMs}ms LAN` : 'Online') : (worker?.state || 'Asleep')}
             </span>
           </div>
-          <div className="text-lg font-mono font-bold text-white mb-1">192.168.1.250:3001</div>
+          <div className="text-lg font-mono font-bold text-white mb-1">192.0.2.250:3001</div>
           <div className="text-xs text-zinc-400 font-mono space-y-1">
-            <div className="flex justify-between"><span>Agents:</span> <span className="text-indigo-300">{worker?.telemetry?.activeAgents || 73} active</span></div>
-            <div className="flex justify-between"><span>RAM Usage:</span> <span className="text-zinc-300">{worker?.telemetry?.memoryUsage || 83}%</span></div>
+            <div className="flex justify-between"><span>Agents:</span> <span className="text-indigo-300">{worker?.telemetry?.activeAgents != null ? `${worker.telemetry.activeAgents} active` : '—'}</span></div>
+            <div className="flex justify-between"><span>RAM Usage:</span> <span className="text-zinc-300">{worker?.telemetry?.memoryUsage != null ? `${worker.telemetry.memoryUsage}%` : '—'}</span></div>
             <div className="flex justify-between"><span>Mesh Link:</span> <span className="text-cyan-300">WebSocket + HTTP</span></div>
           </div>
         </div>
@@ -406,7 +436,7 @@ function ClusterMeshView() {
             </span>
           </div>
           <div className="text-2xl font-mono font-bold text-amber-300 mb-1">
-            {baseline?.fitnessScore ? Number(baseline.fitnessScore).toFixed(2) : '85.67'}
+            {baseline?.fitnessScore != null ? Number(baseline.fitnessScore).toFixed(2) : '—'}
           </div>
           <div className="text-xs text-zinc-400 font-mono space-y-1">
             <div className="flex justify-between"><span>Beam Depth:</span> <span className="text-white">{baseline?.scaffolding?.beamDepth || 3}</span></div>

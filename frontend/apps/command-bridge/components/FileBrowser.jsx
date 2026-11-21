@@ -1,10 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { 
   Folder, File, ChevronRight, HardDrive, 
-  ArrowUp, Home, Download, Search, RefreshCw,
+  ArrowUp, Home, Search, RefreshCw,
   FileText, Image, Music, Video, Code
 } from 'lucide-react';
-import { toast } from 'react-toastify';
+import { readDirectory } from './directoryListing.js';
 
 const FileIcon = ({ name, isDir }) => {
   if (isDir) return <Folder className="w-5 h-5 text-amber-400" />;
@@ -46,52 +46,22 @@ const FileBrowser = () => {
   const [search, setSearch] = useState('');
   const [history, setHistory] = useState(['./']);
 
-  const fetchFiles = async (path) => {
-    setLoading(true);
-    try {
-      // In a real scenario this hits /api/fs/list
-      // We will fallback to mock data if backend isn't ready or returns error
-      const res = await fetch(`/api/fs/list?path=${encodeURIComponent(path)}`);
-      
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) {
-            setItems(data.files);
-            return;
-        }
-      }
-      
-      // Fallback/Simulated Data for "Soma Memory"
-      if (path === './') {
-          setItems([
-              { name: '.soma', isDirectory: true, size: 0 },
-              { name: 'arbiters', isDirectory: true, size: 0 },
-              { name: 'cognitive-memory', isDirectory: true, size: 0 },
-              { name: 'logs', isDirectory: true, size: 0 },
-              { name: 'soma.log', isDirectory: false, size: 10240 },
-              { name: 'config.json', isDirectory: false, size: 2048 },
-          ]);
-      } else if (path.includes('.soma')) {
-          setItems([
-              { name: 'knowledge_graph.json', isDirectory: false, size: 5048 },
-              { name: 'embeddings', isDirectory: true, size: 0 },
-              { name: 'checkpoints', isDirectory: true, size: 0 },
-          ]);
-      } else {
-          setItems([]);
-      }
-
-    } catch (e) {
-      console.error(e);
-      toast.error("Failed to read memory banks.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
+  const [listingError, setListingError] = useState(false);
+  const [refresh, setRefresh] = useState(0);
   useEffect(() => {
-    fetchFiles(currentPath);
-  }, [currentPath]);
+    const controller = new AbortController();
+    setLoading(true);
+    setListingError(false);
+    setItems([]);
+    readDirectory(currentPath, controller.signal).then(files => {
+      if (!controller.signal.aborted) setItems(files);
+    }).catch(() => {
+      if (!controller.signal.aborted) setListingError(true);
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [currentPath, refresh]);
 
   const handleNavigate = (name) => {
     const newPath = currentPath.endsWith('/') ? `${currentPath}${name}` : `${currentPath}/${name}`;
@@ -141,7 +111,7 @@ const FileBrowser = () => {
                     className="bg-black/30 border border-white/10 rounded-lg pl-9 pr-3 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-amber-500/50 w-48"
                 />
             </div>
-            <button onClick={() => fetchFiles(currentPath)} className="p-2 hover:bg-white/10 rounded-lg transition-colors">
+            <button onClick={() => setRefresh(n => n + 1)} title="Refresh directory" aria-label="Refresh directory" className="p-2 hover:bg-white/10 rounded-lg transition-colors">
                 <RefreshCw className={`w-4 h-4 text-zinc-400 ${loading ? 'animate-spin' : ''}`} />
             </button>
         </div>
@@ -177,30 +147,25 @@ const FileBrowser = () => {
                 </div>
                 
                 <div className="flex items-center space-x-4 text-xs text-zinc-500 font-mono">
-                    <span>{item.isDirectory ? '-' : (item.size > 1024 ? `${(item.size/1024).toFixed(1)} KB` : `${item.size} B`)}</span>
-                    <span className="w-24 text-right opacity-0 group-hover:opacity-100 transition-opacity">
-                        {new Date().toLocaleDateString()}
-                    </span>
-                    {!item.isDirectory && (
-                        <button className="p-1 hover:bg-white/10 rounded text-zinc-400 hover:text-white opacity-0 group-hover:opacity-100 transition-opacity">
-                            <Download className="w-3.5 h-3.5" />
-                        </button>
+                    <span>{item.isDirectory || !Number.isFinite(item.size) ? '-' : (item.size > 1024 ? `${(item.size/1024).toFixed(1)} KB` : `${item.size} B`)}</span>
+                    {item.modifiedAt && Number.isFinite(Date.parse(item.modifiedAt)) && (
+                        <span>{new Date(item.modifiedAt).toLocaleDateString()}</span>
                     )}
                 </div>
             </div>
         ))}
         
-        {filteredItems.length === 0 && !loading && (
+        {listingError && <div role="alert">Directory listing unavailable.</div>}
+        {filteredItems.length === 0 && !loading && !listingError && (
             <div className="text-center py-12 text-zinc-600 text-xs italic">
-                No artifacts found in this memory sector.
+                {search ? 'No matching files.' : 'This directory is empty.'}
             </div>
         )}
       </div>
       
       {/* Footer Status */}
       <div className="px-4 py-2 border-t border-white/5 bg-[#151518] text-[10px] text-zinc-500 flex justify-between">
-          <span>Total Objects: {items.length}</span>
-          <span>SOMA File System v4.5</span>
+          <span>{listingError || loading ? 'Object count unavailable' : `Total Objects: ${items.length}`}</span>
       </div>
     </div>
   );

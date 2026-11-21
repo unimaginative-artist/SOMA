@@ -15,7 +15,7 @@ async function main() {
     console.log('⚡ Simulating Discord message: "Hey buddy how you doing?"');
 
     const prompt = [
-        `You are SOMA/MAX replying on Discord to Owner.`,
+        `You are SOMA/MAX replying on Discord to operator.`,
         `CRITICAL INSTRUCTION: Be concise, authoritative, and 100% factual. NEVER invent fake personal backstories, fake task queues, or fake conversational stories. When asked how you are doing or for status, quote ONLY real live operational metrics or direct facts.`,
         `Live Operational State:\n- Model: qwen2.5-coder:14b-instruct-q4_K_M (Local GPU VRAM)\n- Budget: $0.25/day cap (Over Budget: false)\n- Active Goals: 10 tracked`,
         `User Message: Hey buddy how you doing?`

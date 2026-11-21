@@ -2,6 +2,7 @@ import { NeocortexStateStream } from './NeocortexStateStream.js';
 import { NeocortexSelfModel } from './NeocortexSelfModel.js';
 import { NeocortexFollowthrough } from './NeocortexFollowthrough.js';
 import { neocortexSystem1Bridge } from './NeocortexSystem1Bridge.js';
+import { thresholdController } from './AdaptiveThresholdController.js';
 
 export class NeocortexHarness {
   constructor(opts = {}) {
@@ -19,6 +20,7 @@ export class NeocortexHarness {
     this.selfModel = new NeocortexSelfModel({ system: this.system, logger: this.logger });
     this.followthrough = new NeocortexFollowthrough({ system: this.system, logger: this.logger });
     this.system1 = opts.system1 || neocortexSystem1Bridge;
+    this.thresholdController = opts.thresholdController || thresholdController;
     this.running = false;
     this._unsubscribers = [];
   }
@@ -68,8 +70,43 @@ export class NeocortexHarness {
         online: this.system1._isAvailable(),
         lastHealth: this.system1._lastHealth
       },
+      threshold: this.thresholdController ? this.thresholdController.getStatus() : null,
       state: this.stream.getSnapshot()
     };
+  }
+
+  /**
+   * Determine if an inbound turn can bypass System 2 and execute immediately via System 1.
+   */
+  isFastPathEligible(s1Sensory) {
+    if (!this.running || this.mode !== 'active' || !s1Sensory) return false;
+    if (!this.thresholdController.isGateQualified()) return false;
+
+    const threshold = this.thresholdController.getCurrentThreshold();
+    const isAct = s1Sensory.actVsEscalate === 'act_system1';
+    const hasConfidence = (s1Sensory.laneConfidence || 0) >= threshold;
+
+    return isAct && hasConfidence && s1Sensory.isSafe;
+  }
+
+  /**
+   * Shadow comparison: benchmark System 1 prediction against System 2 deliberate execution.
+   */
+  recordShadowComparison(input, s1Sensory, s2GroundTruth = {}) {
+    if (!s1Sensory) return;
+
+    // Check agreement: if S1 predicted act and S2 handled directly, or both escalated
+    const s2Escalated = s2GroundTruth.escalated !== false;
+    const s1Escalated = s1Sensory.actVsEscalate === 'escalate_system2';
+    const agreed = (s1Escalated === s2Escalated);
+
+    this.thresholdController.recordShadowComparison(agreed);
+
+    // If active and divergent on a spot check, trip circuit breaker
+    if (!agreed && this.mode === 'active') {
+      this.thresholdController.recordMisroute();
+      this.logger.warn?.(`[${this.name}] 🚨 Shadow circuit breaker tripped! S1/S2 diverged on: "${input.slice(0, 80)}"`);
+    }
   }
 
   _wireMessageBroker() {

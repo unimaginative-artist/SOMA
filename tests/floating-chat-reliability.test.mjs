@@ -20,8 +20,9 @@ test('Floating Chat has a client deadline, retry affordance, and bounded local-f
   assert.match(routes, /localFirstChat/);
   assert.match(routes, /!deepThinking && !localFirstChat/);
   assert.match(routes, /SOMA_CHAT_RESERVATION_MS/);
-  assert.match(routes, /SOMA_CHAT_MAX_TOKENS \|\| 128/);
-  assert.match(routes, /SOMA_CHAT_TEMPERATURE \|\| 0\.4/);
+  // Deep text already has its own larger budget; ordinary local chat stays capped.
+  assert.match(routes, /maxTokens:\s*deepThinking\s*\?\s*2048\s*:\s*Math\.min\(512,\s*Math\.max\(64,\s*Number\(process\.env\.SOMA_CHAT_MAX_TOKENS \|\| \d+\)\)\)/);
+  assert.match(routes, /temperature:\s*Math\.min\(0\.8,\s*Math\.max\(0\.1,\s*Number\(process\.env\.SOMA_CHAT_TEMPERATURE \|\| [\d.]+\)\)\)/);
   assert.match(quadBrain, /keep_alive:/);
   assert.match(quadBrain, /__SOMA_CHAT_RESERVED_UNTIL/);
   assert.match(quadBrain, /endpointOverride \|\| this\.ollamaEndpoint/);

@@ -38,6 +38,40 @@ export class TradingNotificationDigest {
         this._write(state);
     }
 
+    _reportFile(eventId) {
+        const name = crypto.createHash('sha256').update(eventId).digest('hex');
+        return path.join(path.dirname(this.statePath), 'trading-report-events', `${name}.json`);
+    }
+
+    reserveReport(identity) {
+        if (![identity?.eventId, identity?.runId, identity?.contentHash].every(value => typeof value === 'string' && value)) return false;
+        const file = this._reportFile(identity.eventId);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const now = this.now();
+        try { fs.writeFileSync(file, JSON.stringify({ ...identity, state: 'reserved', at: now }), { flag: 'wx' }); }
+        catch (error) { if (error.code === 'EEXIST') return false; throw error; }
+        // Different scheduled runs can render the same unchanged report.
+        const contentKey = crypto.createHash('sha256').update(identity.contentHash).digest('hex');
+        const contentFile = path.join(path.dirname(file), `content-${contentKey}.json`);
+        try { fs.writeFileSync(contentFile, JSON.stringify({ ...identity, at: now }), { flag: 'wx' }); }
+        catch (error) {
+            if (error.code !== 'EEXIST') throw error;
+            this.finishReport(identity, { sent: false, reason: 'duplicate_report_content' });
+            return false;
+        }
+        return true;
+    }
+
+    finishReport(identity, delivery) {
+        const file = this._reportFile(identity.eventId);
+        const reserved = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const temp = `${file}.${process.pid}.tmp`;
+        fs.writeFileSync(temp, JSON.stringify({ ...reserved, state: delivery.sent ? 'sent'
+            : delivery.reason === 'duplicate_report_content' ? 'suppressed_duplicate_content' : 'delivery_unconfirmed', finishedAt: this.now(),
+            ...(delivery.messageId ? { messageId: delivery.messageId } : {}), path: delivery.path, reason: delivery.reason }));
+        fs.renameSync(temp, file);
+    }
+
     queue(event = {}) {
         const state = this._read();
         const key = this.keyFor(event);

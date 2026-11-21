@@ -5,6 +5,7 @@ import { CapabilityBenchmark } from '../core/CapabilityBenchmark.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { buildPaperIntegrityReport } from '../server/finance/PaperIntegrityReport.js';
 
 function snapshot(composite, taskCompletion) {
     return {
@@ -269,6 +270,10 @@ test('pending approval does not manufacture more improvement proposals', async (
     h.kernel.system.goalPlanner.createGoal = () => { throw new Error('must not queue duplicate'); };
     const result = await h.kernel.runCycle();
     assert.equal(result.skipped, true);
+    const report = buildPaperIntegrityReport({ rows: [], pending: [h.cycle] });
+    assert.equal(report.provenance.pending_not_executed, 1);
+    assert.equal(report.metrics.totalTrades, 0);
+    assert.equal(report.statusSchema.counts.pending_not_executed.denominator.universe, 'rsi_cycles_supplied');
     assert.equal(h.kernel._busy, false);
     assert.equal(h.kernel._cycles.length, 1);
 });

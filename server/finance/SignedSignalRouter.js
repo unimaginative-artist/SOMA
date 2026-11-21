@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import TradingGuardrails from './TradingGuardrails.js';
 import tradeLogger from './TradeLogger.js';
+import paperExecutionSimulator from './PaperExecutionSimulator.js';
 import { normalizeTradingIntent, allowsAutonomousEntries } from './TradingIntentPolicy.js';
 import {
     SIGNAL_IDEMPOTENCY_HEADER, SIGNAL_SIGNATURE_HEADER, JOURNAL_TIMESTAMP_HEADER,
@@ -129,14 +130,38 @@ export function createSignalRouter(options = {}) {
                 reason = `Blocked by guardrails: ${check.reason}`;
             } else {
                 try {
-                    (options.tradeLogger || tradeLogger).logTradeEntry({
-                        orderId: signalId, symbol: normalizedSymbol, side: normalizedSignal.toLowerCase(),
-                        qty: 50 / price, entryPrice: price, filledPrice: price, expectedPrice: price,
-                        slippagePct: 0.02, strategy: `worker_${source}`, regime: metrics?.regime || 'unknown',
-                        evidenceType: 'paper_trade', mode: 'paper', broker: 'isolated_paper_sandbox'
-                    });
-                    decision = 'PAPER_EXECUTE';
-                    reason = 'Recorded a forward paper entry';
+                    const logger = options.tradeLogger || tradeLogger;
+                    const identity = body.mode === 'paper' && body.strategyIdentity;
+                    const attributable = identity && /^([a-z0-9_-]{1,80})$/i.test(identity.strategyId || '')
+                        && [identity.strategyVersion, identity.ruleVersion, identity.runId].every(value => typeof value === 'string' && value.length > 0 && value.length <= 160)
+                        && /^[a-f0-9]{64}$/.test(identity.parameterHash || '');
+                    const orderId = attributable ? `paper_${signalId}` : signalId;
+                    const fill = attributable ? (options.paperSimulator || paperExecutionSimulator).simulateFill({
+                        orderId, symbol: normalizedSymbol, side: normalizedSignal.toLowerCase(), qty: 50 / price,
+                        referencePrice: price, allowPartialFill: false
+                    }) : null;
+                    if (attributable && fill?.accepted !== true) {
+                        decision = 'PAPER_FILL_REJECTED';
+                        reason = fill?.reason || 'Paper simulator did not return a fill';
+                    } else {
+                        if (!logger.db) logger.initialize?.();
+                        const tradeId = logger.logTradeEntry({
+                            orderId, symbol: normalizedSymbol, side: normalizedSignal.toLowerCase(),
+                            qty: fill?.filledQty ?? 50 / price, entryPrice: fill?.filledPrice ?? price, filledPrice: fill?.filledPrice ?? price, expectedPrice: price,
+                            slippagePct: fill?.slippagePct ?? null, strategy: attributable ? identity.strategyId : `worker_${source}`,
+                            regime: metrics?.regime || 'unknown', entryFee: fill?.fee,
+                            evidenceType: 'paper_trade', mode: 'paper', broker: 'isolated_paper_sandbox',
+                            ...(attributable ? { attribution: { strategyId: identity.strategyId, strategyVersion: identity.strategyVersion,
+                                ruleVersion: identity.ruleVersion, parameterHash: identity.parameterHash, runId: identity.runId,
+                                timeframe: normalizedTimeframe, symbol: normalizedSymbol, signalSource: source, executionMode: 'paper' },
+                            paperFill: fill, paperAdmission: { source: 'SignedSignalGuardrails', admitted: true, checkedAt: new Date().toISOString(),
+                                signal: normalizedSignal, guardrailsAllowed: true, signedMode: 'paper', signalId, sourceProposalId: digest } }
+                                : { attribution: { signalSource: source, timeframe: normalizedTimeframe, signalMode: body.mode } })
+                        });
+                        if (tradeId == null) throw new Error('Paper entry was not persisted');
+                        decision = 'PAPER_EXECUTE';
+                        reason = attributable ? 'Persisted an internally simulated paper entry' : 'Recorded a legacy paper entry; evidence incomplete';
+                    }
                 } catch {
                     decision = 'PAPER_LOG_FAILED';
                     reason = 'Paper entry could not be persisted';

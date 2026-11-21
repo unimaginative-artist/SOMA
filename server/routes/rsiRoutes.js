@@ -1,6 +1,7 @@
 import express from 'express';
 import { requireSelfModificationOperatorAuth } from '../loaders/authMiddleware.js';
 import { IsolatedCandidateRunner } from '../../core/IsolatedCandidateRunner.js';
+import { rsiAutoPromotionEnabled } from '../../core/RsiAutonomyPolicy.js';
 
 // A view and trigger for the existing ASI -> SelfEvolutionDirector -> governed
 // candidate pipeline. There is deliberately no second, mock tournament.
@@ -10,7 +11,10 @@ export default function createRsiRoutes(system = {}) {
 
     router.get('/status', async (_req, res) => {
         try {
-            const isolationReady = await new IsolatedCandidateRunner({ root: system.rootPath || process.cwd() }).dockerAvailable();
+            const runner = new IsolatedCandidateRunner({ root: system.rootPath || process.cwd() });
+            const dockerReady = await runner.dockerAvailable();
+            const isolationReady = dockerReady || await runner.isolationAvailable();
+            const isolationMode = dockerReady ? 'container' : (isolationReady ? 'process_worktree' : 'unavailable');
             const cycles = system.asiKernel?._cycles || [];
             const ready = Boolean(system.asiKernel && system.selfEvolutionDirector && system.capabilityTrials);
             res.json({
@@ -20,9 +24,10 @@ export default function createRsiRoutes(system = {}) {
                 ready,
                 readinessReason: ready ? null : 'Self-evolution components are still initializing or unavailable',
                 isolationReady,
-                shadowMode: process.env.SOMA_RSI_AUTOPROMOTE_ENABLED !== 'true',
+                isolationMode,
+                shadowMode: !rsiAutoPromotionEnabled(),
                 automaticPromotionReady: isolationReady && Boolean(system.selfModificationGovernance?.ready)
-                    && process.env.SOMA_RSI_AUTOPROMOTE_ENABLED === 'true',
+                    && rsiAutoPromotionEnabled(),
                 active: system.asiKernel?._activeCycle || null,
                 recentCycles: cycles.slice(-5).map(cycle => ({ id: cycle.id, result: cycle.result, startedAt: cycle.startedAt,
                     error: cycle.error || null, admission: cycle.phases?.execute?.admission || null })),

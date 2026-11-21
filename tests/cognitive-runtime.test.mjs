@@ -34,7 +34,7 @@ test('routes concrete work through tools and records grounded learning', async (
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'soma-cognitive-'));
     const { system, calls } = createSystem();
     const runtime = new CognitiveRuntime({ ledgerPath: path.join(dir, 'ledger.jsonl') }).initialize(system);
-    const result = await runtime.run({ message: 'implement the verified change', sessionId: 'test' });
+    const result = await runtime.run({ message: 'implement the verified change', sessionId: 'test', trustedActionAuthority: true });
 
     assert.equal(calls.agent, 1);
     assert.equal(calls.brain, 0);
@@ -93,7 +93,7 @@ test('real goal planner queues agentic chat work instead of bypassing execution 
         }
     };
     const runtime = new CognitiveRuntime({ ledgerPath: path.join(dir, 'ledger.jsonl') }).initialize(system);
-    const result = await runtime.run({ message: 'fix the bug in this code file', sessionId: 'discord:test', options: { sourceChannel: 'discord' } });
+    const result = await runtime.run({ message: 'fix the bug in this code file', sessionId: 'discord:test', trustedActionAuthority: true, options: { sourceChannel: 'discord' } });
 
     assert.equal(calls.agent, 0);
     assert.equal(created.source, 'user');

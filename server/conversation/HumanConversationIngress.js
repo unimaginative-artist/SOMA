@@ -14,6 +14,7 @@ export function createVoiceConversationHandler(system) {
         const message = String(req.body?.message || '').trim();
         if (!message) return res.status(400).json({ error: 'Message is required' });
         if (!system.chatRuntime?.handle) return res.status(503).json({ error: 'Conversation runtime is loading' });
+        // A private voice turn is not a shared owner-contact or learning event.
         const controller = new AbortController();
         res.on('close', () => { if (!res.writableEnded) controller.abort(); });
         res.setHeader('Content-Type', 'text/event-stream');
@@ -25,7 +26,8 @@ export function createVoiceConversationHandler(system) {
         try {
             const result = await system.chatRuntime.handle({
                 channel: 'voice', message, sessionId: req.body.sessionId || 'voice', quickResponse: true, trustedActionAuthority: false,
-                options: { conversationActor: conversationActorFromRequest(req), history: req.body.history,
+                options: { conversationActor: conversationActorFromRequest(req), history: req.body.history, forceLocal: req.body.forceLocal === true,
+                    sourceMessageId: typeof req.body.messageId === 'string' ? req.body.messageId.slice(0,200) : undefined,
                     localFirst: true, localModel: conversationModel(), localEndpoint: getLocalChatOllamaConfig().endpoint,
                     maxTokens: 256, localTimeoutMs: 45000, temperature: 0.65, skipGraphRetrieval: true,
                     signal: AbortSignal.any([controller.signal, AbortSignal.timeout(50000)]) }

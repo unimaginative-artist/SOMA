@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
 import { sendMaxPeerMessage } from '../discord/MaxPeerMessage.js';
+import { atomicWriteJson } from '../../core/AtomicJsonStore.cjs';
 
 const PREFIX = 'soma-live-review';
 const VALIDITY_MS = 24 * 60 * 60 * 1000;
@@ -59,9 +60,17 @@ export class DiscordLiveCandidateApproval {
             const fingerprint = candidateFingerprint(candidate);
             if (this.inFlight.has(fingerprint)) continue;
             this.inFlight.add(fingerprint);
+            let claim = null;
+            let publishing = false;
             try {
                 if (await readJson(this._receiptPath(fingerprint)) || await readJson(this._decisionPath(fingerprint))) continue;
                 if (!this.maxBridge) throw new Error('MAX review bridge unavailable');
+                await fs.mkdir(this.directory, { recursive: true });
+                claim = { fingerprint, candidateId: candidate.id, key: candidate.key,
+                    status: 'preparing', masterId: this.masterId,
+                    createdAt: new Date(this.now()).toISOString(), liveOrdersAuthorized: false };
+                try { await fs.writeFile(this._receiptPath(fingerprint), JSON.stringify(claim), { flag: 'wx' }); }
+                catch (error) { if (error.code === 'EEXIST') { claim = null; continue; } throw error; }
                 const maxReceipt = await this.maxReview({ bridge: this.maxBridge, root: this.root,
                     sourceJobId: `live-review-${fingerprint}`,
                     message: `Advisory review only. Examine this hash-pinned paper candidate. `
@@ -73,8 +82,12 @@ export class DiscordLiveCandidateApproval {
                     throw new Error('MAX advisory review was not delivered');
                 }
                 const currentReport = await readJson(this.reportPath);
-                if (!currentReport?.liveCandidates?.some(item => candidateFingerprint(item) === fingerprint
-                    && item.live?.requiresHumanApproval === true)) continue;
+                if (currentReport?.success !== true || !currentReport.liveCandidates?.some(item => candidateFingerprint(item) === fingerprint
+                    && item.live?.candidate === true && item.live?.requiresHumanApproval === true
+                    && item.action === 'eligible_for_human_live_review')) {
+                    atomicWriteJson(this._receiptPath(fingerprint), { ...claim, status: 'stale' });
+                    continue;
+                }
                 const user = await this.client.users.fetch(this.masterId);
                 const paper = candidate.paper || {};
                 const content = [
@@ -88,7 +101,12 @@ export class DiscordLiveCandidateApproval {
                     '**Approving records your decision for this exact evidence. It does not start live trading or change trading intent.**',
                     'Buttons expire after 24 hours or when reconciliation changes the candidate.'
                 ].join('\n');
-                const message = await user.send({ content, components: approvalButtons(fingerprint) });
+                atomicWriteJson(this._receiptPath(fingerprint), { ...claim, status: 'delivery_pending',
+                    maxReviewReceiptPath: maxReceipt.receiptPath, maxReviewResponseId: maxReceipt.responseId });
+                publishing = true;
+                const message = await user.send({ content, components: approvalButtons(fingerprint),
+                    nonce: fingerprint.slice(0, 24), enforceNonce: true });
+                if (!message?.id || !message?.channelId) throw new Error('Discord delivery returned no message identity');
                 const receipt = { fingerprint, candidateId: candidate.id, key: candidate.key,
                     policyFingerprint: policyFingerprint(currentReport.policy),
                     status: 'pending', masterId: this.masterId, messageId: String(message.id),
@@ -96,9 +114,12 @@ export class DiscordLiveCandidateApproval {
                     maxReviewResponseId: maxReceipt.responseId,
                     createdAt: new Date(this.now()).toISOString(), expiresAt: new Date(this.now() + VALIDITY_MS).toISOString(),
                     liveOrdersAuthorized: false };
-                await fs.mkdir(this.directory, { recursive: true });
-                await fs.writeFile(this._receiptPath(fingerprint), JSON.stringify(receipt, null, 2), { flag: 'wx' });
+                atomicWriteJson(this._receiptPath(fingerprint), receipt);
                 sent.push(receipt);
+            } catch (error) {
+                if (claim) atomicWriteJson(this._receiptPath(fingerprint), { ...claim,
+                    status: publishing ? 'delivery_uncertain' : 'failed', error: error.message });
+                throw error;
             } finally { this.inFlight.delete(fingerprint); }
         }
         return sent;
@@ -116,7 +137,7 @@ export class DiscordLiveCandidateApproval {
             || receipt.messageId !== String(messageId) || receipt.channelId !== String(channelId)) {
             return { handled: true, accepted: false, reason: 'This approval message is unknown or mismatched.' };
         }
-        if (this.now() >= Date.parse(receipt.expiresAt)) {
+        if (!Number.isFinite(Date.parse(receipt.expiresAt)) || this.now() >= Date.parse(receipt.expiresAt)) {
             return { handled: true, accepted: false, reason: 'This approval has expired.' };
         }
         const report = await readJson(this.reportPath);
@@ -126,6 +147,7 @@ export class DiscordLiveCandidateApproval {
         const candidate = report?.success === true && (report.liveCandidates || []).find(item =>
             candidateFingerprint(item) === fingerprint && item.id === receipt.candidateId
             && item.key === receipt.key && item.live?.requiresHumanApproval === true
+            && item.live?.candidate === true
             && item.action === 'eligible_for_human_live_review');
         if (!candidate) return { handled: true, accepted: false, reason: 'Candidate evidence changed or is no longer eligible.' };
         const decision = { fingerprint, candidateId: candidate.id, key: candidate.key,

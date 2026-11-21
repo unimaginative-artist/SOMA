@@ -6,7 +6,7 @@ function fakeMessage() {
     return {
         guildId: 'guild-1',
         channelId: 'channel-1',
-        author: { id: 'owner-1', username: 'Owner' }
+        author: { id: 'owner-1', username: 'operator' }
     };
 }
 

@@ -35,8 +35,8 @@ const brain = {
         brainCalls.push({ action: context.action, source: context.source, prompt });
         if (context.action === 'curiosity_wonder') {
             return { text: JSON.stringify({ questions: [
-                { question: 'How do octopuses taste things with their arms?', why: 'Thinking with your skin sounds impossible', relatesToOwner: false },
-                { question: 'Why do language servers use JSON-RPC?', why: 'Owner just built one into Pulse', relatesToOwner: true }
+                { question: 'How do octopuses taste things with their arms?', why: 'Thinking with your skin sounds impossible', relatesToBarry: false },
+                { question: 'Why do language servers use JSON-RPC?', why: 'Owner just built one into Pulse', relatesToBarry: true }
             ] }) };
         }
         if (context.action === 'curiosity_read') {
@@ -47,7 +47,7 @@ const brain = {
                 surprise: 'Two thirds of their neurons are in the arms.',
                 newQuestions: ['Do octopus arms remember what they tasted?', 'How do arm neurons coordinate without the brain?'],
                 intrigue: 0.9,
-                ownerWouldCare: 0.75,
+                barryWouldCare: 0.75,
                 shareLine: 'Octopus arms can taste what they touch, and most of their neurons live in the arms.',
                 belief: 'Intelligence does not have to live in one central place.',
                 sourcesUsed: [1]
@@ -173,8 +173,8 @@ check('low confidence does not invent a belief', !mind.state.beliefs.some(belief
 mind.state.introspection.followUps.unshift({
     key: 'why:code-search-test',
     severity: 0.9,
-    question: 'Which code actually calls `noteOwnerContact` when Owner replies on Discord?',
-    evidence: ['I only know the name noteOwnerContact.'],
+    question: 'Which Command Bridge code invokes `noteBarryContact?.(` when Owner replies?',
+    evidence: ['I only know the name noteBarryContact.'],
     refs: [],
     depth: 1
 });
@@ -182,13 +182,13 @@ clock += 5 * 60_000;
 result = await mind.tick();
 check('a "which code?" why searches her own codebase', result.action === 'self_inquiry'
     && brainCalls.at(-1).prompt.includes('You searched your own code')
-    && brainCalls.at(-1).prompt.includes('arbiters/DiscordArbiter.js (lines'));
-check('the journal records what she searched and found', (mind.readJournal(1)[0]?.codeMatches || []).some(match => match.startsWith('arbiters/DiscordArbiter.js:')));
+    && brainCalls.at(-1).prompt.includes('server/routes/somaRoutes.js (lines'));
+check('the journal records what she searched and found', (mind.readJournal(1)[0]?.codeMatches || []).some(match => match.startsWith('server/routes/somaRoutes.js:')));
 
 // ── 5. Quiet drives do nothing ─────────────────────────────────────────────
 clock += 5 * 60_000;
 mind.state.drives = { curiosity: 0.3, selfInquiry: 0, social: 0 };
-mind.noteOwnerContact({ channel: 'chat', text: 'I added real language servers to Pulse last night' });
+mind.noteBarryContact({ channel: 'chat', text: 'I added real language servers to Pulse last night' });
 const callsBefore = brainCalls.length;
 result = await mind.tick();
 check('no pressure over threshold → no action and no model call', !result.acted && brainCalls.length === callsBefore);
@@ -285,13 +285,13 @@ for (let i = 0; i < 40 && !(result = await (clock += 10 * 60_000, mind.tick())).
 }
 check('missing Owner plus a good find → she shares it', result.action === 'reach_out' && result.result.delivered, JSON.stringify(result.result || result.drives));
 check('share goes to Discord (broker) and the Command Bridge', published.some(p => p.topic === 'soma_proactive' && p.payload.kind === 'curiosity_share') && broadcasts.some(b => b.payload.type === 'soma_proactive'));
-check('the share includes its source link', published.at(-1)?.payload.message.includes('https://example.org/octopus-taste'));
+check('the share keeps source evidence internally without pasting raw URLs in chat', !published.at(-1)?.payload.message.includes('https://') && published.at(-1)?.payload.evidence?.sources?.includes('https://example.org/octopus-taste'));
 check('social pressure is relieved after speaking', mind.state.drives.social === 0);
 
 // ── 9. Replies teach her ──────────────────────────────────────────────────
 const thresholdBefore = mind.state.owner.shareThreshold;
 clock += HOUR;
-mind.noteOwnerContact({ channel: 'discord', text: 'Whoa, that is wild, tell me more about the arms' });
+mind.noteBarryContact({ channel: 'discord', text: 'Whoa, that is wild, tell me more about the arms' });
 check('a reply counts and lowers her hesitation', mind.state.owner.replies === 1 && mind.state.owner.shareThreshold < thresholdBefore);
 
 mind.state.owner.sent.unshift({ at: clock - 25 * HOUR, kind: 'social_checkin', text: 'test', repliedAt: null, ignored: false });
@@ -317,7 +317,7 @@ check('every model call is labelled background curiosity', brainCalls.every(call
 // 12a. Domain Categorization
 check('categorizeDomain correctly identifies biology_nature', categorizeDomain('How do octopuses taste things with their arms?') === 'biology_nature');
 check('categorizeDomain correctly identifies systems_engineering', categorizeDomain('Does Express trust proxy let a client forge X-Forwarded-For?') === 'systems_engineering');
-check('categorizeDomain correctly identifies owner_projects', categorizeDomain('Owner is evaluating whether to start a shower glass installation business') === 'owner_projects');
+check('categorizeDomain correctly identifies barry_projects', categorizeDomain('Owner is evaluating whether to start a shower glass installation business') === 'barry_projects');
 check('categorizeDomain correctly identifies markets_economics', categorizeDomain('What causes liquidity crises and trend reversal in crypto trading markets?') === 'markets_economics');
 check('categorizeDomain correctly identifies epistemology_philosophy', categorizeDomain('Can consciousness exist without subjective qualia?') === 'epistemology_philosophy');
 check('categorizeDomain correctly identifies creative_narrative', categorizeDomain('Why do world mythologies share the ancient hero journey archetype?') === 'creative_narrative');

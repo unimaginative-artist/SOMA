@@ -40,6 +40,8 @@ export class MedicalDiscoveryScoreboard {
       runs: 0,
       positives: 0,
       negatives: 0,
+      researchDrafts: 0,
+      executionFailures: 0,
       literatureEvents: 0,
       paperReadyDrafts: 0,
       blockedClaims: 0,
@@ -51,11 +53,14 @@ export class MedicalDiscoveryScoreboard {
     area.runs += 1;
     if (event.outcome === 'positive') area.positives += 1;
     if (event.outcome === 'negative') area.negatives += 1;
+    if (event.outcome === 'research_draft') area.researchDrafts = (area.researchDrafts || 0) + 1;
+    if (event.outcome === 'execution_failed') area.executionFailures = (area.executionFailures || 0) + 1;
     if (event.outcome === 'literature_ingested') area.literatureEvents += 1;
     if (event.reviewState === 'paper_ready_draft' || event.readiness === 'paper_ready_draft') area.paperReadyDrafts += 1;
     if (event.citationIntegrity === 'blocked_claims_present') area.blockedClaims += 1;
 
-    const evidenceBoost = /plausible|literature|paper_ready|evidence/i.test(String(event.evidenceGrade || event.readiness || '')) ? 0.12 : 0;
+    const evidenceBoost = Number(event.sourceLedger?.sourceCount || 0) > 0
+      && /plausible|literature|paper_ready|evidence/i.test(String(event.evidenceGrade || event.readiness || '')) ? 0.12 : 0;
     const negativePenalty = event.outcome === 'negative' ? -0.14 : 0;
     const blockedPenalty = event.citationIntegrity === 'blocked_claims_present' ? -0.20 : 0;
     const qualityBoost = Number(event.manuscriptScore || 0) * 0.18;

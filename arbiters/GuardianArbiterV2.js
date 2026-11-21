@@ -8,7 +8,7 @@ import { createReadStream, createWriteStream } from 'fs';
 import { pipeline } from 'stream/promises';
 import { GuardianArbiter } from './GuardianArbiter.js';
 import Database from 'better-sqlite3';
-import { NodeVM } from 'vm2';
+import { inspectLegacyPatch } from '../core/LegacyPatchVerification.js';
 import os from 'os';
 import crypto from 'crypto';
 
@@ -40,27 +40,7 @@ class AntibodyClone {
     try {
       const code = await fs.readFile(this.patchedPath, 'utf8');
       
-      const vm = new NodeVM({
-        console: 'inherit',
-        sandbox: {},
-        require: {
-          external: true, // Allow external modules
-          builtin: ['*'],
-          root: process.cwd() // Allow loading project modules
-        },
-        wrapper: 'commonjs',
-        timeout: timeoutMs
-      });
-
-      // Try to load the module
-      const exported = vm.run(code, this.patchedPath);
-      
-      // Basic verification: Did it export something?
-      if (!exported) throw new Error('Module exported nothing');
-      if (exported.status === 'crashed') throw new Error(exported.error || 'Module reported crash');
-
-      console.log(`[Antibody ${this.id}] ✅ Verification SUCCESS`);
-      return { success: true };
+      return inspectLegacyPatch(code);
 
     } catch (err) {
       console.warn(`[Antibody ${this.id}] ❌ Verification FAILED: ${err.message}`);

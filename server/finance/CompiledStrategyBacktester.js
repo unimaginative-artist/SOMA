@@ -4,7 +4,9 @@ import crypto from 'crypto';
 import paperExecutionSimulator from './PaperExecutionSimulator.js';
 import { evaluateScalpingSignal } from './ScalpingSignal.js';
 import { barTimestampMs } from './TradingDataFreshness.js';
-import { regimeAllowed, TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
+import { isAlpacaSpotCrypto, regimeAllowed, TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
+import { regimeMatchesAllowed } from './RegimeTaxonomy.js';
+import { evaluationBinding } from './TradingEvaluationBinding.js';
 
 const ROOT = process.cwd();
 const CACHE_DIR = path.join(ROOT, 'data', 'trading', 'historical-cache');
@@ -102,9 +104,24 @@ function averageRangePct(bars, end, window) {
 }
 
 function classifyBacktestRegime(momentum, rangePct) {
-    if (rangePct >= 0.025) return 'VOLATILE';
+    if (rangePct >= 0.055 && momentum <= -0.015) return 'CRASH';
+    if (Math.abs(momentum) >= 0.006 && rangePct < 0.045) {
+        return momentum > 0 ? 'TRENDING_UP' : 'TRENDING_DOWN';
+    }
+    if (rangePct >= 0.028) return 'VOLATILE';
     if (Math.abs(momentum) < 0.003) return 'RANGING';
-    return momentum > 0 ? 'TRENDING_BULL' : 'TRENDING_BEAR';
+    return momentum > 0 ? 'TRENDING_UP' : 'TRENDING_DOWN';
+}
+
+function spotCryptoLongBlocked({ symbol, entryRegime, entry = {}, context = {} }) {
+    if (!isAlpacaSpotCrypto(symbol)) return false;
+    if (entryRegime === 'CRASH') return true;
+    if (entry.btcRegimeGate === true) {
+        const hasBenchmark = Number(context?.contextAssets || 0) > 0 && Number.isFinite(Number(context?.benchmarkMomentum));
+        const minBtcMomentum = finite(entry.minBtcMomentum, 0);
+        if (hasBenchmark && Number(context.benchmarkMomentum) < minBtcMomentum) return true;
+    }
+    return false;
 }
 
 function summarizeTrades(trades, initialCapital) {
@@ -195,6 +212,7 @@ export function evaluateCompiledStrategyDecision({ bars = [], candidate, positio
         ? finite(bars[signalIndex]?.volume, 0) / channel.averageVolume
         : 0;
     const rangePct = averageRangePct(bars, signalIndex, 12);
+    const entryRegime = classifyBacktestRegime(momentum, rangePct);
     const context = bars[signalIndex]?.context || {};
     const relativeMomentum = finite(context.relativeMomentum, 0);
     const marketMomentum = finite(context.marketMomentum, 0);
@@ -296,11 +314,21 @@ export function evaluateCompiledStrategyDecision({ bars = [], candidate, positio
         : ['cross_asset_momentum', 'market_breadth', 'carry_trend', 'microstructure_momentum', 'slow_trend'].includes(mode)
             ? false
                 : momentum < -minMomentum);
-    const action = longSignal ? 'BUY' : shortSignal ? 'SELL' : 'HOLD';
+    const btcBlocked = longSignal && spotCryptoLongBlocked({
+        symbol: candidate.symbol || candidate.compiledStrategy?.symbol,
+        entryRegime,
+        entry,
+        context
+    });
+    const action = (longSignal && !btcBlocked) ? 'BUY' : shortSignal ? 'SELL' : 'HOLD';
     return {
         action,
         confidence: action === 'HOLD' ? 0.95 : 0.95,
-        reason: action === 'HOLD' ? `No compiled ${mode} entry` : `Compiled ${mode} ${action.toLowerCase()} entry on completed bar`,
+        reason: btcBlocked
+            ? 'Blocked by spot crypto CRASH / BTC regime gate'
+            : action === 'HOLD'
+                ? `No compiled ${mode} entry`
+                : `Compiled ${mode} ${action.toLowerCase()} entry on completed bar`,
         recommendation: action,
         source: 'compiled_strategy',
         metadata
@@ -394,13 +422,24 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
 
         if (position) {
             const side = position.side === 'short' ? -1 : 1;
+            const barHigh = finite(bars[i]?.high, price);
+            const barLow = finite(bars[i]?.low, price);
+            const openPnlPct = side * (price - position.entryPrice) / position.entryPrice;
+            const worstIntrabarPnlPct = side === 1
+                ? (barLow - position.entryPrice) / position.entryPrice
+                : (position.entryPrice - barHigh) / position.entryPrice;
+            const bestIntrabarPnlPct = side === 1
+                ? (barHigh - position.entryPrice) / position.entryPrice
+                : (position.entryPrice - barLow) / position.entryPrice;
             position.favorableExtreme = side === 1
-                ? Math.max(position.favorableExtreme, price)
-                : Math.min(position.favorableExtreme, price);
-            const pnlPct = side * (price - position.entryPrice) / position.entryPrice;
+                ? Math.max(position.favorableExtreme, price, barHigh)
+                : Math.min(position.favorableExtreme, price, barLow);
+            const maxExcursionPct = side * (position.favorableExtreme - position.entryPrice) / position.entryPrice;
+            const trailingArmed = maxExcursionPct >= Math.max(trailingStopPct * 0.5, 0.006);
+            const closePrice = finite(bars[i]?.close, price);
             const trailPct = side === 1
-                ? (price - position.favorableExtreme) / position.favorableExtreme
-                : (position.favorableExtreme - price) / position.favorableExtreme;
+                ? (closePrice - position.favorableExtreme) / position.favorableExtreme
+                : (position.favorableExtreme - closePrice) / position.favorableExtreme;
             const signalExit = signalMode === 'scalping_confluence'
                 ? evaluateScalpingSignal(bars.slice(0, i), { entry, position }).action === 'SELL'
                 : ['mean_reversion', 'range_reversion'].includes(signalMode)
@@ -410,10 +449,12 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
                     : signalMode === 'breakout'
                         ? (side === 1 ? signalPrice < slow : signalPrice > slow)
                         : (side === 1 ? momentum < exitMomentum : momentum > -exitMomentum);
+            const stopHit = openPnlPct <= -stopLossPct || worstIntrabarPnlPct <= -stopLossPct;
+            const tpHit = !stopHit && (openPnlPct >= takeProfitPct || bestIntrabarPnlPct >= takeProfitPct);
             const exitReason =
-                pnlPct >= takeProfitPct ? 'take_profit' :
-                pnlPct <= -stopLossPct ? 'stop_loss' :
-                trailPct <= -trailingStopPct ? 'trailing_stop' :
+                stopHit ? 'stop_loss' :
+                tpHit ? 'take_profit' :
+                (trailingArmed && trailPct <= -trailingStopPct) ? 'trailing_stop' :
                 (candidate.ecosystemLane && barTimestampMs(bars[i]) > 0 && barTimestampMs({ timestamp: position.entryTime }) > 0
                     ? barTimestampMs(bars[i]) - barTimestampMs({ timestamp: position.entryTime }) >= maxPositionAgeMs
                     : i - position.entryIndex >= maxHoldBars) ? 'time_exit' :
@@ -421,14 +462,21 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
                 null;
 
             if (exitReason) {
+                const resolvedExitPrice = exitReason === 'stop_loss'
+                    ? (openPnlPct <= -stopLossPct ? price : (side === 1 ? position.entryPrice * (1 - stopLossPct) : position.entryPrice * (1 + stopLossPct)))
+                    : exitReason === 'take_profit'
+                        ? (openPnlPct >= takeProfitPct ? price : (side === 1 ? position.entryPrice * (1 + takeProfitPct) : position.entryPrice * (1 - takeProfitPct)))
+                        : exitReason === 'trailing_stop'
+                            ? closePrice
+                            : price;
                 // Exit pays the same per-side friction the paper engine charges
                 const exitCost = paperExecutionSimulator.estimateCostPct({
-                    referencePrice: price, qty: position.qty, bars: bars.slice(Math.max(0, i - 30), i)
+                    referencePrice: resolvedExitPrice, qty: position.qty, bars: bars.slice(Math.max(0, i - 30), i), symbol: candidate.symbol
                 });
-                const exitFee = position.qty * price * exitCost.perSidePct;
+                const exitFee = position.qty * resolvedExitPrice * exitCost.perSidePct;
                 const pnl = side === 1
-                    ? (position.qty * price - exitFee) - position.cost
-                    : position.qty * (position.entryPrice - price) - position.entryFee - exitFee;
+                    ? (position.qty * resolvedExitPrice - exitFee) - position.cost
+                    : position.qty * (position.entryPrice - resolvedExitPrice) - position.entryFee - exitFee;
                 cash += side === 1 ? position.cost + pnl : position.collateral + pnl;
                 trades.push({
                     side: position.side,
@@ -437,7 +485,7 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
                     entryTime: position.entryTime,
                     exitTime: bars[i].timestamp || null,
                     entryPrice: position.entryPrice,
-                    exitPrice: price,
+                    exitPrice: resolvedExitPrice,
                     pnl: Number(pnl.toFixed(4)),
                     pnlPct: Number(((pnl / Math.max(1e-9, position.collateral)) * 100).toFixed(3)),
                     netReturn: pnl / Math.max(1e-9, position.collateral),
@@ -512,7 +560,14 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
                 ? false
                 : momentum < -minMomentum);
         const side = longSignal ? 'long' : (shortSignal ? 'short' : null);
-        if (i >= firstTradeIndex && side && volatilityOk && regimeAllowed(entryRegime, allowedRegimes) && cash > 10) {
+        const btcBlocked = side === 'long' && spotCryptoLongBlocked({
+            symbol: candidate.symbol || candidate.compiledStrategy?.symbol,
+            entryRegime,
+            entry,
+            context
+        });
+        const regimeOk = regimeMatchesAllowed(entryRegime, allowedRegimes) || regimeAllowed(entryRegime, allowedRegimes);
+        if (i >= firstTradeIndex && side && !btcBlocked && volatilityOk && regimeOk && cash > 10) {
             const spend = Math.min(cash * maxPositionPct, maxTradeValue, cash);
             const recentBars = bars.slice(Math.max(0, i - 30), i);
             let entryPrice = price;
@@ -534,9 +589,9 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
                 });
                 if (!fill.accepted) { missedLimitFills++; continue; }
                 entryPrice = fill.filledPrice;
-                entryCost = paperExecutionSimulator.estimateCostPct({ referencePrice: entryPrice, qty: spend / entryPrice, bars: recentBars, liquidity: 'maker' });
+                entryCost = paperExecutionSimulator.estimateCostPct({ referencePrice: entryPrice, qty: spend / entryPrice, bars: recentBars, liquidity: 'maker', symbol: candidate.symbol });
             } else {
-                entryCost = paperExecutionSimulator.estimateCostPct({ referencePrice: price, qty: spend / price, bars: recentBars, liquidity: 'taker' });
+                entryCost = paperExecutionSimulator.estimateCostPct({ referencePrice: price, qty: spend / price, bars: recentBars, liquidity: 'taker', symbol: candidate.symbol });
             }
             const qty = spend / (entryPrice * (1 + entryCost.perSidePct));
             const entryNotional = qty * entryPrice;
@@ -561,7 +616,7 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
     if (position) {
         const price = finite(bars[bars.length - 1]?.close, position.entryPrice);
         const exitCost = paperExecutionSimulator.estimateCostPct({
-            referencePrice: price, qty: position.qty, bars: bars.slice(-30)
+            referencePrice: price, qty: position.qty, bars: bars.slice(-30), symbol: candidate.symbol
         });
         const side = position.side === 'short' ? -1 : 1;
         const exitFee = position.qty * price * exitCost.perSidePct;
@@ -598,13 +653,15 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
         referencePrice: typicalPrice,
         qty: typicalPrice > 0 ? typicalSpend / typicalPrice : 0,
         bars: bars.slice(-60),
-        liquidity: executionStyle === 'maker_limit' ? 'maker' : 'taker'
+        liquidity: executionStyle === 'maker_limit' ? 'maker' : 'taker',
+        symbol: candidate.symbol
     });
     const exitFriction = paperExecutionSimulator.estimateCostPct({
         referencePrice: typicalPrice,
         qty: typicalPrice > 0 ? typicalSpend / typicalPrice : 0,
         bars: bars.slice(-60),
-        liquidity: 'taker'
+        liquidity: 'taker',
+        symbol: candidate.symbol
     });
     const roundTripCostPct = entryFriction.perSidePct + exitFriction.perSidePct;
     const frictionCheck = {
@@ -689,11 +746,24 @@ export class CompiledStrategyBacktester {
                 continue;
             }
             // 70/30 walk-forward split: verdict requires the strategy to also make
-            // money on data it never saw. Holdout keeps 40 warmup bars for the SMA
-            // windows; trades landing in the overlap are a small, acceptable bleed.
+            // money on data it never saw, using indicator-aware warmup bars before the split.
             const split = Math.floor(loaded.bars.length * 0.7);
+            const candEntry = candidate.compiledStrategy?.dsl?.entry || {};
+            const slowWin = Math.max(7, Math.round(finite(candEntry.slowWindow, 34)));
+            const brkWin = Math.max(6, Math.round(finite(candEntry.breakoutWindow, 24)));
+            const rsiPer = Math.max(4, Math.round(finite(candEntry.rsiPeriod, 14)));
+            const maxIndicatorWarmup = Math.max(40, slowWin + 10, brkWin + 10, rsiPer + 10);
+            const holdoutStart = Math.max(0, split - maxIndicatorWarmup);
             const backtest = backtestBars({ bars: loaded.bars.slice(0, split), candidate, initialCapital: this.initialCapital });
-            const holdout = backtestBars({ bars: loaded.bars.slice(Math.max(0, split - 40)), candidate, initialCapital: this.initialCapital });
+            const holdout = backtestBars({
+                bars: loaded.bars.slice(holdoutStart),
+                candidate,
+                initialCapital: this.initialCapital,
+                tradeStartIndex: split - holdoutStart
+            });
+            const runId = crypto.randomUUID();
+            const datasetId = path.relative(ROOT, loaded.file).replace(/\\/g, '/');
+            const bind = bars => evaluationBinding({ candidate, bars, timeframe: loaded.timeframe, datasetId, runId });
             const frictionPassed = backtest.frictionCheck?.passed !== false;
             const inSampleSupported = backtest.trades >= 5
                 && backtest.totalPnl > 0
@@ -709,8 +779,10 @@ export class CompiledStrategyBacktester {
                 bars: loaded.bars.length,
                 historicalFile: path.relative(ROOT, loaded.file).replace(/\\/g, '/'),
                 simulation: candidate.simulation,
-                backtest,
+                backtest: { ...backtest, binding: bind(loaded.bars.slice(0, split)), scope: 'development' },
                 holdout: {
+                    binding: bind(loaded.bars.slice(holdoutStart)),
+                    scope: 'historical_overlap_diagnostic_not_promotion_evidence',
                     trades: holdout.trades,
                     totalPnl: holdout.totalPnl,
                     winRate: holdout.winRate,

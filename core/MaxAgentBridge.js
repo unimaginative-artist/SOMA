@@ -43,7 +43,9 @@ function loadMaxApiKey(maxPath) {
 
 export class MaxAgentBridge {
     constructor(config = {}) {
-        this.maxUrl  = config.maxUrl  || process.env.MAX_URL  || DEFAULT_MAX_URL;
+        this.maxUrl      = config.maxUrl      || process.env.MAX_URL          || DEFAULT_MAX_URL;
+        this.fallbackUrl = config.fallbackUrl || process.env.MAX_FALLBACK_URL || DEFAULT_MAX_URL;
+        this._activeUrl  = null;
         this.timeout = config.timeout || DEFAULT_TIMEOUT;
         this.maxPath = config.maxPath || resolveDefaultMaxPath();
         this.apiKey  = config.apiKey  || loadMaxApiKey(this.maxPath);
@@ -58,18 +60,38 @@ export class MaxAgentBridge {
     // ─── Health check ──────────────────────────────────────────────────────
 
     async isAvailable() {
+        const primary = this.maxUrl || DEFAULT_MAX_URL;
         try {
-            const res = await this._fetch('GET', '/health');
-            this._lastHealth = res || null;
-            this._available = res?.ok === true
-                || res?.ready === true
-                || res?.status === 'healthy'
-                || res?.success === true;
+            const { response, payload } = await this._fetchDirect(primary, 'GET', '/health', null, 5000);
+            const healthy = response.ok && (payload?.ok === true || payload?.ready === true || payload?.status === 'healthy' || payload?.success === true);
+            if (healthy) {
+                this._lastHealth = payload;
+                this._available = true;
+                this._activeUrl = primary;
+                return true;
+            }
         } catch (error) {
             this._lastHealth = { error: error.message };
-            this._available = false;
         }
-        return this._available;
+
+        if (this.fallbackUrl && this.fallbackUrl !== primary) {
+            try {
+                const { response, payload } = await this._fetchDirect(this.fallbackUrl, 'GET', '/health', null, 5000);
+                const healthy = response.ok && (payload?.ok === true || payload?.ready === true || payload?.status === 'healthy' || payload?.success === true);
+                if (healthy) {
+                    this._lastHealth = payload;
+                    this._available = true;
+                    this._activeUrl = this.fallbackUrl;
+                    this.logger.warn?.(`[MaxAgentBridge] ⚠️ Primary MAX unreachable; pivoted to fallback: ${this.fallbackUrl}`);
+                    return true;
+                }
+            } catch (err) {
+                this._lastHealth = { error: err.message };
+            }
+        }
+
+        this._available = false;
+        return false;
     }
 
     getLastHealth() {
@@ -241,12 +263,13 @@ export class MaxAgentBridge {
             readOnly: opts.readOnly === true,
             repairContract: opts.repairContract || null,
         });
-        if (!res?.accepted || !res?.id) throw new Error('MAX did not return a durable requested-job acceptance');
+        const accepted = res?.accepted === true || Boolean(res?.id);
+        if (!accepted || !res?.id) throw new Error('MAX did not return a durable requested-job acceptance');
         if (['failed', 'cancelled'].includes(res.status)) throw Object.assign(new Error(`MAX request ${res.id} is already ${res.status}; inspect its receipt before retrying`), { goalId: res.id, code: 'REQUEST_TERMINAL' });
         if (res?.id) {
             this.logger.log?.(`[MaxAgentBridge] 🎯 Goal injected into MAX: "${title}" → ${res.id}`);
         }
-        return res;
+        return { accepted: true, ...res };
     }
 
     // ─── Chat dispatch ─────────────────────────────────────────────────────
@@ -375,12 +398,10 @@ export class MaxAgentBridge {
         return this._fetch(method, path, body);
     }
 
-    async _fetch(method, requestPath, body = null, timeoutMs = this.timeout) {
-        const started = Date.now();
-        const base = String(this.maxUrl || DEFAULT_MAX_URL).replace(/\/$/, '');
+    async _fetchDirect(baseUrl, method, requestPath, body = null, timeoutMs = this.timeout) {
+        const base = String(baseUrl || DEFAULT_MAX_URL).replace(/\/$/, '');
         const target = `${base}${requestPath.startsWith('/') ? requestPath : `/${requestPath}`}`;
         const headers = body ? { 'Content-Type': 'application/json' } : {};
-        const authAttached = Boolean(this.apiKey && requestPath !== '/health');
         if (this.apiKey && requestPath !== '/health') {
             headers.Authorization = `Bearer ${this.apiKey}`;
         }
@@ -390,20 +411,29 @@ export class MaxAgentBridge {
             signal: AbortSignal.timeout(timeoutMs),
             ...(body ? { body: JSON.stringify(body) } : {}),
         };
+        const response = await fetch(target, options);
+        const text = await response.text();
+        let payload = null;
+        if (text) {
+            try { payload = JSON.parse(text); }
+            catch { payload = { raw: text }; }
+        }
+        return { response, payload, target };
+    }
+
+    async _fetch(method, requestPath, body = null, timeoutMs = this.timeout) {
+        const started = Date.now();
+        const activeUrl = this._activeUrl || this.maxUrl || DEFAULT_MAX_URL;
+        const authAttached = Boolean(this.apiKey && requestPath !== '/health');
         try {
-            const response = await fetch(target, options);
-            const text = await response.text();
-            let payload = null;
-            if (text) {
-                try { payload = JSON.parse(text); }
-                catch { payload = { raw: text }; }
-            }
+            const { response, payload } = await this._fetchDirect(activeUrl, method, requestPath, body, timeoutMs);
             await this._recordBridgeEvent({
                 method,
                 path: requestPath,
                 status: response.status,
                 ok: response.ok,
                 authAttached,
+                activeUrl,
                 durationMs: Date.now() - started,
                 response: requestPath === '/health' ? payload : summarizePayload(payload)
             });
@@ -412,11 +442,37 @@ export class MaxAgentBridge {
             }
             return payload || { ok: true };
         } catch (error) {
+            // Automatic failover if primary failed and fallback exists
+            const fallback = this.fallbackUrl || DEFAULT_MAX_URL;
+            if (fallback && String(fallback).replace(/\/$/, '') !== String(activeUrl).replace(/\/$/, '')) {
+                try {
+                    this.logger.warn?.(`[MaxAgentBridge] ⚠️ Request to ${activeUrl} failed (${error.message}); attempting fallback ${fallback}`);
+                    const { response, payload } = await this._fetchDirect(fallback, method, requestPath, body, timeoutMs);
+                    if (response.ok) {
+                        this._activeUrl = fallback;
+                        await this._recordBridgeEvent({
+                            method,
+                            path: requestPath,
+                            status: response.status,
+                            ok: true,
+                            authAttached,
+                            failover: true,
+                            activeUrl: fallback,
+                            durationMs: Date.now() - started,
+                            response: requestPath === '/health' ? payload : summarizePayload(payload)
+                        });
+                        return payload || { ok: true };
+                    }
+                } catch {
+                    // fall through to primary error reporting
+                }
+            }
             await this._recordBridgeEvent({
                 method,
                 path: requestPath,
                 ok: false,
                 authAttached,
+                activeUrl,
                 durationMs: Date.now() - started,
                 error: error.message
             });
@@ -488,3 +544,31 @@ function summarizePayload(payload) {
 
 // Singleton — import and use directly
 export default new MaxAgentBridge();
+
+// A healthy MAX may predate the bounded repair protocol. Keep repair traffic
+// on one verified endpoint so a later poll cannot fetch a local job from a
+// different healthy MAX instance.
+export async function selectBoundedRepairBridge(bridge) {
+    if (!bridge?.ensureAvailable) throw new Error('MAX bridge unavailable');
+    const primary = await bridge.ensureAvailable({ startIfOffline: false });
+    if (primary.available && primary.health?.boundedRepairProtocol === 1) return bridge;
+    const fallbackUrl = bridge.fallbackUrl;
+    const activeUrl = bridge._activeUrl || bridge.maxUrl;
+    if (fallbackUrl && String(fallbackUrl).replace(/\/$/, '') !== String(activeUrl || '').replace(/\/$/, '')) {
+        const fallback = new MaxAgentBridge({ maxUrl: fallbackUrl, fallbackUrl,
+            maxPath: bridge.maxPath, apiKey: bridge.apiKey, logger: bridge.logger, ledgerPath: bridge.ledgerPath });
+        const availability = await fallback.ensureAvailable({ startIfOffline: false });
+        if (availability.available && availability.health?.boundedRepairProtocol === 1) return fallback;
+    }
+    throw new Error('MAX bounded repair protocol unavailable');
+}
+
+export async function refreshClusterWorkerIfNeeded(bridge, proposalRoute = 'local') {
+    if (proposalRoute !== 'cluster' || typeof bridge?.controlCluster !== 'function') return false;
+    try {
+        await bridge.controlCluster('refresh');
+        return true;
+    } catch {
+        return false;
+    }
+}

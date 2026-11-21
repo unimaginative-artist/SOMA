@@ -420,7 +420,7 @@ ${observations.length ? `PREVIOUS ACTIONS AND OBSERVATIONS:\n${historyText}\n\nI
           const query = String(args.query || '');
           const norm = normalizeWorkspacePath(args.directory || '');
           const searchDir = resolveWithinRoot(STACK_ROOT, norm, 'search_code', { allowRoot: true });
-          const { stdout } = await execAsync(`git grep -n -i "${query.replace(/"/g, '\\"')}"`, { cwd: searchDir, timeout: 20000 }).catch(e => ({ stdout: e.stdout || 'No matches found' }));
+          const { stdout } = await execAsync(`git grep -n -i "${query.replace(/"/g, '\\"')}"`, { cwd: searchDir, timeout: 20000, windowsHide: true }).catch(e => ({ stdout: e.stdout || 'No matches found' }));
           return { success: true, output: stdout.slice(0, 3000) || 'No matches found' };
         }
 

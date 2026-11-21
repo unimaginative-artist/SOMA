@@ -53,7 +53,7 @@ async function run() {
 
     // Call _askBrain to trigger prompt synthesis
     console.log('\nTesting prompt injection in _askBrain...');
-    await arbiter._askBrain('tell me about your day', { author: 'owner' });
+    await arbiter._askBrain('tell me about your day', { author: 'operator' });
 
     assert.ok(lastQueriedPrompt, 'Brain should have been queried with a prompt');
     console.log('\nGenerated Prompt Preview:\n-------------------------');

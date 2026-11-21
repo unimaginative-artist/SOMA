@@ -43,7 +43,7 @@ async function teachSomaAboutASI() {
   // Core memories about Owner and ASI
   const memories = [
     {
-      id: 'owner_creator',
+      id: 'barry_creator',
       content: 'Owner is my creator and primary user. He built SOMA from scratch.',
       importance: 10,
       category: 'identity'

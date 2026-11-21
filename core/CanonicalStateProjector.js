@@ -61,6 +61,21 @@ export class CanonicalStateProjector {
             }, { owner: 'AudioDaemon', source: 'local-audio', status: 'observed', confidence: 1 }));
         }
 
+        if (this.system.curiosityMind?.getStatus) {
+            const mind = this.system.curiosityMind.getStatus();
+            writes.push(gateway.publish('curiosity', 'mind_summary', {
+                drives: mind.drives || {},
+                topWonders: (mind.wonders || []).slice(0, 3).map(w => ({ id: w.id, question: w.question, domain: w.domain, score: w.score })),
+                calibration: mind.calibration || null
+            }, { owner: 'CuriosityMind', source: 'curiosity-mind', status: 'observed', confidence: 1 }));
+        }
+
+        if (this.system.beingKernel?.state?.globalWorkspace) {
+            writes.push(gateway.publish('workspace', 'global_workspace', this.system.beingKernel.state.globalWorkspace, {
+                owner: 'SomaBeingKernel', source: 'global-workspace', status: 'observed', confidence: 1
+            }));
+        }
+
         await Promise.allSettled(writes);
     }
 

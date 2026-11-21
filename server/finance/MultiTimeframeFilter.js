@@ -18,10 +18,10 @@
  */
 
 import marketDataService from './marketDataService.js';
+import { calculateRSI } from './TechnicalIndicators.js';
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const TIMEFRAMES   = ['1Hour', '15Min'];
-const BARS_NEEDED  = 30;
+const BARS_NEEDED  = 35;
 
 class MultiTimeframeFilter {
     constructor() {
@@ -31,9 +31,9 @@ class MultiTimeframeFilter {
     /**
      * Confirm a trade signal across multiple timeframes.
      *
-     * @param {string} symbol   - e.g. 'BTC', 'SPY'
+     * @param {string} symbol   - e.g. 'BTC-USD', 'SPY'
      * @param {string} action   - 'BUY' | 'SELL'
-     * @param {string} baseTimeframe - the trading timeframe, e.g. '1H'
+     * @param {string} baseTimeframe - the trading timeframe, e.g. '5Min', '1H', '4H'
      * @returns {Promise<{confirmed: boolean, votes: object, reason: string}>}
      */
     async confirmSignal(symbol, action, baseTimeframe = '5Min') {
@@ -41,32 +41,43 @@ class MultiTimeframeFilter {
         if (direction === 0) return { confirmed: false, votes: {}, reason: 'neutral signal' };
 
         const votes = {};
-        let aligned = 0, total = 0;
+        let strictAligned = 0;
+        let opposed = 0;
+        let dataErrors = 0;
 
-        // Dynamically scale timeframes to check based on the active trading timeframe
+        // Dynamically scale higher timeframes based on the active trading timeframe
+        const tfNorm = String(baseTimeframe || '5Min').trim();
         let timeframesToCheck = ['1H', '15Min'];
-        if (baseTimeframe === '1H' || baseTimeframe === '1Hour') {
-            timeframesToCheck = ['1D']; // Align 1H charts with the Daily trend
-        } else if (baseTimeframe === '15Min') {
-            timeframesToCheck = ['1D', '1H'];
+        if (/^1m(in)?$/i.test(tfNorm)) {
+            timeframesToCheck = ['15Min', '5Min'];
+        } else if (/^5m(in)?$/i.test(tfNorm)) {
+            timeframesToCheck = ['1H', '15Min'];
+        } else if (/^15m(in)?$/i.test(tfNorm)) {
+            timeframesToCheck = ['4H', '1H'];
+        } else if (/^1h(our)?$/i.test(tfNorm)) {
+            timeframesToCheck = ['1D', '4H'];
+        } else if (/^4h(our)?$/i.test(tfNorm)) {
+            timeframesToCheck = ['1D'];
+        } else if (/^1d(ay)?$/i.test(tfNorm)) {
+            timeframesToCheck = ['1D'];
         }
 
         for (const tf of timeframesToCheck) {
             try {
                 const vote = await this._getVote(symbol, tf);
                 votes[tf] = vote;
-                total++;
-                if (vote === direction || vote === 0) aligned++;
+                if (vote === direction) strictAligned++;
+                else if (vote === -direction) opposed++;
             } catch {
-                votes[tf] = 0; // treat failure as neutral — don't block trading on data error
-                total++;
-                aligned++;
+                votes[tf] = 0;
+                dataErrors++;
             }
         }
 
-        const confirmed = aligned === total;
+        // Confirmed if zero higher-TF opposition AND at least 1 aligned TF (or graceful pass if provider offline)
+        const confirmed = opposed === 0 && (strictAligned >= 1 || dataErrors === timeframesToCheck.length);
         const reason = confirmed
-            ? `All timeframes aligned for ${action}`
+            ? `Higher timeframes aligned for ${action} (${JSON.stringify(votes)})`
             : `Timeframe conflict: ${JSON.stringify(votes)} vs ${action}`;
 
         if (!confirmed) {
@@ -81,41 +92,30 @@ class MultiTimeframeFilter {
         const cached = this._cache.get(key);
         if (cached && Date.now() - cached.ts < CACHE_TTL_MS) return cached.vote;
 
-        const bars = await marketDataService.getBars(symbol, timeframe, BARS_NEEDED);
-        if (!bars || bars.length < 10) return 0; // insufficient data → neutral
+        const bars = typeof marketDataService.getDecisionBars === 'function'
+            ? await marketDataService.getDecisionBars(symbol, timeframe, BARS_NEEDED).catch(() => marketDataService.getBars(symbol, timeframe, BARS_NEEDED))
+            : await marketDataService.getBars(symbol, timeframe, BARS_NEEDED);
+        if (!bars || bars.length < 15) return 0; // insufficient data → neutral
 
-        const closes = bars.map(b => b.close || b.c).filter(Boolean);
-        if (closes.length < 10) return 0;
+        const closes = bars.map(b => b.close || b.c).filter(Number.isFinite);
+        if (closes.length < 15) return 0;
 
         const latest = closes[closes.length - 1];
         const sma20  = closes.slice(-Math.min(20, closes.length)).reduce((s, v) => s + v, 0) / Math.min(20, closes.length);
-        const rsi    = this._rsi(closes, 14);
+        const rsi    = calculateRSI(closes, 14);
 
-        // Trend vote: +1 if price above SMA, -1 below
+        // Trend vote: +1 if price above SMA20, -1 below
         const trendVote = latest > sma20 ? 1 : latest < sma20 ? -1 : 0;
-        // RSI vote
-        const rsiVote   = rsi > 55 ? 1 : rsi < 45 ? -1 : 0;
+        // Wilder RSI bias vote
+        const rsiVote   = rsi > 53 ? 1 : rsi < 47 ? -1 : 0;
 
-        // Combined: require agreement, else neutral
         let vote = 0;
         if (trendVote === rsiVote) vote = trendVote;
         else if (trendVote !== 0 && rsiVote === 0) vote = trendVote;
         else if (rsiVote !== 0 && trendVote === 0) vote = rsiVote;
-        // conflicting → 0
 
         this._cache.set(key, { vote, ts: Date.now() });
         return vote;
-    }
-
-    _rsi(closes, n = 14) {
-        if (closes.length < n + 1) return 50;
-        const changes = closes.slice(-(n + 1)).map((v, i, a) => i === 0 ? 0 : v - a[i - 1]).slice(1);
-        const avg = (arr) => arr.reduce((s, v) => s + v, 0) / (arr.length || 1);
-        const gains  = changes.filter(c => c > 0);
-        const losses = changes.filter(c => c < 0).map(Math.abs);
-        const avgG   = avg(gains);
-        const avgL   = avg(losses);
-        return avgL === 0 ? 100 : 100 - (100 / (1 + avgG / avgL));
     }
 
     /** Clear the cache (useful for testing) */
