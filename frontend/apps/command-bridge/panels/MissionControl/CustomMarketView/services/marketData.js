@@ -27,41 +27,30 @@ const BINANCE_INTERVALS = {
 };
 
 const generateSimTick = (lastPoint = undefined) => {
-    const noise = (Math.random() - 0.5) * VOLATILITY_BASE;
-    const regimeShift = (Math.random() - 0.5) * 0.1;
-    simMomentum = (simMomentum * MOMENTUM_FACTOR) + noise + regimeShift;
-    const open = lastPoint ? lastPoint.close : simPrice;
-    simPrice = open + simMomentum;
-    const volatility = Math.abs(simMomentum) + Math.random() * 2;
-    const volume = Math.floor(Math.abs(simMomentum) * 1000 + Math.random() * 500);
+    const open = Number(lastPoint?.close ?? simPrice) || 0;
+    simMomentum = 0;
+    simPrice = open;
 
     return {
         time: Date.now(),
         open,
-        high: Math.max(open, simPrice) + Math.random() * volatility,
-        low: Math.min(open, simPrice) - Math.random() * volatility,
-        close: simPrice,
-        volume,
-        momentum: simMomentum,
-        isSimulation: true // Always flag simulation data
+        high: open,
+        low: open,
+        close: open,
+        volume: 0,
+        momentum: 0,
+        isSimulation: true
     };
 };
 
-// Re-export for CustomMarketView fallback analysis engine
+// Re-export preserved for caller compatibility; returns flat diagnostic bar without random noise
 export const generateNextTick = generateSimTick;
 
-export const generateHistory = (count, startPrice = 1000) => {
+export const generateHistory = (_count = 0, startPrice = 1000) => {
     simPrice = startPrice;
     simMomentum = 0;
-    const history = [];
-    let lastPoint = undefined;
-    for (let i = 0; i < count; i++) {
-        const point = generateSimTick(lastPoint);
-        point.time = Date.now() - (count - i) * 1000;
-        history.push(point);
-        lastPoint = point;
-    }
-    return history;
+    // Never invent synthetic random-walk OHLCV history when real market sources are offline
+    return [];
 };
 
 const normalizeBars = (bars = [], isSimulation = false) => bars
@@ -152,22 +141,9 @@ export const getHistoricalData = async (symbol, options = {}) => {
         // Expected to CORS-fail from browser — backend proxy is the primary path
     }
 
-    // Strategy 3: Simulation fallback (clearly labeled)
-    console.warn(`[MarketData] All real sources failed for ${symbol} — using SIMULATION data`);
-    const startPrice = APPROX_PRICES[binanceSymbol] || 1000;
-    simPrice = startPrice;
-    simMomentum = 0;
-    const history = [];
-    let lastPoint = undefined;
-    const intervalMs = TIMEFRAME_MS[timeframe] || TIMEFRAME_MS['1Min'];
-    for (let i = 0; i < limit; i++) {
-        const point = generateSimTick(lastPoint);
-        point.time = Date.now() - (limit - i) * intervalMs;
-        point.timestamp = point.time;
-        history.push(point);
-        lastPoint = point;
-    }
-    return normalizeBars(history, true);
+    // Strategy 3: Do not fabricate random-walk OHLCV bars when all real sources fail
+    console.warn(`[MarketData] All real market sources unavailable for ${symbol} — returning empty bar set`);
+    return [];
 };
 
 /**
@@ -248,29 +224,35 @@ export class MarketStream {
     _fallbackToPolling() {
         if (this.intervalId) return; // Already polling
 
-        let backendFailed = false;
+        let consecutiveFailures = 0;
         this.intervalId = setInterval(async () => {
-            if (!backendFailed) {
-                try {
-                    const res = await fetch(`/api/market/bars/${encodeURIComponent(this.symbol)}?timeframe=${encodeURIComponent(this.timeframe)}&limit=2`);
-                    if (res.ok) {
-                        const data = await res.json();
-                        if (data.success && data.bars?.length > 0) {
-                            const latest = data.bars[data.bars.length - 1];
-                            this.onTick({ ...latest, isSimulation: false });
-                            return;
-                        }
+            try {
+                const res = await fetch(`/api/market/bars/${encodeURIComponent(this.symbol)}?timeframe=${encodeURIComponent(this.timeframe)}&limit=2`);
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.success && data.bars?.length > 0) {
+                        consecutiveFailures = 0;
+                        const latest = data.bars[data.bars.length - 1];
+                        this.onTick({
+                            ...latest,
+                            open: Number(latest.open),
+                            high: Number(latest.high),
+                            low: Number(latest.low),
+                            close: Number(latest.close),
+                            volume: Number(latest.volume || 0),
+                            isSimulation: false
+                        });
+                        return;
                     }
-                    backendFailed = true;
-                } catch (e) {
-                    backendFailed = true;
-                    console.warn(`[MarketStream] Backend polling failed — using simulation`);
+                }
+                consecutiveFailures += 1;
+            } catch (e) {
+                consecutiveFailures += 1;
+                if (consecutiveFailures <= 2) {
+                    console.warn(`[MarketStream] Backend polling unavailable for ${this.symbol} (attempt ${consecutiveFailures})`);
                 }
             }
-
-            // Strategy 3: Simulation fallback
-            this.onTick(generateSimTick());
-        }, 2000);
+        }, 4000);
     }
 
     close() {

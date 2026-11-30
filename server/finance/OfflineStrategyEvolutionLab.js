@@ -21,7 +21,6 @@ import carryPipeline from './TradingCarryPipeline.js';
 const ROOT = process.cwd();
 const DEFAULT_REPORT_PATH = path.join(ROOT, 'data', 'market-lab', 'offline-evolution-latest.json');
 const DEFAULT_EQUITY_REPORT_PATH = path.join(ROOT, 'data', 'market-lab', 'offline-evolution-equities-latest.json');
-const EXPERIMENT_LEDGER_PATH = path.join(ROOT, 'data', 'market-lab', 'evolution-experiments.jsonl');
 const REGIME_FILTERS = Object.freeze([['ALL'], ['TRENDING'], ['NON_RANGING'], ['VOLATILE'], ['RANGING']]);
 const RESEARCH_TIMEFRAMES = Object.freeze(['4H', '1D', '1H']);
 const RESEARCH_SYMBOLS = Object.freeze(['BTC-USD', 'ETH-USD', 'SOL-USD', 'LTC-USD', 'LINK-USD', 'AVAX-USD']);
@@ -906,7 +905,8 @@ export class OfflineStrategyEvolutionLab {
             || (isEquityTrack && this.reportPath === DEFAULT_REPORT_PATH ? DEFAULT_EQUITY_REPORT_PATH : this.reportPath);
         await fs.mkdir(path.dirname(targetReportPath), { recursive: true });
         await fs.writeFile(targetReportPath, JSON.stringify(report, null, 2), 'utf8');
-        await fs.appendFile(EXPERIMENT_LEDGER_PATH, `${JSON.stringify({
+        const ledgerPath = path.join(path.dirname(targetReportPath), 'evolution-experiments.jsonl');
+        await fs.appendFile(ledgerPath, `${JSON.stringify({
             experimentId: `evolution-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
             generatedAt: report.generatedAt,
             seed,

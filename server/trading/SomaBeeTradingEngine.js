@@ -337,14 +337,23 @@ export class SomaBeeTradingEngine {
                 }
             }
 
-            // Entry conditions
-            if (rsi < (tuning.rsiOversold ?? 30) || pctB < 0.1) {
-                const conv = (rsi < (tuning.rsiOversold ?? 30) - 5 || pctB < 0.05) ? 3 : 2;
-                return { choice: 'LONG', conviction: conv, confidence: 0.82, isFallback: true };
-            }
-            if (rsi > (tuning.rsiOverbought ?? 70) || pctB > 0.9) {
-                const conv = (rsi > (tuning.rsiOverbought ?? 70) + 5 || pctB > 0.95) ? 3 : 2;
-                return { choice: 'SHORT', conviction: conv, confidence: 0.82, isFallback: true };
+            // Entry conditions (supports band_breakout regime or classic mean-reversion)
+            if (tuning.mode === 'band_breakout') {
+                if (rsi > (tuning.rsiOverbought ?? 75) && pctB > 0.9) {
+                    return { choice: 'LONG', conviction: 3, confidence: 0.84, isFallback: true };
+                }
+                if (rsi < (tuning.rsiOversold ?? 25) && pctB < 0.1) {
+                    return { choice: 'SHORT', conviction: 3, confidence: 0.84, isFallback: true };
+                }
+            } else {
+                if (rsi < (tuning.rsiOversold ?? 30) || pctB < 0.1) {
+                    const conv = (rsi < (tuning.rsiOversold ?? 30) - 5 || pctB < 0.05) ? 3 : 2;
+                    return { choice: 'LONG', conviction: conv, confidence: 0.82, isFallback: true };
+                }
+                if (rsi > (tuning.rsiOverbought ?? 70) || pctB > 0.9) {
+                    const conv = (rsi > (tuning.rsiOverbought ?? 70) + 5 || pctB > 0.95) ? 3 : 2;
+                    return { choice: 'SHORT', conviction: conv, confidence: 0.82, isFallback: true };
+                }
             }
             return { choice: isHolding ? 'HOLD' : 'HOLD', conviction: 0, confidence: 0.50, isFallback: true };
         }
@@ -353,6 +362,7 @@ export class SomaBeeTradingEngine {
             const ret24h = marketState.trend_return_pct ?? marketState.return_24h_pct ?? 0;
             const ret1h = marketState.return_1h_pct || 0;
             const fundingRate = marketState.funding?.rate_pct || 0;
+            const threshPct = Number.isFinite(tuning.trendThreshold) ? tuning.trendThreshold * 100 : 2.0;
 
             if (isHolding) {
                 if (holdingSide === 'LONG' && ret1h < -1.5) {
@@ -364,12 +374,12 @@ export class SomaBeeTradingEngine {
             }
 
             // Trend following entries
-            if (ret24h >= 2.0 && ret1h >= 0.1 && fundingRate > -0.05) {
-                const conv = (ret24h >= 4.0 && ret1h >= 0.5) ? 3 : 2;
+            if (ret24h >= threshPct && ret1h >= 0.1 && fundingRate > -0.05) {
+                const conv = (ret24h >= threshPct * 2 && ret1h >= 0.5) ? 3 : 2;
                 return { choice: 'LONG', conviction: conv, confidence: 0.80, isFallback: true };
             }
-            if (ret24h <= -2.0 && ret1h <= -0.1 && fundingRate < 0.05) {
-                const conv = (ret24h <= -4.0 && ret1h <= -0.5) ? 3 : 2;
+            if (ret24h <= -threshPct && ret1h <= -0.1 && fundingRate < 0.05) {
+                const conv = (ret24h <= -threshPct * 2 && ret1h <= -0.5) ? 3 : 2;
                 return { choice: 'SHORT', conviction: conv, confidence: 0.80, isFallback: true };
             }
             return { choice: isHolding ? 'HOLD' : 'HOLD', conviction: 0, confidence: 0.50, isFallback: true };

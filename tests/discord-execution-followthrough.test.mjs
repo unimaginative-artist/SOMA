@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { DiscordArbiter } from '../arbiters/DiscordArbiter.js';
 import { extractDiscordPaths, resolveDiscordWorkspaceFile, preflightDiscordEngineering } from '../server/discord/DiscordWorkspaceFiles.js';
-import { isDiscordSourceInspection } from '../server/discord/DiscordTurnPolicy.js';
+import { discordLocalFilename, isDiscordSourceInspection } from '../server/discord/DiscordTurnPolicy.js';
 import { inspectDiscordSource } from '../server/discord/DiscordSourceInspection.js';
 import { evaluateDiscordReply } from '../server/discord/DiscordReplyQuality.js';
 import { sourceReadReceipt } from '../core/ConversationEvidence.js';
@@ -20,6 +20,16 @@ function harness() {
 }
 
 const inspectionJobStore = { createJob: record => record, updateJob: (_id, update) => update };
+
+test('remote URL filenames cannot select a workspace file or resume a previous local inspection', () => {
+    const url = 'https://example.org/library/last_question.html';
+    for (const remote of [url, '<'+url+'>', '[last_question.html]('+url+')']) {
+        assert.equal(isDiscordSourceInspection('Read it here: '+remote, true), false);
+        assert.equal(discordLocalFilename(remote), undefined);
+        assert.equal(discordLocalFilename(remote+' is the reference. Inspect renderer.js locally.'), 'renderer.js');
+    }
+    assert.equal(isDiscordSourceInspection('Inspect last_question.html in my workspace'), true);
+});
 
 test('Discord simple inspection uses an isolated read-only host while the main executor is busy', async () => {
     const { arbiter, msg } = harness();

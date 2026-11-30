@@ -52,30 +52,30 @@ test('Closed-Loop 1: RequestBoundary allows Machine B headless LAN socket and X-
 
     // Headless Machine B LAN daemon (no Origin header) in desktop mode -> allowed
     assert.equal(
-        authorizeOperatorSocket({ headers: { host: '192.0.2.50:3001' }, socket: { remoteAddress: '::ffff:192.0.2.250' } }, desktop),
+        authorizeOperatorSocket({ headers: { host: '10.99.0.1:3001' }, socket: { remoteAddress: '::ffff:10.99.0.2' } }, desktop),
         true
     );
 
     // Malicious cross-site browser page from LAN -> blocked
     assert.equal(
-        authorizeOperatorSocket({ headers: { host: '192.0.2.50:3001', origin: 'https://attacker.example' }, socket: { remoteAddress: '::ffff:192.0.2.250' } }, desktop),
+        authorizeOperatorSocket({ headers: { host: '10.99.0.1:3001', origin: 'https://attacker.example' }, socket: { remoteAddress: '::ffff:10.99.0.2' } }, desktop),
         false
     );
 
     // Proxied/forwarded header on LAN -> blocked
     assert.equal(
-        authorizeOperatorSocket({ headers: { host: '192.0.2.50:3001', 'x-forwarded-for': '203.0.113.5' }, socket: { remoteAddress: '::ffff:192.0.2.250' } }, desktop),
+        authorizeOperatorSocket({ headers: { host: '10.99.0.1:3001', 'x-forwarded-for': '203.0.113.5' }, socket: { remoteAddress: '::ffff:10.99.0.2' } }, desktop),
         false
     );
 
     // Production without token -> blocked; with SOMA_SENTINEL_TOKEN -> allowed
     assert.equal(
-        authorizeOperatorSocket({ headers: { host: '192.0.2.50:3001' }, socket: { remoteAddress: '::ffff:192.0.2.250' } }, production),
+        authorizeOperatorSocket({ headers: { host: '10.99.0.1:3001' }, socket: { remoteAddress: '::ffff:10.99.0.2' } }, production),
         false
     );
     process.env.SOMA_SENTINEL_TOKEN = 'unit-test-sentinel-token-99';
     assert.equal(
-        authorizeOperatorSocket({ headers: { host: '192.0.2.50:3001', 'x-sentinel-token': 'unit-test-sentinel-token-99' }, socket: { remoteAddress: '::ffff:192.0.2.250' } }, production),
+        authorizeOperatorSocket({ headers: { host: '10.99.0.1:3001', 'x-sentinel-token': 'unit-test-sentinel-token-99' }, socket: { remoteAddress: '::ffff:10.99.0.2' } }, production),
         true
     );
     delete process.env.SOMA_SENTINEL_TOKEN;

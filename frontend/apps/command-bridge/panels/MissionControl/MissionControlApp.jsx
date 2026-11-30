@@ -1487,84 +1487,19 @@ const MissionControlApp = ({ somaBackend, isConnected }) => {
                 }
             }
 
-            // Direct Binance browser calls fail with CORS from localhost - skip to simulation
+            // Direct Binance browser calls fail with CORS from localhost — report unavailable feed honestly
+            // instead of fabricating sine-wave + Math.random() candles or mutating live ticker prices.
             consecutiveFailures++;
             if (consecutiveFailures <= 2) {
-                console.log("[MarketData] Backend data unavailable. Using simulation.");
+                console.warn(`[MarketData] Backend market bars unavailable for ${selectedSymbol} (attempt ${consecutiveFailures}).`);
             }
-            setDataSource('SIMULATION');
-            setLastDataTime(Date.now());
-            // STRATEGY 3: Simulation (Fallback)
-            const basePrice = (currentTicker && currentTicker.price) || 64000;
-            const now = Date.now();
-
-            // Simulation Parameters
-            const volatility = 0.002; // 0.2% per bar
-            const cycleLength = 20; // Bars per trend cycle
-
+            setDataSource(prev => (prev === 'REAL' ? 'REAL' : 'UNAVAILABLE'));
             setChartData(prev => {
-                let newChart;
-                if (prev.length === 0) {
-                    // Initialize with History
-                    newChart = Array.from({ length: 100 }, (_, i) => {
-                        const timeOffset = (100 - i);
-                        // Combine Sine Wave (Trend) + Random Walk (Noise)
-                        const trend = Math.sin(i / cycleLength) * (basePrice * 0.015);
-                        const noise = (Math.random() - 0.5) * (basePrice * volatility * 10);
-                        const price = basePrice + trend + noise;
-
-                        return {
-                            time: new Date(now - timeOffset * 60000).toLocaleTimeString(),
-                            open: price - Math.random() * 50,
-                            high: price + Math.random() * 80,
-                            low: price - Math.random() * 80,
-                            close: price,
-                            volume: Math.floor(1000 + Math.random() * 9000 + (Math.abs(trend) * 0.1)) // Volume follows volatility
-                        };
-                    });
-                } else {
-                    // Add new bar based on previous close
-                    const latest = prev[prev.length - 1];
-                    const i = prev.length; // Monotonically increasing index for sine wave
-
-                    // Trend Component (Sine Wave)
-                    const trendDelta = (Math.sin(i / cycleLength) - Math.sin((i - 1) / cycleLength)) * (basePrice * 0.015);
-
-                    // Noise Component
-                    const noise = (Math.random() - 0.5) * (basePrice * volatility);
-
-                    // Momentum Factor (continue direction with decay)
-                    const momentum = (latest.close - latest.open) * 0.3;
-
-                    const newClose = latest.close + trendDelta + noise + momentum;
-                    const high = Math.max(latest.close, newClose) + Math.random() * (basePrice * 0.001);
-                    const low = Math.min(latest.close, newClose) - Math.random() * (basePrice * 0.001);
-
-                    newChart = [...prev.slice(-99), {
-                        time: new Date().toLocaleTimeString(),
-                        open: latest.close,
-                        high: high,
-                        low: low,
-                        close: newClose,
-                        volume: Math.floor(1000 + Math.random() * 9000)
-                    }];
+                // Preserve any previously fetched real bars; never invent synthetic random candles.
+                if (Array.isArray(prev) && prev.length > 0 && !prev[0]?.isSimulation) {
+                    return prev;
                 }
-
-                // Sync tickers with simulation for HUD accuracy
-                const lastBar = newChart[newChart.length - 1];
-                setTickers(tPrev => tPrev.map(t => {
-                    if (t.symbol === selectedSymbol) {
-                        return {
-                            ...t,
-                            price: lastBar.close,
-                            change: lastBar.close - lastBar.open,
-                            changePercent: ((lastBar.close - lastBar.open) / lastBar.open) * 100
-                        };
-                    }
-                    return t;
-                }));
-
-                return newChart;
+                return [];
             });
         };
 
@@ -1751,24 +1686,10 @@ const MissionControlApp = ({ somaBackend, isConnected }) => {
         return () => somaBackend.off('price_tick', handleTick);
     }, [selectedSymbol]);
 
-    // Keep simulation only if NOT connected
+    // Clear synthetic chart fallback when backend is disconnected
     useEffect(() => {
-        if (isConnected) return; // Disable simulation when connected
-
-        // Initialize Chart Data (Simulation Fallback)
-        const simPrice = (currentTicker && currentTicker.price) || 64000;
-        const initialChart = Array.from({ length: 60 }, (_, i) => ({
-            time: new Date(Date.now() - (60 - i) * 1000).toLocaleTimeString(),
-            open: simPrice,
-            high: simPrice * 1.001,
-            low: simPrice * 0.999,
-            close: simPrice,
-            volume: 1000 + Math.random() * 5000,
-            prediction: simPrice * (1 + (Math.random() - 0.5) * 0.002)
-        }));
-        setChartData(initialChart);
-
-        // ... (Original Simulation Logic would go here if we kept it, but clearing it for cleaner file)
+        if (isConnected) return;
+        setDataSource(prev => (prev === 'REAL' ? 'REAL' : 'UNAVAILABLE'));
     }, [selectedSymbol, isConnected]);
 
 
