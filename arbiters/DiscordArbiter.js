@@ -28,7 +28,7 @@ import { inspectGeneratedImage, verifyDiscordImageDelivery, persistImageReceipt 
 import { DiscordImagineGallery } from '../server/discord/DiscordImagineGallery.js';
 import imageEngine from '../server/social/SomaImageGenerationEngine.js';
 import { sendMaxPeerMessage } from '../server/discord/MaxPeerMessage.js';
-import { needsDiscordOperationalContext, isDiscordSourceInspection, isDiscordWorkStatusRequest, isDiscordImprovementStatusRequest, isDiscordStatusOrCapabilityQuestion, isDiscordFeedbackOrCritique } from '../server/discord/DiscordTurnPolicy.js';
+import { needsDiscordOperationalContext, discordLocalFilename, isDiscordSourceInspection, isDiscordWorkStatusRequest, isDiscordImprovementStatusRequest, isDiscordStatusOrCapabilityQuestion, isDiscordFeedbackOrCritique } from '../server/discord/DiscordTurnPolicy.js';
 import { inspectDiscordSource } from '../server/discord/DiscordSourceInspection.js';
 import { interactiveAgenticBridge } from '../core/InteractiveAgenticBridge.js';
 import { parseTestExecutionRequest } from '../core/TestExecutionRequest.js';
@@ -379,8 +379,7 @@ export class DiscordArbiter extends BaseArbiter {
             return { handled: true, success: false, error: 'unauthorized' };
         }
 
-        const match = String(text).match(/\b([\w.-]+\.(?:[cm]?js|jsx|tsx?|py|css|html?|md|txt))\b/i);
-        const filename = match ? match[1] : prev?.filename;
+        const filename = discordLocalFilename(text) || prev?.filename;
         if (!filename) return { handled: false };
 
         try {

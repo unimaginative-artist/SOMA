@@ -27,8 +27,7 @@ def get_live_odds(sport: str, game_id: Optional[str] = None) -> List[Dict]:
     api_key = os.getenv('ODDS_API_KEY')
     
     if not api_key:
-        print("Warning: ODDS_API_KEY not set. Using mock data.")
-        return _get_mock_odds(sport, game_id)
+        return []
     
     # Check cache first
     cache_key = f"{sport}_{game_id or 'all'}"
@@ -65,7 +64,7 @@ def get_live_odds(sport: str, game_id: Optional[str] = None) -> List[Dict]:
         
         if response.status_code != 200:
             print(f"Odds API error: {response.status_code}")
-            return _get_mock_odds(sport, game_id)
+            return []
         
         data = response.json()
         
@@ -78,9 +77,8 @@ def get_live_odds(sport: str, game_id: Optional[str] = None) -> List[Dict]:
         print(f"Fetched {len(odds_data)} odds records from API")
         return odds_data
         
-    except Exception as e:
-        print(f"Error fetching odds: {e}")
-        return _get_mock_odds(sport, game_id)
+    except (requests.RequestException, ValueError, TypeError, KeyError):
+        return []
 
 def _transform_odds_data(api_data: List[Dict], game_id: Optional[str] = None) -> List[Dict]:
     """Transform the-odds-api.com response to our format"""
@@ -163,58 +161,6 @@ def _transform_odds_data(api_data: List[Dict], game_id: Optional[str] = None) ->
     
     return flattened
 
-def _get_mock_odds(sport: str, game_id: Optional[str] = None) -> List[Dict]:
-    """Return mock odds data for development/fallback"""
-    
-    mock_data = [
-        {
-            'game_id': 'mock_game_1',
-            'home_team': 'Lakers',
-            'away_team': 'Celtics',
-            'bookmaker': 'FanDuel',
-            'home_ml': -165,
-            'away_ml': 140,
-            'spread': -4.5,
-            'spread_odds': -110,
-            'total': 221.0,
-            'over_odds': -110,
-            'under_odds': -110,
-            'last_update': datetime.now().isoformat()
-        },
-        {
-            'game_id': 'mock_game_1',
-            'home_team': 'Lakers',
-            'away_team': 'Celtics',
-            'bookmaker': 'DraftKings',
-            'home_ml': -170,
-            'away_ml': 145,
-            'spread': -4.5,
-            'spread_odds': -108,
-            'total': 220.5,
-            'over_odds': -112,
-            'under_odds': -108,
-            'last_update': datetime.now().isoformat()
-        },
-        {
-            'game_id': 'mock_game_1',
-            'home_team': 'Lakers',
-            'away_team': 'Celtics',
-            'bookmaker': 'BetMGM',
-            'home_ml': -162,
-            'away_ml': 138,
-            'spread': -4.0,
-            'spread_odds': -110,
-            'total': 221.5,
-            'over_odds': -110,
-            'under_odds': -110,
-            'last_update': datetime.now().isoformat()
-        }
-    ]
-    
-    if game_id:
-        return [odds for odds in mock_data if odds['game_id'] == game_id]
-    
-    return mock_data
 
 def clear_odds_cache():
     """Clear the odds cache (useful for testing)"""

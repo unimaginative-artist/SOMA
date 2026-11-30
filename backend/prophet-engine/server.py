@@ -209,11 +209,12 @@ def get_game_intelligence(sport, game_id):
                 odds_for_ml = {
                     'home_ml': first_book.get('home_ml'),
                     'away_ml': first_book.get('away_ml'),
-                    'home_spread': first_book.get('home_spread'),
+                    'home_spread': first_book.get('spread'),
                     'total': first_book.get('total')
                 }
             
-            ml_predictions = predict_game_score(sport, game_id, odds_for_ml)
+            ml_predictions = (predict_game_score(sport, game_id, odds_for_ml)
+                              if odds_for_ml and all(isinstance(v, (int, float)) for v in odds_for_ml.values()) else None)
             intelligence['ml_predictions'] = ml_predictions
         except Exception as e:
             print(f"ML prediction error: {e}")
@@ -249,13 +250,8 @@ def get_game_intelligence(sport, game_id):
             print(f"Edge analysis error: {e}")
             intelligence['edge_analysis'] = None
         
-        # 6. Web Consensus (placeholder - will integrate existing consensus aggregator)
-        intelligence['consensus'] = {
-            'sources': 5,
-            'avg_total': 220.5,
-            'variance': 2.3,
-            'agreement': 'Strong'
-        }
+        intelligence['consensus'] = None
+        intelligence['odds_source'] = 'the-odds-api' if live_odds else None
         
         return jsonify({
             'success': True,

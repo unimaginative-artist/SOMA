@@ -8,12 +8,18 @@ import { paperNetPnl } from '../server/trading/BeePaperExecutionCosts.js';
 
 const instruments = { bizzy: 'BTC-USDT-SWAP', boozy: 'ETH-USDT-SWAP', breezy: 'SOL-USDT-SWAP' };
 const candidates = {
-    bizzy: [{ k1: 0.5, k2: 0.5, stopAtr: 1.5, targetAtr: 2.5 },
-        { k1: 0.7, k2: 0.7, stopAtr: 2, targetAtr: 3 }],
-    boozy: [{ rsiOversold: 30, rsiOverbought: 70, bollingerStdDev: 2, stopAtr: 1.5, targetAtr: 2 },
-        { rsiOversold: 25, rsiOverbought: 75, bollingerStdDev: 2.2, stopAtr: 2, targetAtr: 2.5 }],
-    breezy: [{ trendLookbackBars: 24, stopAtr: 1.5, targetAtr: 2.5 },
-        { trendLookbackBars: 36, stopAtr: 2, targetAtr: 3 }]
+    bizzy: [
+        { k1: 0.65, k2: 0.65, stopAtr: 1.5, targetAtr: 3, lookbackBars: 36 },
+        { k1: 0.7, k2: 0.7, stopAtr: 2, targetAtr: 3, lookbackBars: 36 }
+    ],
+    boozy: [
+        { mode: 'band_breakout', rsiOversold: 25, rsiOverbought: 75, bollingerStdDev: 1.8, stopAtr: 1.5, targetAtr: 2.5 },
+        { mode: 'band_breakout', rsiOversold: 25, rsiOverbought: 75, bollingerStdDev: 2.0, stopAtr: 1.5, targetAtr: 2.5 }
+    ],
+    breezy: [
+        { trendLookbackBars: 36, trendThreshold: 0.015, stopAtr: 2, targetAtr: 3 },
+        { trendLookbackBars: 24, trendThreshold: 0.02, stopAtr: 1.5, targetAtr: 2.5 }
+    ]
 };
 
 export function parseCompletedCandles(rows) {
@@ -63,7 +69,8 @@ function rsi(bars, end, length = 14) {
 function signal(bee, bars, i, params) {
     const close = bars[i].close;
     if (bee === 'bizzy') {
-        const lookback = bars.slice(i - 24, i);
+        const lb = Math.min(i, params.lookbackBars || 24);
+        const lookback = bars.slice(i - lb, i);
         const range = Math.max(...lookback.map(b => b.high)) - Math.min(...lookback.map(b => b.low));
         const anchor = lookback[0].open;
         return close > anchor + params.k1 * range ? 'LONG'
@@ -74,12 +81,17 @@ function signal(bee, bars, i, params) {
         const recent = bars.slice(i - 19, i + 1).map(b => b.close);
         const mean = recent.reduce((a, b) => a + b, 0) / recent.length;
         const deviation = Math.sqrt(recent.reduce((sum, x) => sum + (x - mean) ** 2, 0) / recent.length);
+        if (params.mode === 'band_breakout') {
+            return value > params.rsiOverbought && close > mean + params.bollingerStdDev * deviation ? 'LONG'
+                : value < params.rsiOversold && close < mean - params.bollingerStdDev * deviation ? 'SHORT' : null;
+        }
         return value < params.rsiOversold && close < mean - params.bollingerStdDev * deviation ? 'LONG'
             : value > params.rsiOverbought && close > mean + params.bollingerStdDev * deviation ? 'SHORT' : null;
     }
     const previous = bars[i - params.trendLookbackBars].close;
     const change = (close - previous) / previous;
-    return change > 0.02 ? 'LONG' : change < -0.02 ? 'SHORT' : null;
+    const thresh = params.trendThreshold || 0.02;
+    return change > thresh ? 'LONG' : change < -thresh ? 'SHORT' : null;
 }
 
 export function replay(bee, bars, params, start, end) {

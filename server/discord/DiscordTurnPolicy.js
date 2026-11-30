@@ -90,9 +90,17 @@ export function needsDiscordOperationalContext(input = '') {
         && /\b(?:trades?|trading|portfolio|goals?|tasks?|runtime|health)\b/i.test(input);
 }
 
+// A Discord link label and its destination both refer to the remote resource.
+export function discordLocalFilename(input = '') {
+    const visible = String(input).replace(/\[[^\]\n]*\]\(https?:\/\/[^\s]+?\)(?=\s|[.,!?]|$)/gi, ' ')
+        .replace(/https?:\/\/[^\s<>]+/gi, ' ');
+    return visible.match(/\b([\w.-]+\.(?:[cm]?js|jsx|tsx?|py|css|html?|md|txt))\b/i)?.[1];
+}
+
 export function isDiscordSourceInspection(input = '', hasPreviousFile = false) {
     const text = String(input).trim();
-    const named = /\b[\w.-]+\.(?:[cm]?js|jsx|tsx?|py|css|html?|md|txt)\b/i.test(text);
+    const named = discordLocalFilename(text);
+    if (!named && /https?:\/\//i.test(text)) return false;
     // A request to change source belongs to the engineering executor, not a read-only inspection.
     if (/\b(?:fix|edit|modify|remove|rewrite|patch|change|update|create|write)\b/i.test(text) && !/\b(?:read|inspect|find the line|where|which line)\b/i.test(text)) return false;
     return named && /\b(?:read|open|inspect|review|look at|try|check|find|where|which|what(?:['’]?s| is)?\s+(?:in|im|inside)|contents?\s+of)\b/i.test(text)

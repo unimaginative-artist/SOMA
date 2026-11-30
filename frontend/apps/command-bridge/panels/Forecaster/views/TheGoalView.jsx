@@ -17,129 +17,37 @@ import {
  */
 
 const TheGoalView = ({ games }) => {
-    const [selectedGame, setSelectedGame] = useState(null);
-    const [intelligence, setIntelligence] = useState(null);
-    const [isLoading, setIsLoading] = useState(false);
+    const [gameId, setGameId] = useState(null);
+    const selectedGame = games.find(game => game.id === gameId) || games[0];
+    const id = selectedGame?.id;
+    const [result, setResult] = useState(null);
+    const current = result?.id === id ? result : null;
+    const intelligence = current?.data;
+    const isLoading = Boolean(id && !current);
 
-    // Select first game by default
     useEffect(() => {
-        if (games && games.length > 0 && !selectedGame) {
-            setSelectedGame(games[0]);
+        if (!id) return;
+        let active = true;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        async function load() {
+            try {
+                const base = import.meta.env.VITE_BACKEND_URL || 'http://localhost:5000';
+                const response = await fetch(`${base}/api/game/intelligence/nba/${encodeURIComponent(id)}`, { signal: controller.signal });
+                if (!response.ok) throw Error('Unavailable');
+                const payload = await response.json();
+                const data = payload.data;
+                if (!payload.success || data?.odds_source !== 'the-odds-api' || data.game_id !== String(id)
+                    || !Array.isArray(data.live_odds) || !data.live_odds.length
+                    || !data.live_odds.every(row => row.game_id === String(id) && row.bookmaker)) throw Error('Unconfirmed odds');
+                if (active) setResult({ id, data });
+            } catch {
+                if (active) setResult({ id, data: null });
+            } finally { clearTimeout(timeout); }
         }
-    }, [games]);
-
-    // ENERGY EFFICIENT: Only load when The Goal tab is active
-    useEffect(() => {
-        // Check if this view is actually visible (tab is active)
-        // The parent ForecasterApp only renders this component when activeTab === 'goal'
-        // So this effect only runs when user clicks "The Goal" tab
-        if (selectedGame) {
-            console.log('[The Goal] Tab activated - loading intelligence for game:', selectedGame.id);
-            loadGameIntelligence(selectedGame);
-        }
-    }, [selectedGame]);
-
-    const loadGameIntelligence = async (game) => {
-        setIsLoading(true);
-        
-        try {
-            console.log('[The Goal] Fetching intelligence from backend...');
-            
-            // Call Flask backend API
-            const backendUrl = import.meta.env.VITE_BACKEND_URL || 'http://localhost:5000';
-            const response = await fetch(
-                `${backendUrl}/api/game/intelligence/nba/${game.id}`,
-                {
-                    method: 'GET',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    // Add timeout to prevent hanging
-                    signal: AbortSignal.timeout(15000)  // 15 second timeout
-                }
-            );
-            
-            if (!response.ok) {
-                throw new Error(`Backend returned ${response.status}`);
-            }
-            
-            const data = await response.json();
-            
-            if (data.success && data.data) {
-                console.log('[The Goal] Intelligence loaded successfully');
-                setIntelligence(data.data);
-            } else {
-                throw new Error('Invalid response format');
-            }
-            
-        } catch (error) {
-            console.error('[The Goal] Failed to load intelligence:', error);
-            
-            // Fallback to mock data if backend is unavailable
-            console.log('[The Goal] Using fallback mock data');
-            setIntelligence({
-                ml_predictions: {
-                    model: 'Polynomial Regression (Mock)',
-                    home_score: 112.4,
-                    away_score: 108.7,
-                    confidence: 0.78,
-                    range: { low: 104, high: 121 }
-                },
-                live_odds: [
-                    { 
-                        bookmaker: 'FanDuel', 
-                        home_ml: -165, 
-                        away_ml: +140,
-                        spread: -4.5,
-                        spread_odds: -110,
-                        total: 221,
-                        over_odds: -110,
-                        under_odds: -110
-                    },
-                    { 
-                        bookmaker: 'DraftKings', 
-                        home_ml: -170, 
-                        away_ml: +145,
-                        spread: -4.5,
-                        spread_odds: -108,
-                        total: 220.5,
-                        over_odds: -112,
-                        under_odds: -108
-                    },
-                    { 
-                        bookmaker: 'BetMGM', 
-                        home_ml: -162, 
-                        away_ml: +138,
-                        spread: -4,
-                        spread_odds: -110,
-                        total: 221.5,
-                        over_odds: -110,
-                        under_odds: -110
-                    }
-                ],
-                edge_analysis: {
-                    strongest_signal: {
-                        type: 'spread',
-                        selection: `${game.homeTeam.shortName} -4.5`,
-                        odds: -110,
-                        model_prob: 0.58,
-                        implied_prob: 0.524,
-                        edge: 5.6,
-                        ev_per_10: 2.45,
-                        kelly: 3.2
-                    }
-                },
-                consensus: {
-                    sources: 5,
-                    avg_total: 220.5,
-                    variance: 2.3,
-                    agreement: 'Strong'
-                }
-            });
-        } finally {
-            setIsLoading(false);
-        }
-    };
+        load();
+        return () => { active = false; clearTimeout(timeout); controller.abort(); };
+    }, [id]);
 
     return (
         <div className="space-y-6 animate-in fade-in duration-500">
@@ -159,15 +67,10 @@ const TheGoalView = ({ games }) => {
                     </div>
                 </div>
                 
-                {/* Data Source Status */}
-                <div className="flex items-center gap-2">
-                    <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20">
-                        <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                        <span className="text-[10px] text-emerald-400 font-bold uppercase tracking-wider">
-                            5 Sources Active
-                        </span>
-                    </div>
-                </div>
+                <span className="text-xs text-slate-400" role="status">
+                    {intelligence ? `Reporting bookmakers: ${new Set(intelligence.live_odds.map(row => row.bookmaker)).size}`
+                        : isLoading ? 'Checking sources' : 'Odds unavailable'}
+                </span>
             </div>
 
             {/* Game Selector */}
@@ -183,7 +86,7 @@ const TheGoalView = ({ games }) => {
                     {games.slice(0, 6).map((game) => (
                         <button
                             key={game.id}
-                            onClick={() => setSelectedGame(game)}
+                            onClick={() => setGameId(game.id)}
                             className={`p-3 rounded-lg border transition-all text-left ${
                                 selectedGame?.id === game.id
                                     ? 'bg-purple-900/30 border-purple-500 ring-1 ring-purple-500/20'
@@ -232,10 +135,7 @@ const TheGoalView = ({ games }) => {
 
                     {/* ML Predictions Panel - 8 columns */}
                     <div className="col-span-12 lg:col-span-8">
-                        <MLPredictionPanel 
-                            game={selectedGame}
-                            predictions={intelligence.ml_predictions} 
-                        />
+                        {intelligence.ml_predictions ? <MLPredictionPanel game={selectedGame} predictions={intelligence.ml_predictions} /> : 'Prediction unavailable'}
                     </div>
 
                     {/* Edge Analysis - 6 columns */}
@@ -248,9 +148,7 @@ const TheGoalView = ({ games }) => {
 
                     {/* Consensus Panel - 6 columns */}
                     <div className="col-span-12 lg:col-span-6">
-                        <ConsensusPanel 
-                            consensus={intelligence.consensus} 
-                        />
+                        {intelligence.consensus ? <ConsensusPanel consensus={intelligence.consensus} /> : 'Consensus unavailable'}
                     </div>
                 </div>
             )}
@@ -265,7 +163,7 @@ const LiveOddsPanel = ({ game, odds }) => {
             <div className="flex items-center gap-2 mb-4">
                 <Clock size={16} className="text-amber-400" />
                 <h3 className="text-sm font-bold text-white uppercase tracking-widest">
-                    Live Odds
+                    Reported odds
                 </h3>
             </div>
 
@@ -273,7 +171,7 @@ const LiveOddsPanel = ({ game, odds }) => {
                 {odds.map((book, idx) => (
                     <div key={idx} className="p-3 rounded-lg bg-slate-900/50 border border-slate-800">
                         <div className="text-[10px] text-slate-500 uppercase font-bold mb-2">
-                            {book.bookmaker}
+                            {book.bookmaker}{book.last_update ? ' | ' + book.last_update : ''}
                         </div>
                         
                         <div className="grid grid-cols-2 gap-2 text-xs">
@@ -377,7 +275,7 @@ const MLPredictionPanel = ({ game, predictions }) => {
 // Edge Detector Component
 const EdgeDetector = ({ game, analysis }) => {
     const signal = analysis?.strongest_signal || analysis?.best_bet;
-    if (!signal) {
+    if (!signal || !['model_prob', 'implied_prob', 'edge', 'ev_per_10', 'kelly'].every(key => Number.isFinite(signal[key]))) {
         return (
             <div className="glass-panel p-6 rounded-xl h-full">
                 <div className="flex items-center gap-2 mb-4">

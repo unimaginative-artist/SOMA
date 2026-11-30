@@ -16,6 +16,16 @@ import path from 'path';
 import { calculateRSI, calculateRSISeries, calculateATR, findPivots, detectRSIDivergence } from '../../server/finance/TechnicalIndicators.js';
 import { configuredSignalSecret, signSignal, SIGNAL_IDEMPOTENCY_HEADER, SIGNAL_SIGNATURE_HEADER } from '../../server/finance/SignalIngressProtocol.js';
 
+import { randomUUID } from 'node:crypto';
+import { hashEvidence } from '../../server/finance/PaperTradeIntegrity.js';
+
+const DIVERGENCE = Object.freeze({
+    leftBars: 3, rightBars: 1, maxLookbackBars: 48, minBarsBetweenPivots: 3, oversoldThreshold: 35, overboughtThreshold: 65
+});
+export const RSI_RULE_VERSION = 'cluster_rsi_divergence_v1';
+export const RSI_PARAMETERS = hashEvidence({ timeframe: '1h', rsiPeriod: 14, atrPeriod: 14, divergence: DIVERGENCE,
+    entryConfidence: 0.85, atrStopMultiplier: 1.5, minimumStopFraction: 0.005, targetMultiple: 2.5 });
+
 export class ClusterTradingSentinel {
     constructor(options = {}) {
         this.primaryHost = options.primaryHost || process.env.SOMA_PRIMARY_HOST || '127.0.0.1:3001';
@@ -23,6 +33,7 @@ export class ClusterTradingSentinel {
         this.signalEndpoint = options.signalEndpoint || '/api/finance/signal';
         this.pollIntervalMs = options.pollIntervalMs || 60_000;
         this.sourceId = options.sourceId || 'machine_b_sentinel';
+        this.runId = randomUUID();
         this.signalSecret = options.signalSecret || process.env.SOMA_SIGNAL_INGRESS_SECRET;
 
         this.symbols = options.symbols || [
@@ -114,14 +125,7 @@ export class ClusterTradingSentinel {
         const currentRsi = rsiSeries[rsiSeries.length - 1];
         const atr = calculateATR(highs, lows, closes, 14);
 
-        const divergence = detectRSIDivergence(closes, rsiSeries, {
-            leftBars: 3,
-            rightBars: 1,
-            maxLookbackBars: 48,
-            minBarsBetweenPivots: 3,
-            oversoldThreshold: 35,
-            overboughtThreshold: 65
-        });
+        const divergence = detectRSIDivergence(closes, rsiSeries, DIVERGENCE);
 
         let signal = 'HOLD';
         let confidence = 0.5;
@@ -173,6 +177,9 @@ export class ClusterTradingSentinel {
             source: this.sourceId,
             symbol: analysis.symbol,
             timeframe: '1h',
+            mode: 'paper',
+            strategyIdentity: { strategyId: 'rsi_divergence', strategyVersion: `rsi-${RSI_PARAMETERS.slice(0, 16)}`,
+                ruleVersion: RSI_RULE_VERSION, parameterHash: RSI_PARAMETERS, runId: this.runId },
             timestamp: Date.now(),
             signal: analysis.signal,
             confidence: analysis.confidence,
