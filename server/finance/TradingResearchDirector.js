@@ -12,6 +12,7 @@ import microstructurePipeline from './TradingMicrostructurePipeline.js';
 import carryPipeline from './TradingCarryPipeline.js';
 import { TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
 import { HollyPlaybookEngine, hollyPlaybookEngine, CANONICAL_FLEET_CANDIDATES } from './HollyPlaybookEngine.js';
+import { beePaperStrategyTrials } from './BeePaperStrategyTrials.js';
 import { completedDecisionBars } from './TradingDataFreshness.js';
 
 function timeframeMs(value = '1H') {
@@ -62,6 +63,7 @@ export class TradingResearchDirector {
         this.vectorbt = options.vectorbt || new VectorbtResearchSidecar();
         this.freqtrade = options.freqtrade || new FreqtradeResearchSidecar(options);
         this.shadow = options.shadow || shadowPortfolioLab;
+        this.beeFeedback = options.beeFeedback || (!options.reportPath ? ()=>beePaperStrategyTrials.researchFeedback() : null);
         this.externalEnginesMandatory = options.externalEnginesMandatory === true;
         this.reportPath = options.reportPath || path.join(process.cwd(), 'data', 'trading', 'research-director-latest.json');
         this.holly = options.holly || (options.reportPath
@@ -409,7 +411,11 @@ export class TradingResearchDirector {
             freqtrade: await this.freqtrade.probe(),
             vectorbt: await this.vectorbt.probe()
         };
+        let beeFeedback=null;
+        try { beeFeedback=this.beeFeedback?.() ?? null; }
+        catch (error) { beeFeedback={status:'unavailable',reason:error.message}; }
         const report = {
+            beeFeedback,
             schemaVersion: 1, generatedAt: new Date().toISOString(), mode: 'paper_only_research',
             policy: { liveExecutionAllowed: false, externalEnginesAdvisoryOnly: !this.externalEnginesMandatory },
             summary: {

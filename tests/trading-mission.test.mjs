@@ -1,3 +1,4 @@
+import riskGateway from '../server/finance/RiskGateway.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -5,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-// All singleton side effects are isolated from Owner's ledger and intent.
+// All singleton side effects are isolated from Barry's ledger and intent.
 const originalCwd = process.cwd();
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'soma-mission-tests-'));
 process.chdir(sandbox);
@@ -272,6 +273,31 @@ test('final executor boundary rejects unacknowledged entries but does not gate e
     global.SOMA_TRADING_MISSION = { canEnter: () => false };
     try { assert.equal(await trader._executeTrade({ action: 'BUY' }, { qty: 1 }, 100, {}), null); }
     finally { global.SOMA_TRADING_MISSION = previous; }
+});
+
+test('demotion while risk admission is pending prevents the final simulated entry',async ()=>{
+    const trader=new AutonomousTrader();
+    Object.assign(trader,{ symbol:'ETH-USD', isRunning:true, paperMode:true,
+        config:missionConfig(candidate(),'run'), _paperPortfolio:{ balance:10000,positions:{} } });
+    trader._logDecision=()=>{};
+    const previous=global.SOMA_TRADING_MISSION;
+    const validate=riskGateway.validateOrder;
+    let authorized=true;
+    let admitted;
+    global.SOMA_TRADING_MISSION={canPlace:()=>authorized};
+    riskGateway.validateOrder=()=>new Promise(resolve=>{ admitted=resolve; });
+    trader._executionCostBars=()=>assert.fail('revoked entry reached the simulator');
+    try {
+        const order=trader._executePaperOrder({action:'BUY'},{qty:1},100);
+        authorized=false;
+        admitted();
+        assert.equal(await order,null);
+        assert.equal(trader._paperPortfolio.balance,10000);
+        assert.deepEqual(trader._paperPortfolio.positions,{});
+    } finally {
+        riskGateway.validateOrder=validate;
+        global.SOMA_TRADING_MISSION=previous;
+    }
 });
 
 test('evidence provider fails closed on unavailable ledger and never treats it as zero losses', async () => {

@@ -1,3 +1,4 @@
+import { BeeCandidateFunnel, makeFunnelRow, readBeeTrialAuditState, recordedMarketState } from './BeeCandidateFunnel.js';
 /**
  * Autonomous Trading API Routes
  * Supports running multiple symbols concurrently via a per-symbol instance registry.
@@ -24,6 +25,7 @@ import { assessPaperLearningContinuation, currentPaperLearningConfig, PAPER_EXEC
 import tradingEcosystem from './TradingEcosystem.js';
 import { TradingMissionController } from './TradingMissionController.js';
 import { createMissionEvidence } from './TradingMissionEvidence.js';
+import { beePaperStrategyTrials, hasDurableQuoteQualification } from './BeePaperStrategyTrials.js';
 import { missionConfig } from './TradingMissionPolicy.js';
 import marketDataService from './marketDataService.js';
 import alpacaService from './AlpacaService.js';
@@ -324,19 +326,38 @@ tradingEcosystem.bindExecution({ ...ecosystemExecution,
     },
     missionStatus: () => tradingMission.status()
 });
-const missionEvidence = createMissionEvidence({ data: marketDataService, quotes: alpacaService, ledger: tradeLogger,
+const missionEvidence = createMissionEvidence({ data: marketDataService, quotes: alpacaService, ledger: tradeLogger, beeTrials:beePaperStrategyTrials,
     reports: () => ({
         hollyStrategies: hollyPlaybookEngine.getTopStrategies({ limit: 9 }),
         simToLive: readJson(SIM_TO_LIVE_REPORT_PATH),
         offline: readJson(OFFLINE_EVOLUTION_REPORT_PATH)
     }) });
+const candidateFunnel=new BeeCandidateFunnel();
+function saveFunnelRun({runId,kind,startedAt,completedAt,rows,scheduler}){
+    const {ledger}=readBeeTrialAuditState();
+    return candidateFunnel.save({runId,kind,startedAt,completedAt,rows,ledger,scheduler});
+}
 tradingMission.bind({ ...missionEvidence, sessions: ecosystemExecution.sessions,
+    recordFunnelAudit: (audit,rows)=>saveFunnelRun({runId:audit.id,kind:'mission_audit',
+        startedAt:audit.startedAt,completedAt:audit.completedAt,rows,
+        scheduler:{lastRun:audit.startedAt,status:audit.errors.length?'audit_incomplete':'completed',previousMarket:recordedMarketState(audit)}}),
+    confirmPrimary: (candidate, session) => beePaperStrategyTrials.acknowledgePrimary(candidate, session),
+    reviewPaperEvidence: (candidate, forward) => beePaperStrategyTrials.reviewPrimary(candidate, forward),
     pause: symbol => pausePaperSession(symbol, { recordPauseIntent: false }),
     entryAuthority: () => _readIntent().paperMissionEnabled,
     proposals: () => { if (!tradeLogger.db) tradeLogger.initialize(); return missionEvidence.proposals(); },
     unownedPositions: () => tradeLogger.getOpenTrades().filter(row => isAutonomousManagedTrade(row) && !_registry.get(row.symbol)?._openPositions?.length),
-    start: (candidate, runId) => ecosystemExecution.start({ symbol: candidate.symbol, preset: candidate.strategyId,
-        config: missionConfig(candidate, runId) })
+    start: (candidate, runId) => {
+        const trial = beePaperStrategyTrials.get(candidate.key);
+        const config = missionConfig(candidate, runId, trial?.qualificationId);
+        if (!hasDurableQuoteQualification(trial)) {
+            throw new Error(trial?.compatibility?.executionModel?.reason || 'execution_compatibility_evidence_missing');
+        }
+        if (!trial?.ready || !trial.qualificationId || trial.primaryDomainId !== config.promotionDomainId) {
+            throw new Error('Paper executor requires a matching durable Bee qualification');
+        }
+        return ecosystemExecution.start({ symbol:candidate.symbol, preset:candidate.strategyId, config });
+    }
 });
 const missionBootReadyAt = Date.now() + 90_000;
 const missionTimer = setInterval(() => {
@@ -347,9 +368,39 @@ const missionTimer = setInterval(() => {
         return;
     }
     tradingMission.schedule();
+    const startedAt=new Date().toISOString();
+    const rows=[];
+    missionEvidence.sampleQuoteTrials({observeFunnel:item=>rows.push(makeFunnelRow(item))}).then(trials=>{
+        if (trials.some(trial=>trial?.stage==='primary_paper_ready')) tradingMission.state.nextAuditAt=0;
+        tradingMission.schedule();
+        try {
+            const scheduler={lastRun:startedAt,status:'completed',attempted:rows.length};
+            candidateFunnel.recordScheduler(scheduler);
+            if(rows.length) saveFunnelRun({runId:'quote:'+startedAt,kind:'quote_samples',startedAt,
+                completedAt:new Date().toISOString(),rows,scheduler});
+        } catch(error) { console.warn('[TradingMission] Funnel storage:',error.message); }
+    }).catch(error=>{
+        console.warn('[TradingMission] Quote trial sampling:',error.message);
+        try {
+            const scheduler={lastRun:startedAt,status:'error',reason:error.message};
+            candidateFunnel.recordScheduler(scheduler);
+            rows.push(makeFunnelRow({fault:{code:'SCHEDULER_FAILURE',message:error.message}}));
+            saveFunnelRun({runId:'quote:'+startedAt,kind:'quote_samples',startedAt,
+                completedAt:new Date().toISOString(),rows,scheduler});
+        } catch(auditError) { console.warn('[TradingMission] Funnel storage:',auditError.message); }
+    });
 }, 15_000);
 missionTimer.unref?.();
 
+router.get('/mission/funnel',(_req,res)=>{
+    try { res.json({success:true,audit:candidateFunnel.latest(),latestQuoteSamples:candidateFunnel.latest('quote_samples'),
+        scheduler:candidateFunnel.scheduler(),...readBeeTrialAuditStateSummary()}); }
+    catch(error) { res.status(503).json({success:false,reasonCode:'PERSISTENCE_FAILURE',error:error.message}); }
+});
+function readBeeTrialAuditStateSummary(){
+    const {ledger}=readBeeTrialAuditState();
+    return {ledger,paperOnly:true,liveApproved:false};
+}
 router.get('/mission/status', (_req, res) => res.json({ success: true, mission: tradingMission.status() }));
 router.post('/mission/run', (req, res) => {
     const before = _readIntent();

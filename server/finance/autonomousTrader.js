@@ -42,6 +42,8 @@ import { executableStreamQuote } from './TradingExecutionQuote.js';
 import { PaperRiskScope } from './PaperRiskScope.js';
 import { normalizeRegime, regimeMatchesAllowed } from './RegimeTaxonomy.js';
 import tradingFeatureEnricher from './TradingFeatureEnricher.js';
+import { frozenQuoteExit, quoteCostBars, simulateQuotePaperFill } from './PaperQuoteExecution.js';
+import { governedPaperSize, primaryDomainMatches } from './PaperPromotionDomain.js';
 import riskGateway from './RiskGateway.js';
 
 export function floorCryptoQuantityToCap(quantity, price, maxValue) {
@@ -1549,6 +1551,11 @@ class AutonomousTrader {
                 buyingPower = parseFloat(account.buying_power);
             }
 
+            if (this.paperMode && this.config.missionRunId && this.config.promotionDomain) {
+                return governedPaperSize(this.config.promotionDomain, { equity,buyingPower,price:currentPrice,
+                    stopLossPct:this.config.stopLossPct });
+            }
+
             // Regime scaling (Canonical Taxonomy)
             const normRegime = regime ? normalizeRegime(regime) : null;
             let maxPct = this.config.maxPositionPct;
@@ -1769,8 +1776,14 @@ class AutonomousTrader {
             this._logDecision('SYSTEM', 'SKIP', 'Entry cancelled because the session was paused or stopped');
             return null;
         }
+        if (this.config.missionRunId && (!this.paperMode
+            || (!hasPosition && !primaryDomainMatches(this.config.compiledCandidate, this.config)))) {
+            this._logDecision('SYSTEM', 'BLOCKED', 'Paper mission execution domain could not be verified');
+            return null;
+        }
         if (!hasPosition && global.SOMA_TRADING_MISSION
-            && !global.SOMA_TRADING_MISSION.canEnter(this.symbol, this.config)) {
+            && !(global.SOMA_TRADING_MISSION.canPlace?.(this.symbol, this.config)
+                ?? global.SOMA_TRADING_MISSION.canEnter(this.symbol, this.config))) {
             this._logDecision('SYSTEM', 'SKIP', 'Mission Control has not authorized new entries for this recipe');
             return null;
         }
@@ -1996,6 +2009,7 @@ class AutonomousTrader {
             ? existingPaperPosition.qty
             : (isDCA ? (floorCryptoQuantityToCap(targetTotalQty * baseRatio, currentPrice, maxPaperCap * baseRatio) || targetTotalQty) : targetTotalQty);
 
+        const missionQuote = this.config.missionRunId ? this._lastExecutionQuote : null;
         // Pre-Trade Risk Gateway Interception (Fail-Closed)
         let paperAdmission;
         try {
@@ -2015,14 +2029,21 @@ class AutonomousTrader {
             return null;
         }
 
-        const fill = paperExecutionSimulator.simulateFill({
-            symbol: this.symbol,
-            side,
-            qty: requestedOrderQty,
-            referencePrice: currentPrice,
-            bars: this._executionCostBars(),
-            allowPartialFill: !isClosingPosition
-        });
+        if (this.config.missionRunId && (!this.isRunning || this.config.entriesPaused
+            || !global.SOMA_TRADING_MISSION?.canPlace?.(this.symbol,this.config)
+            || this._paperPortfolio.positions[this.symbol])) {
+            this._logDecision('PAPER','SKIP','Mission entry authority changed during risk admission');
+            return null;
+        }
+        const executable = missionQuote ? executableStreamQuote(this.symbol,missionQuote) : null;
+        if (this.config.missionRunId && (!executable || executable.price !== currentPrice)) {
+            this._logDecision('PAPER','BLOCKED','Missing, stale or mismatched bid/ask at simulated entry');
+            return null;
+        }
+        const fill = executable ? simulateQuotePaperFill({ symbol:this.symbol,side,qty:requestedOrderQty,
+            quote:executable,bars:this._lastDecisionBars || [] })
+            : paperExecutionSimulator.simulateFill({ symbol:this.symbol,side,qty:requestedOrderQty,
+                referencePrice:currentPrice,bars:this._executionCostBars(),allowPartialFill:!isClosingPosition });
         if (!fill.accepted) {
             this._logDecision('PAPER', 'REJECTED', `Paper broker rejected order: ${fill.reason}`, { fill });
             this._recordRuntimeLifecycle('paper_order_reject', 'rejected', fill);
@@ -2075,7 +2096,6 @@ class AutonomousTrader {
                     pnl, pnlPct: pnlPct * 100, reason: 'signal close'
                 }).catch(() => {});
             } else {
-                this._paperPortfolio.balance -= cost;
                 const entryExitCfg = this._entryExitConfig();
                 const effStopPct = Number(entryExitCfg.stopLossPct || this.config.stopLossPct || 0.02);
                 const effTpPct = Number(entryExitCfg.takeProfitPct || this.config.takeProfitPct || 0.04);
@@ -2110,7 +2130,7 @@ class AutonomousTrader {
                         attribution: this._paperTradeIdentity(attribution, signal),
                         regime: this._lastSignal?.regime || this._lastKnownRegime || null,
                         signalScores: this._signalScoresWithAttribution(this.symbol)
-                    });
+                    }, { requirePaperReceipt:Boolean(this.config.missionRunId) });
                     global.SOMA_PAPER_GUARDIAN?.registerTrade?.({
                         id: tradeId,
                         orderId: mockOrder.id,
@@ -2119,6 +2139,11 @@ class AutonomousTrader {
                 } catch (logErr) {
                     console.warn('[AutonomousTrader] Paper SQLite entry failed:', logErr.message);
                 }
+                if (this.config.missionRunId && !tradeId) {
+                    this._logDecision('PAPER','BLOCKED','Mission entry has no durable fill receipt');
+                    return null;
+                }
+                this._paperPortfolio.balance -= cost;
                 this._paperPortfolio.positions[this.symbol] = {
                     symbol: this.symbol,
                     side: 'long',
@@ -2490,6 +2515,11 @@ class AutonomousTrader {
 
         // Catalog experiments obey their frozen exit recipe, armed with positive-excursion trailing stops
         // and Smart DCA safety-order noise protection.
+        if (this.config.missionRunId && this.config.promotionDomain && position.side==='long') {
+            const intent=frozenQuoteExit({...position,peak:this._positionHighWater.get(sym)},currentPrice,Date.now(),cfg);
+            this._positionHighWater.set(sym,intent.peak);
+            return intent.reason ? Boolean(await this._closePosition(position,intent.reason,currentPrice)) : false;
+        }
         if (this.config.ecosystemLane) {
             const peak = Math.max(0, this._positionHighWater.get(sym) || 0, pnlPct);
             this._positionHighWater.set(sym, peak);
@@ -2629,6 +2659,8 @@ class AutonomousTrader {
                 // position.currentPrice starts at entryPrice in paper mode and only
                 const referencePrice = fillPriceOverride ?? position.currentPrice;
                 const closeSide = pos.side === 'long' ? 'sell' : 'buy';
+                const observed=this.config.missionRunId && this._lastExecutionQuote?.price===referencePrice
+                    ? this._lastExecutionQuote : null;
                 try {
                     await riskGateway.validateOrder({
                         symbol: sym,
@@ -2645,14 +2677,10 @@ class AutonomousTrader {
                     this._logDecision('PAPER', 'REJECTED', `Paper close blocked by RiskGateway: ${exitRiskErr.message}`);
                     return null;
                 }
-                const fill = paperExecutionSimulator.simulateFill({
-                    symbol: sym,
-                    side: closeSide,
-                    qty: pos.qty,
-                    referencePrice,
-                    bars: this._executionCostBars(),
-                    allowPartialFill: false
-                });
+                const fill = observed && closeSide==='sell'
+                    ? simulateQuotePaperFill({symbol:sym,side:closeSide,qty:pos.qty,quote:observed,bars:this._lastDecisionBars || []})
+                    : paperExecutionSimulator.simulateFill({ symbol:sym,side:closeSide,qty:pos.qty,
+                        referencePrice,bars:this._executionCostBars(),allowPartialFill:false });
                 if (!fill.accepted) {
                     this._logDecision('PAPER', 'REJECTED', `Paper close rejected: ${fill.reason}`, { reason, fill });
                     this._recordRuntimeLifecycle('position_close', 'rejected', {
@@ -2992,7 +3020,8 @@ class AutonomousTrader {
         return { ...attribution, symbol: this.symbol, timeframe: this.config.timeframe,
             signalSource: source, ruleVersion: recipe?.id || attribution.strategyVersion,
             parameterHash: paperParameterHash(recipe?.dsl || this.config),
-            runId: this._runtimeSessionId };
+            runId: this._runtimeSessionId, promotionDomainId:this.config.promotionDomainId || null,
+            qualificationId:this.config.qualificationId || null };
     }
 
     _tradeAttribution() {
@@ -3026,12 +3055,10 @@ class AutonomousTrader {
         return { ...this._activeTradeConfig, maxPositionAgeMs: this.config.maxPositionAgeMs };
     }
 
-    _executionCostBars() {
+    _executionCostBars(quote = this._lastExecutionQuote) {
         const bars = this._lastDecisionBars || [];
-        const quote = this._lastExecutionQuote;
         // Keep volatility from real candles and spread from the latest quote.
-        return bars.map(bar => Number.isFinite(quote?.spreadBps)
-            ? { ...bar, spreadBps: quote.spreadBps } : bar);
+        return quoteCostBars(bars,quote);
     }
 
     /**
@@ -3045,7 +3072,14 @@ class AutonomousTrader {
             config: { ecosystemLane: this.config.ecosystemLane, entriesPaused: this.config.entriesPaused,
                 missionRunId: this.config.missionRunId, selectedBy: this.config.selectedBy,
                 strategyVersion: this.config.strategyVersion, maxPaperTradeValue: this.config.maxPaperTradeValue,
-                maxPositionAgeMs: this.config.maxPositionAgeMs },
+                maxPositionAgeMs: this.config.maxPositionAgeMs, promotionDomain:this.config.promotionDomain,
+                promotionDomainId:this.config.promotionDomainId, qualificationId:this.config.qualificationId,
+                timeframe:this.config.timeframe, maxPositionPct:this.config.maxPositionPct,
+                executionStyle:this.config.executionStyle, maxOpenPositions:this.config.maxOpenPositions, dcaEnabled:this.config.dcaEnabled,
+                forcePaper:this.config.forcePaper, paperMode:this.config.paperMode, liveEligible:this.config.liveEligible,
+                liveTradingEnabled:this.config.liveTradingEnabled, riskPercent:this.config.riskPercent,
+                maxDollarRiskPerTrade:this.config.maxDollarRiskPerTrade, maxPaperPositionUsd:this.config.maxPaperPositionUsd,
+                leverage:this.config.leverage, maxLeverage:this.config.maxLeverage, shortingAllowed:this.config.shortingAllowed },
             stats: { ...this._stats }, lastSignal: this._lastSignal ? { ...this._lastSignal } : null,
             lastBlockReason: this._lastBlockReason,
             openPositions: this._openPositions.map(position => ({ ...position }))

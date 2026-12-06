@@ -1,3 +1,4 @@
+import { governedPaperSize } from './PaperPromotionDomain.js';
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
@@ -335,7 +336,7 @@ export function evaluateCompiledStrategyDecision({ bars = [], candidate, positio
     };
 }
 
-export function backtestBars({ bars, candidate, initialCapital = 10000, tradeStartIndex = 0, includeTrades = false }) {
+export function backtestBars({ bars, candidate, initialCapital = 10000, tradeStartIndex = 0, includeTrades = false, simulator = paperExecutionSimulator }) {
     const dsl = candidate.compiledStrategy?.dsl || {};
     const entry = dsl.entry || {};
     const exit = dsl.exit || {};
@@ -389,6 +390,8 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
     let position = null;
     const trades = [];
     let missedLimitFills = 0;
+    let signalCount = 0;
+    let simulatedEntryCount = 0;
 
     // Signals are formed only from a completed bar and executed at the next
     // bar's open. Filling at the signal bar's close would grant the backtest a
@@ -470,7 +473,7 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
                             ? closePrice
                             : price;
                 // Exit pays the same per-side friction the paper engine charges
-                const exitCost = paperExecutionSimulator.estimateCostPct({
+                const exitCost = simulator.estimateCostPct({
                     referencePrice: resolvedExitPrice, qty: position.qty, bars: bars.slice(Math.max(0, i - 30), i), symbol: candidate.symbol
                 });
                 const exitFee = position.qty * resolvedExitPrice * exitCost.perSidePct;
@@ -495,6 +498,7 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
                     executionStyle: position.executionStyle,
                     entryFee: position.entryFee,
                     exitFee,
+                    modeledVenueFees:position.modeledVenueFee+position.qty*resolvedExitPrice*exitCost.feePct,
                     exitReason
                 });
                 position = null;
@@ -568,7 +572,12 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
         });
         const regimeOk = regimeMatchesAllowed(entryRegime, allowedRegimes) || regimeAllowed(entryRegime, allowedRegimes);
         if (i >= firstTradeIndex && side && !btcBlocked && volatilityOk && regimeOk && cash > 10) {
-            const spend = Math.min(cash * maxPositionPct, maxTradeValue, cash);
+            signalCount++;
+            const governedDomain = candidate.promotionDomain;
+            const modeledQty = governedDomain && governedPaperSize(governedDomain,
+                { equity:cash, buyingPower:cash, price, stopLossPct }).qty;
+            if (governedDomain && !modeledQty) continue;
+            const spend = governedDomain ? modeledQty * price : Math.min(cash * maxPositionPct, maxTradeValue, cash);
             const recentBars = bars.slice(Math.max(0, i - 30), i);
             let entryPrice = price;
             let entryCost;
@@ -576,7 +585,7 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
                 const limitPrice = side === 'long'
                     ? signalPrice * (1 - makerOffsetBps / 10000)
                     : signalPrice * (1 + makerOffsetBps / 10000);
-                const fill = paperExecutionSimulator.simulateFill({
+                const fill = simulator.simulateFill({
                     symbol: candidate.symbol,
                     side: side === 'long' ? 'buy' : 'sell',
                     qty: spend / Math.max(1e-9, limitPrice),
@@ -589,20 +598,23 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
                 });
                 if (!fill.accepted) { missedLimitFills++; continue; }
                 entryPrice = fill.filledPrice;
-                entryCost = paperExecutionSimulator.estimateCostPct({ referencePrice: entryPrice, qty: spend / entryPrice, bars: recentBars, liquidity: 'maker', symbol: candidate.symbol });
+                entryCost = simulator.estimateCostPct({ referencePrice: entryPrice, qty: spend / entryPrice, bars: recentBars, liquidity: 'maker', symbol: candidate.symbol });
             } else {
-                entryCost = paperExecutionSimulator.estimateCostPct({ referencePrice: price, qty: spend / price, bars: recentBars, liquidity: 'taker', symbol: candidate.symbol });
+                entryCost = simulator.estimateCostPct({ referencePrice: price, qty: spend / price, bars: recentBars, liquidity: 'taker', symbol: candidate.symbol });
             }
-            const qty = spend / (entryPrice * (1 + entryCost.perSidePct));
+            const qty = governedDomain ? modeledQty : spend / (entryPrice * (1 + entryCost.perSidePct));
             const entryNotional = qty * entryPrice;
             const entryFee = entryNotional * entryCost.perSidePct;
-            cash -= spend;
+            const totalEntryCost = governedDomain ? entryNotional + entryFee : spend;
+            cash -= totalEntryCost;
+            simulatedEntryCount++;
             position = {
                 side,
                 qty,
-                cost: spend,
-                collateral: spend,
+                cost: totalEntryCost,
+                collateral: totalEntryCost,
                 entryFee,
+                modeledVenueFee:entryNotional*entryCost.feePct,
                 entryPrice,
                 favorableExtreme: entryPrice,
                 entryTime: bars[i].timestamp || null,
@@ -615,7 +627,7 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
 
     if (position) {
         const price = finite(bars[bars.length - 1]?.close, position.entryPrice);
-        const exitCost = paperExecutionSimulator.estimateCostPct({
+        const exitCost = simulator.estimateCostPct({
             referencePrice: price, qty: position.qty, bars: bars.slice(-30), symbol: candidate.symbol
         });
         const side = position.side === 'short' ? -1 : 1;
@@ -649,14 +661,14 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
     // to spare, or the strategy's "edge" is just noise inside the cost band.
     const typicalPrice = finite(bars[Math.floor(bars.length / 2)]?.close, finite(bars[0]?.close, 1));
     const typicalSpend = Math.min(initialCapital * maxPositionPct, maxTradeValue);
-    const entryFriction = paperExecutionSimulator.estimateCostPct({
+    const entryFriction = simulator.estimateCostPct({
         referencePrice: typicalPrice,
         qty: typicalPrice > 0 ? typicalSpend / typicalPrice : 0,
         bars: bars.slice(-60),
         liquidity: executionStyle === 'maker_limit' ? 'maker' : 'taker',
         symbol: candidate.symbol
     });
-    const exitFriction = paperExecutionSimulator.estimateCostPct({
+    const exitFriction = simulator.estimateCostPct({
         referencePrice: typicalPrice,
         qty: typicalPrice > 0 ? typicalSpend / typicalPrice : 0,
         bars: bars.slice(-60),
@@ -681,6 +693,8 @@ export function backtestBars({ bars, candidate, initialCapital = 10000, tradeSta
         noTradeBaselinePnl: 0,
         excessPnlVsNoTrade: Number((trades.reduce((sum, trade) => sum + trade.pnl, 0)).toFixed(2)),
         missedLimitFills,
+        observations:{ signalCount, simulatedEntryCount,
+            simulatedExitCount:trades.filter(trade=>trade.exitReason!=='end_of_data').length },
         sampleTrades: trades.slice(-5),
         ...(includeTrades ? { tradeLedger: trades } : {})
     };

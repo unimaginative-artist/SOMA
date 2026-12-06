@@ -11,6 +11,7 @@
 import { BeeMarketFeed } from './BeeMarketFeed.js';
 import { SomaBeeTradingEngine } from './SomaBeeTradingEngine.js';
 import { BeeDiscordReporter } from './BeeDiscordReporter.js';
+import { beePaperStrategyTrials } from '../finance/BeePaperStrategyTrials.js';
 import fs from 'fs';
 import path from 'path';
 import { allowsAutonomousEntries, normalizeTradingIntent } from '../finance/TradingIntentPolicy.js';
@@ -316,7 +317,8 @@ export class SomaBeeService {
             regime: this.engine.regimeAdapter?.getCurrentRegime() || 'RANGING',
             riskSummary: this.engine.riskGate?.getRiskSummary(),
             portfolio: this.engine.getPortfolioSummary(),
-            autoProofGating: proof
+            autoProofGating: proof,
+            strategyTrials: beePaperStrategyTrials.status(),
         };
     }
 }

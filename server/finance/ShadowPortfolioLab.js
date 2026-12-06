@@ -21,6 +21,7 @@ function compactCandidate(candidate = {}) {
         economicsVersion: candidate.economicsVersion || cs?.economicsVersion || null,
         paperOnly: candidate.paperOnly !== false,
         offlineOnly: Boolean(candidate.offlineOnly),
+        promotionDomain: candidate.promotionDomain ? structuredClone(candidate.promotionDomain) : undefined,
         sealedHoldoutStartTimestamp: candidate.sealedHoldoutStartTimestamp || null,
         compiledStrategy: cs ? {
             id: cs.id || null,
@@ -39,6 +40,7 @@ function candidateFingerprint(candidate) {
         symbol: candidate.symbol, strategyId: candidate.strategyId,
         economicsVersion: candidate.economicsVersion,
         compiledEconomicsVersion: candidate.compiledStrategy?.economicsVersion,
+        promotionDomain: candidate.promotionDomain || undefined,
         dsl: candidate.compiledStrategy?.dsl
     })).digest('hex');
 }
@@ -194,6 +196,7 @@ export class ShadowPortfolioLab {
             bars: replayBars, candidate: portfolio.candidate, includeTrades: true,
             tradeStartIndex: firstNewIndex
         });
+        portfolio.replayObservations=result.observations;
         const known = new Set(portfolio.recordedTradeKeys || []);
         for (const trade of result.tradeLedger || []) {
             // Mark-to-market at a dataset boundary is not an executed exit.
@@ -262,6 +265,7 @@ export class ShadowPortfolioLab {
             lastReplayAt: portfolio.lastReplayAt || null,
             replayVersion: portfolio.replayVersion || 1,
             replayBlockedReason: portfolio.replayBlockedReason || null,
+            observations:portfolio.replayObservations ?? null,
             legacyExcludedTrades: Number(portfolio.legacyExcludedCount || portfolio.legacyClosedTrades?.length || (portfolio.replayVersion !== 3 ? portfolio.closedTrades?.length : 0) || 0)
         };
     }

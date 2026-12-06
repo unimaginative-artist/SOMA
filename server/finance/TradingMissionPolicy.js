@@ -2,6 +2,9 @@ import crypto from 'node:crypto';
 import { ecosystemPaperConfig, ecosystemCandidate, ECOSYSTEM_SYMBOLS, MISSION_SUPPORTED_SYMBOLS } from './TradingEcosystemCatalog.js';
 import { TRADING_ECONOMICS_VERSION } from './TradingResearchPolicy.js';
 
+import { paperPromotionDomain } from './PaperPromotionDomain.js';
+import { hashEvidence } from './PaperTradeIntegrity.js';
+
 export const MISSION_POLICY_VERSION = 'paper-mission-v1';
 export const MISSION_RECHECK_MS = 15 * 60_000;
 const MODES = new Set(['trend', 'mean_reversion', 'range_reversion', 'rsi_reversion', 'breakout',
@@ -18,7 +21,7 @@ export function missionCandidate(input) {
         : MISSION_SUPPORTED_SYMBOLS.includes(candidate?.symbol);
     if (!symbolAllowed || candidate.researchOnly
         || candidate.ecosystemLane === 'grid' || !dsl || !MODES.has(dsl.entry?.mode)
-        || dsl.entry?.direction !== 'long_only' || dsl.execution?.style !== 'taker_market'
+        || dsl.risk?.shortingAllowed === true || dsl.entry?.direction !== 'long_only' || dsl.execution?.style !== 'taker_market'
         || !['1Min', '5Min', '15Min', '1H', '4H', '1D'].includes(dsl.execution?.timeframe)
         || candidate.economicsVersion !== TRADING_ECONOMICS_VERSION
         || candidate.compiledStrategy.economicsVersion !== TRADING_ECONOMICS_VERSION
@@ -43,15 +46,23 @@ export function missionCandidate(input) {
     }
     // Also rejects an invalid catalog lane or accidental research-only recipe.
     ecosystemPaperConfig(candidate);
-    return candidate;
+    const domain = paperPromotionDomain(candidate);
+    if (candidate.symbol.endsWith('-USD') && !domain) throw new Error('Recipe requires a new trial for its execution domain');
+    if (candidate.promotionDomain && (!domain || hashEvidence(candidate.promotionDomain) !== hashEvidence(domain))) {
+        throw new Error('Reported trial domain differs from the executable paper domain');
+    }
+    return { ...candidate, promotionDomain: domain };
 }
 
-export function missionConfig(candidate, runId) {
-    return { ...ecosystemPaperConfig(missionCandidate(candidate)), missionRunId: runId,
+export function missionConfig(candidate, runId, qualificationId = null) {
+    const frozen = missionCandidate(candidate);
+    const promotionDomain = paperPromotionDomain(frozen, 'primary');
+    return { ...ecosystemPaperConfig(frozen), missionRunId: runId, qualificationId, promotionDomain, dcaEnabled: false,
+        promotionDomainId: promotionDomain ? hashEvidence(promotionDomain) : null,
         selectedBy: 'mission_autopilot', missionPolicyVersion: MISSION_POLICY_VERSION };
 }
 
-export function assessMissionCandidate({ candidate, forward, historical, data }) {
+export function assessMissionCandidate({ candidate, forward, historical, data, beeTrial }) {
     const reasons = [];
     if (!data?.ready) reasons.push(data?.reason || 'Native market data is unavailable');
     if (!historical || !Number.isFinite(historical.netPnl)) reasons.push('No current after-cost historical audit');
@@ -60,18 +71,28 @@ export function assessMissionCandidate({ candidate, forward, historical, data })
     const riskHistory = forward.riskHistory || forward;
     if (riskHistory.trades >= 5 && riskHistory.netPnl <= 0) reasons.push('Current-version recorded outcomes lose after costs');
     if (riskHistory.netPnl <= -10) reasons.push('Paper experiment loss budget reached ($10)');
-    const supported = forward.trades >= 30 && forward.netPnl > 0 && forward.profitFactor >= 1.2;
+    if (beeTrial && forward.incompleteCount !== 0) reasons.push('Primary fill evidence is incomplete');
+    if (beeTrial?.compatibility?.executionModel?.reason) reasons.push(beeTrial.compatibility.executionModel.reason);
+    if (beeTrial && beeTrial.ready !== true && !reasons.includes(beeTrial.reason)) {
+        reasons.push(beeTrial.reason || 'Bee trial has not qualified this version.');
+    }
+    const supported = forward.trades >= 30 && forward.netPnl > 0 && forward.profitFactor >= 1.2
+        && (forward.incompleteCount ?? 0) === 0;
     // A bounded experiment is not a profitable strategy. Ten completed trials
     // without enough promise require research/revision, not perpetual resets.
     if (!supported && riskHistory.trades >= 10 && !(forward.netPnl > 0 && forward.profitFactor >= 1.2)) {
         reasons.push('Exploratory sample exhausted without sufficient after-cost evidence');
     }
     const historicalSupport = historical?.observedCloses >= 5 && historical.netPnl > 0;
-    const evidenceClass = supported ? 'paper_supported' : historicalSupport ? 'historical_candidate' : 'paper_experiment';
-    return { candidate, data, forward, historical, eligible: reasons.length === 0, reasons, evidenceClass,
+    const quoteQualified = beeTrial?.ready===true && beeTrial?.compatibility?.compatible===true
+        && Number.isFinite(beeTrial?.quoteTrial?.meanNetReturn);
+    const evidenceClass = supported ? 'paper_supported' : quoteQualified ? 'quote_paper_qualified'
+        : historicalSupport ? 'historical_candidate' : 'paper_experiment';
+    return { candidate, data, forward, historical, beeTrial, eligible: reasons.length === 0, reasons, evidenceClass,
         // Compare net return per unit of exposure, not dollars across horizons.
-        rank: [supported ? 3 : historicalSupport ? 2 : 1,
-            supported ? forward.meanNetReturn : historicalSupport ? historical.meanNetReturn : -forward.trades] };
+        rank: [supported ? 4 : quoteQualified ? 3 : historicalSupport ? 2 : 1,
+            supported ? forward.meanNetReturn : quoteQualified ? beeTrial.quoteTrial.meanNetReturn
+                : historicalSupport ? historical.meanNetReturn : -forward.trades] };
 }
 
 export function selectMissionCandidate(rows) {

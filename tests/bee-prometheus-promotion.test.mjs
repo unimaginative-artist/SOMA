@@ -1,3 +1,4 @@
+import riskGateway from '../server/finance/RiskGateway.js';
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -18,8 +19,12 @@ const sharedParamsPath = path.join(root, 'tuning.json');
 const beeLedgerPath = path.join(root, 'bee-ledger.json');
 const logger = new TradeLogger(path.join(root, 'trades.db'), { recordEvidence: false });
 let bridge;
+let previousHalt;
 
 before(() => {
+    // These temporary ledgers exercise admission independently of the running service.
+    previousHalt = riskGateway.isHardHalted;
+    riskGateway.isHardHalted = false;
     logger.initialize();
     bridge = new BeePrometheusBridge({
         marketLedgerPath, sharedParamsPath, tradeLogger: logger,
@@ -29,6 +34,7 @@ before(() => {
 });
 
 after(() => {
+    riskGateway.isHardHalted = previousHalt;
     logger.close();
     fs.rmSync(root, { recursive: true, force: true });
 });
