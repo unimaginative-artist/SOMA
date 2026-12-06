@@ -280,3 +280,15 @@ test('two independent writer connections racing one fill apply it exactly once',
     assert.equal(count(logger, 'paper_fill_fees'), 2);
     assert.equal(readObject(row(logger, id).paper_integrity_json).stages.filter(e => e.stage === 'add_fill').length, 1);
 });
+
+test('governed paper entries reject unreceipted fills and leave no position or fee row', t=>{
+    const {logger,connect}=setup(t);
+    const invalid={...fill('buy',1,100),fee:0};
+    assert.throws(()=>entry(logger,invalid,{requirePaperReceipt:true}),/valid simulated fill/);
+    const reopened=connect();
+    assert.equal(count(reopened,'trades'),0);
+    const id=entry(reopened,fill('buy',1,100),{requirePaperReceipt:true});
+    assert.ok(id>0);
+    assert.equal(count(reopened,'trades'),1);
+    assert.ok(row(reopened,id).entry_fee>0);
+});

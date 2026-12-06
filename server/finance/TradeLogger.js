@@ -298,7 +298,7 @@ class TradeLogger {
     /**
      * Log a trade entry
      */
-    logTradeEntry(trade, { returnFillReceipt = false } = {}) {
+    logTradeEntry(trade, { returnFillReceipt = false, requirePaperReceipt = false } = {}) {
         if (!this.db) return null;
 
         const stopLoss = Number(trade.stopLoss ?? trade.stop_loss);
@@ -341,6 +341,7 @@ class TradeLogger {
             const receipted = identity && validPaperFee(trade.paperFill) && validPaperFill(trade.paperFill, {
                 symbol: entry.symbol, side: entry.side, qty: entry.qty, price: entry.filled_price, fee: entry.entry_fee, orderId: entry.order_id
             });
+            if (requirePaperReceipt && !receipted) throw new Error('Mission entry has no valid simulated fill');
             if (trade.mode === 'paper' && Object.hasOwn(PAPER_PRODUCERS, entry.broker)) {
                 entry.entry_fee = receipted ? trade.paperFill.fee : 0;
             }
@@ -360,6 +361,7 @@ class TradeLogger {
                     add('fill', trade.paperFill.status, { fill: trade.paperFill, feeReceipt: receipt });
                     add('position', 'opened', { qty: row.qty, entryPrice: row.filled_price });
                 }
+                if (requirePaperReceipt && (!receipt || !stages.length)) throw new Error('Mission entry has incomplete fill provenance');
                 this._storePaperIntegrity(result.lastInsertRowid, { version: 1, feeReceiptVersion: 1, mode: 'paper', source: 'internal_paper_simulator',
                     incompleteReasons: [...(stages.length ? [] : ['entry_fill_admission_or_identity_missing']), ...(receipt ? [] : ['fee_receipt_missing'])],
                     costTreatment: producer?.costs, pnlTolerance: this.paperPnlTolerance, stages });

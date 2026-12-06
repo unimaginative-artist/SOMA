@@ -165,7 +165,7 @@ export class PaperExecutionSimulator {
 
     simulateFill({
         symbol, side, qty, referencePrice, bars = [], orderId = null,
-        allowPartialFill = true, orderType = 'market', limitPrice = null, bar = null
+        allowPartialFill = true, orderType = 'market', limitPrice = null, bar = null, simulatedAt = Date.now()
     }) {
         const price = Number(referencePrice);
         const quantity = Number(qty);
@@ -189,7 +189,7 @@ export class PaperExecutionSimulator {
         }
         const volatility = this.estimateVolatility(bars);
         const notional = price * quantity;
-        const seedBase = Math.abs(Math.sin((Date.now() % 100000) + symbol.length * 13 + quantity * 7));
+        const seedBase = Math.abs(Math.sin((simulatedAt % 100000) + symbol.length * 13 + quantity * 7));
         if (seedBase < this.config.rejectProbability) {
             return { accepted: false, status: 'rejected', reason: 'simulated_broker_reject', volatility };
         }

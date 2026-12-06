@@ -1,7 +1,11 @@
+import { makeFunnelRow, excludedFunnelRows } from './BeeCandidateFunnel.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { assessMissionCandidate, selectMissionCandidate, MISSION_RECHECK_MS, MISSION_POLICY_VERSION } from './TradingMissionPolicy.js';
+
+import { primaryDomainMatches } from './PaperPromotionDomain.js';
+import { paperStageLabel, hasCompatibleExecution } from './BeePaperStrategyTrials.js';
 
 export function selectDistinctSymbolFleet(rows, maxSessions = 1) {
     const eligible = rows.filter(row => row.eligible).sort((a, b) =>
@@ -30,7 +34,7 @@ export class TradingMissionController {
         this.state = { controlled: false, desired: 'paused', phase: 'idle', runId: null,
             maxSessions: this.defaultMaxSessions,
             message: 'Click Run SOMA to audit and start an autonomous paper mission.', selection: null, selections: [], focus: null,
-            audit: null, events: [], nextAuditAt: null, lastError: null, lastReason: null };
+            audit: null, events: [], rotations: {}, nextAuditAt: null, lastError: null, lastReason: null };
         try {
             if (statePath && fs.existsSync(statePath)) {
                 const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -61,6 +65,28 @@ export class TradingMissionController {
         this.state.message = message;
         this.persist();
     }
+    pendingRotations() { return Object.values(this.state.rotations).filter(record => !record.backupKey); }
+    requireBackup(selection) {
+        const trial = selection?.beeTrial;
+        if (!trial?.primaryDomainId || !trial.evaluationId) return;
+        const id = trial.evaluationId;
+        if (this.state.rotations[id]) return;
+        this.state.rotations[id] = { id, fromKey:selection.candidate.key, domainId:trial.primaryDomainId,
+            demotedAt:new Date(this.now()).toISOString() };
+        this.note('demotion_rotation', 'Paper entries paused. A qualified backup must match the previous execution domain.');
+    }
+    backupMatches(row, rotation) {
+        return row.eligible && row.candidate.key !== rotation.fromKey && hasCompatibleExecution(row.beeTrial) && row.beeTrial.ready === true
+            && Boolean(row.beeTrial.qualificationId) && row.beeTrial.primaryDomainId === rotation.domainId;
+    }
+    activateBackup(row) {
+        for (const rotation of this.pendingRotations().filter(lock=>this.backupMatches(row,lock))) {
+            rotation.backupKey = row.candidate.key;
+            rotation.qualificationId = row.beeTrial.qualificationId;
+            rotation.activatedAt = new Date(this.now()).toISOString();
+            this.note('backup_activated', 'A matching qualified backup was acknowledged by the paper executor.');
+        }
+    }
     sessions() { return this.dependencies.sessions?.() || []; }
     targetSessionLimit() {
         if (this.state.focus) return 1;
@@ -76,22 +102,43 @@ export class TradingMissionController {
         const phase = this.state.controlled && this.state.desired === 'paused' && ['paused', 'protecting'].includes(this.state.phase)
             ? protectedPositions ? 'protecting' : 'paused' : this.state.phase;
         return structuredClone({ ...this.state, policyVersion: MISSION_POLICY_VERSION, paperOnly: true, liveEnabled: false,
-            phase,
+            phase, liveApproved:false,
+            strategyLifecycle:['researched','trial-tested','paper-qualified','primary paper-active','demoted','live-approved'],
             message: !this.state.controlled && sessions.some(session => session.isRunning)
                 ? 'Existing sessions are running outside Autopilot. Run SOMA will audit and take over the paper lifecycle safely.' : this.state.message,
             auditRunning: Boolean(this.auditPromise), executionReady: Boolean(this.dependencies.start),
             limits: { maxPositionNotional: 250, maxMissionSessions: this.targetSessionLimit(), experimentLossBudget: 10 },
-            sessions, entriesActive: sessions.some(session => session.paperMode && session.isRunning && !session.config?.entriesPaused
-                && this.canEnter(session.symbol, session.config)),
+            sessions:sessions.map(session=>({...session, lifecycle:session.isRunning && !session.config?.entriesPaused
+                && this.canPlace(session.symbol,session.config) ? 'primary paper-active'
+                    : paperStageLabel(this.activeSelections().find(row=>row.candidate.symbol===session.symbol)?.beeTrial?.stage === 'demoted'
+                        ? 'demoted' : (session.config?.qualificationId ? 'primary_paper_ready' : 'research')), liveApproved:false })),
+            entriesActive: sessions.some(session => session.paperMode && session.isRunning && !session.config?.entriesPaused
+                && this.canPlace(session.symbol, session.config)),
             protectedPositions });
     }
     canEnter(symbol, config = {}) {
-        if (!this.state.controlled) return true;
+        if (config.missionRunId && (!config.forcePaper || config.liveTradingEnabled !== false)) return false;
+        if (!this.state.controlled) return !config.missionRunId;
         if (this.state.desired !== 'running' || this.state.phase !== 'running') return false;
         if (this.dependencies.entryAuthority && !this.dependencies.entryAuthority()) return false;
         if (config.missionRunId !== this.state.runId) return false;
         return this.activeSelections().some(sel =>
-            symbol === sel?.candidate?.symbol && config.strategyVersion === sel?.candidate?.id);
+            symbol === sel?.candidate?.symbol && config.strategyVersion === sel?.candidate?.id
+            && (!sel.beeTrial || (hasCompatibleExecution(sel.beeTrial) && sel.beeTrial.ready && sel.beeTrial.primaryDomainId === config.promotionDomainId
+                && sel.beeTrial.qualificationId === config.qualificationId && primaryDomainMatches(sel.candidate,config))));
+    }
+    canPlace(symbol, config) {
+        if (!this.canEnter(symbol, config)) return false;
+        if (!config.missionRunId || !this.dependencies.confirmPrimary) return true;
+        const selection = this.activeSelections().find(row=>row.candidate.symbol === symbol);
+        return selection?.primaryAcknowledged === true;
+    }
+    confirmPrimary(selection, session) {
+        if (!this.dependencies.confirmPrimary) return;
+        this.dependencies.confirmPrimary(selection.candidate,session);
+        selection.primaryAcknowledged = true;
+        this.activateBackup(selection);
+        this.persist();
     }
     async audit() {
         if (this.auditPromise) return this.auditPromise;
@@ -105,20 +152,35 @@ export class TradingMissionController {
             evidenceNotice: 'A historical comparison is not a prospective test. No selection grants live authority.' };
         this.state.audit = audit;
         this.persist();
+        const funnelRows=[];
+        const observeFunnel = this.dependencies.recordFunnelAudit
+            ? observation=>funnelRows.push(makeFunnelRow({...observation,at:this.now()})) : undefined;
         try {
             const proposals = await this.dependencies.proposals();
-            audit.excluded = proposals.excluded || [];
+            audit.excluded = (proposals.excluded || []).map(({diagnosticCandidate,...item})=>item);
+            if(observeFunnel) funnelRows.push(...excludedFunnelRows(proposals.excluded,this.now()));
+            if(observeFunnel && !proposals.candidates.length && !funnelRows.length) observeFunnel({});
+            const barSnapshots = new Map();
             for (const proposal of proposals.candidates) {
                 try {
-                    const evidence = await this.dependencies.inspect(proposal);
+                    const before=funnelRows.length;
+                    const evidence = await this.dependencies.inspect(proposal, { barSnapshots,observeFunnel });
+                    if(observeFunnel && before===funnelRows.length) observeFunnel({candidate:proposal,trial:evidence.beeTrial});
                     audit.rows.push(assessMissionCandidate({ candidate: proposal, ...evidence }));
                 } catch (error) { audit.errors.push({ candidateKey: proposal.key, error: error.message }); }
                 this.persist();
             }
             audit.recommendation = selectMissionCandidate(audit.rows);
             audit.fleetRecommendations = selectDistinctSymbolFleet(audit.rows, this.targetSessionLimit());
-        } catch (error) { audit.errors.push({ error: error.message }); }
+        } catch (error) {
+            audit.errors.push({ error:error.message });
+            observeFunnel?.({fault:{code:'SCHEDULER_FAILURE',message:error.message}});
+        }
         audit.completedAt = new Date(this.now()).toISOString();
+        if(observeFunnel) {
+            try { this.dependencies.recordFunnelAudit(audit,funnelRows); }
+            catch(error) { console.warn('[TradingMission] Candidate funnel audit could not be saved:',error.message); }
+        }
         if (this.state.desired !== 'running') {
             // A paused mission can retain an old selection after fresh evidence
             // disqualifies it. Audit-only updates the display, never entry authority.
@@ -223,13 +285,18 @@ export class TradingMissionController {
         // Retain an acknowledged current experiment until its next audit. Never
         // rotate a recipe underneath an open position.
         const owned = this.sessions().find(session => session.isRunning && session.config?.missionRunId === this.state.runId
+            && session.symbol === this.state.selection?.candidate.symbol
             && session.config?.strategyVersion === this.state.selection?.candidate.id);
         let evidenceChanged = false;
         if (owned && !owned.config.entriesPaused && this.dependencies.forward) {
-            const review = assessMissionCandidate({ ...this.state.selection, forward: this.dependencies.forward(this.state.selection.candidate) });
+            const forward = this.dependencies.forward(this.state.selection.candidate);
+            const trial = this.dependencies.reviewPaperEvidence?.(this.state.selection.candidate, forward);
+            const review = assessMissionCandidate({ ...this.state.selection, forward,
+                beeTrial:trial?.stage==='demoted' ? trial : this.state.selection.beeTrial });
             if (!review.eligible) {
                 evidenceChanged = true;
                 this.state.phase = 'reviewing';
+                if (trial?.stage === 'demoted') this.requireBackup(this.state.selection);
                 await this.dependencies.pause(owned.symbol);
                 this.note('evidence_changed', `Paper evidence changed: ${review.reasons.join('; ')}`);
             }
@@ -256,12 +323,22 @@ export class TradingMissionController {
             && row.candidate.ecosystemLane === this.state.focus.lane && row.candidate.proposalSource !== 'qualified_offline_research'
             && row.candidate.proposalSource !== 'sim_to_paper_queue'
             && row.candidate.proposalSource !== 'holly_daily_playbook');
-        const selected = selectMissionCandidate(audit.rows.filter(matchesFocus));
+        const previous = this.state.selection;
+        const previousReview = audit.rows.find(row=>row.candidate.key === previous?.candidate.key);
+        if (previousReview?.beeTrial?.stage === 'demoted') this.requireBackup(previous);
+        const rotations = this.pendingRotations();
+        const selected = selectMissionCandidate(audit.rows.filter(row=>matchesFocus(row) && (rotations.length
+            ? rotations.some(rotation=>this.backupMatches(row,rotation))
+            : !previous?.beeTrial?.qualificationId || previous.candidate.key === row.candidate.key)));
         const retained = owned && !evidenceChanged && audit.rows.find(row => row.eligible
             && matchesFocus(row) && row.candidate.key === this.state.selection?.candidate.key);
         const stillRunning = owned && this.sessions().some(session => session.symbol === owned.symbol && session.isRunning
             && !session.config?.entriesPaused && session.config?.missionRunId === this.state.runId);
-        if (retained && stillRunning && !owned.config.entriesPaused) {
+        const strongerChallenger = retained && !retained.beeTrial && selected && selected.candidate.key !== retained.candidate.key
+            && selected.rank[0] > retained.rank[0];
+        if (retained && stillRunning && !owned.config.entriesPaused && !strongerChallenger) {
+            try { this.confirmPrimary(retained,owned); }
+            catch (error) { await this.dependencies.pause(owned.symbol); throw error; }
             this.state.selection = retained;
             this.state.selections = [retained];
             this.state.phase = 'running';
@@ -280,13 +357,15 @@ export class TradingMissionController {
                 : 'Waiting for protected positions to close before starting the selected experiment.');
             return;
         }
-        this.state.selection = selected;
-        this.state.selections = selected ? [selected] : [];
         if (!selected) {
+            this.state.selection = !rotations.length && previous?.beeTrial?.qualificationId ? previous : null;
+            this.state.selections = this.state.selection ? [this.state.selection] : [];
             this.state.phase = 'waiting';
             this.note('waiting', 'No eligible paper candidate in this audit. Continuing research checks; no forced trades.');
             return;
         }
+        this.state.selection = selected;
+        this.state.selections = [selected];
         // Revalidate entry data immediately before launch; an earlier audit
         // item may have aged while other candidates were inspected.
         const readiness = await this.dependencies.readiness(selected.candidate);
@@ -304,6 +383,8 @@ export class TradingMissionController {
             && session.isRunning && session.paperMode && session.config?.missionRunId === this.state.runId
             && session.config?.strategyVersion === selected.candidate.id && !session.config.entriesPaused);
         if (!result?.success || !acknowledged) throw new Error(result?.error || 'Executor did not acknowledge the selected paper recipe');
+        try { this.confirmPrimary(selected,acknowledged); }
+        catch (error) { await this.dependencies.pause(selected.candidate.symbol); throw error; }
         this.note('started', `SOMA selected ${selected.candidate.symbol} / ${selected.candidate.strategyId}: ${selected.evidenceClass.replaceAll('_', ' ')}. $250 maximum position; live trading disabled.`);
     }
 
@@ -321,9 +402,12 @@ export class TradingMissionController {
                 if (owned.config?.entriesPaused) continue;
                 const sel = selectionBySymbol.get(owned.symbol);
                 if (!sel) continue;
-                const review = assessMissionCandidate({ ...sel, forward: this.dependencies.forward(sel.candidate) });
+                const forward = this.dependencies.forward(sel.candidate);
+                const trial = this.dependencies.reviewPaperEvidence?.(sel.candidate, forward);
+                const review = assessMissionCandidate({ ...sel, forward, beeTrial:trial?.stage==='demoted' ? trial : sel.beeTrial });
                 if (!review.eligible) {
                     evidenceChanged = true;
+                    if (trial?.stage === 'demoted') this.requireBackup(sel);
                     await this.dependencies.pause(owned.symbol);
                     this.note('evidence_changed', `Paper evidence changed on ${owned.symbol}: ${review.reasons.join('; ')}`);
                 }
@@ -359,11 +443,28 @@ export class TradingMissionController {
             return;
         }
 
-        const desiredFleet = selectDistinctSymbolFleet(audit.rows, maxSessions);
+        for (const previous of currentSelections) {
+            if (audit.rows.some(row=>row.beeTrial?.stage === 'demoted'
+                && row.candidate.key === previous.candidate.key)) this.requireBackup(previous);
+        }
+        const rotations = this.pendingRotations();
+        if (rotations.length && this.sessions().some(session=>session.paperMode && session.openPositions?.length)) {
+            for (const session of this.sessions().filter(item=>item.paperMode && item.isRunning)) await this.dependencies.pause(session.symbol);
+            this.state.phase = 'waiting';
+            this.state.nextAuditAt = this.now() + 60_000;
+            this.note('waiting_for_flat', 'Paper account has protected positions. Waiting to activate a matching backup.');
+            return;
+        }
+        const retainedDomains = new Map(currentSelections.filter(selection=>selection.beeTrial?.ready)
+            .map(selection=>[selection.candidate.symbol,selection.candidate.key]));
+        const desiredFleet = selectDistinctSymbolFleet(audit.rows.filter(row=>rotations.length
+            ? rotations.some(rotation=>this.backupMatches(row,rotation))
+            : !retainedDomains.has(row.candidate.symbol) || retainedDomains.get(row.candidate.symbol) === row.candidate.key), maxSessions);
         if (desiredFleet.length === 0) {
             for (const owned of activeOwned) await this.dependencies.pause(owned.symbol);
-            this.state.selection = null;
-            this.state.selections = [];
+            this.state.selections = currentSelections.filter(row=>row.beeTrial?.qualificationId
+                && !rotations.some(rotation=>rotation.fromKey===row.candidate.key));
+            this.state.selection = this.state.selections[0] || null;
             this.state.phase = 'waiting';
             this.note('waiting', 'No eligible paper candidate in this audit. Continuing research checks; no forced trades.');
             return;
@@ -419,6 +520,10 @@ export class TradingMissionController {
         const startedLabels = [];
         for (const { sel, alreadyRunning } of readySelections) {
             if (alreadyRunning) {
+                const session = this.sessions().find(item=>item.symbol===sel.candidate.symbol && item.isRunning
+                    && item.paperMode && item.config?.strategyVersion===sel.candidate.id && !item.config.entriesPaused);
+                try { this.confirmPrimary(sel,session); }
+                catch (error) { await this.dependencies.pause(sel.candidate.symbol); throw error; }
                 startedLabels.push(`${sel.candidate.symbol}/${sel.candidate.strategyId} (retained)`);
                 continue;
             }
@@ -428,6 +533,8 @@ export class TradingMissionController {
                 && session.isRunning && session.paperMode && session.config?.missionRunId === this.state.runId
                 && session.config?.strategyVersion === sel.candidate.id && !session.config.entriesPaused);
             if (!result?.success || !acknowledged) throw new Error(result?.error || `Executor did not acknowledge ${sel.candidate.symbol}`);
+            try { this.confirmPrimary(sel,acknowledged); }
+            catch (error) { await this.dependencies.pause(sel.candidate.symbol); throw error; }
             startedLabels.push(`${sel.candidate.symbol}/${sel.candidate.strategyId}`);
         }
         this.note('started', `SOMA fleet active (${startedLabels.join(', ')}). $250 maximum position per symbol; live trading disabled.`);
