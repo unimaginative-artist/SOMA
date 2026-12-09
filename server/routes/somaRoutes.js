@@ -1027,6 +1027,11 @@ Write a closing thought â€" 1-2 sentences. Something genuine that shows you a
 
             // â"€â"€ APPROVAL GATE: Check risk before execution â"€â"€
             const approval = system.approvalSystem;
+            // Fail closed: without the approval system nobody can classify the risk or
+            // ask the human, so the tool is not run (it used to run unchecked).
+            if (!approval || typeof approval.classifyTool !== 'function' || typeof approval.requestApproval !== 'function') {
+                return res.status(503).json({ success: false, error: 'ApprovalSystem offline: tool execution refused until approvals are available.' });
+            }
             if (approval) {
                 const { riskType, riskScore } = approval.classifyTool(tool, args);
                 if (riskScore >= 0.4) {
