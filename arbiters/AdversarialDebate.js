@@ -667,20 +667,23 @@ export class AdversarialDebate {
             }
         }
 
-        const architectScore = 0.85;
-        const auditorScore = maxAudit?.approved ? 0.90 : (maxAudit ? 0.40 : 0.75);
-        const consensusScore = (architectScore + auditorScore) / 2;
-        const approved = consensusScore >= 0.75 && (!maxAudit || maxAudit.approved !== false);
+        // Fail closed. Nothing here reviews the patch except the MAX audit, so the
+        // patch is approved only when that audit ran and said approved === true.
+        // (Before: a fixed architectScore 0.85 plus 0.75 for "no audit" averaged
+        // to 0.80 >= 0.75, so an unreviewed patch was APPROVED_BY_CONSENSUS.)
+        const reviewed = !!maxAudit && typeof maxAudit.approved === 'boolean';
+        const approved = reviewed && maxAudit.approved === true;
+        const auditorScore = reviewed ? (approved ? 0.90 : 0.40) : null;
 
         const result = {
             debateId,
             patchProposal,
-            architectScore,
+            architectScore: null, // no architect review is performed here
             auditorScore,
-            consensusScore,
+            consensusScore: auditorScore,
             maxAudit,
             approved,
-            verdict: approved ? 'APPROVED_BY_CONSENSUS' : 'REJECTED_BY_AUDITOR'
+            verdict: approved ? 'APPROVED_BY_AUDITOR' : (reviewed ? 'REJECTED_BY_AUDITOR' : 'REJECTED_NOT_REVIEWED')
         };
 
         return result;
