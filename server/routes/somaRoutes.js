@@ -3738,26 +3738,19 @@ ${personaContext}${characterContext}`.trim()
             steve._currentTask = null;
             steve._mood = 'idle';
 
-            // Execute any shell actions Steve proposed (capped at 3, 30s timeout each)
-            const actionResults = [];
-            if (Array.isArray(result.actions) && result.actions.length > 0) {
-                const { exec } = await import('child_process');
-                const { promisify } = await import('util');
-                const execAsync = promisify(exec);
-                for (const cmd of result.actions.slice(0, 3)) {
-                    try {
-                        const { stdout, stderr } = await Promise.race([
-                            execAsync(cmd, { cwd: process.cwd(), timeout: 30000 }),
-                            new Promise((_, r) => setTimeout(() => r(new Error('timeout')), 30000))
-                        ]);
-                        actionResults.push({ cmd, stdout: stdout?.slice(0, 500), stderr: stderr?.slice(0, 200), success: true });
-                    } catch (e) {
-                        actionResults.push({ cmd, error: e.message, success: false });
-                    }
-                }
-            }
+            // Shell commands Steve proposes are returned, not run. They come from model
+            // output (which can repeat text from files, web pages or chat history), and
+            // this route has no approval gate, command policy or sandbox. Run them through
+            // /shell/exec, which asks for approval on risky commands.
+            const proposedActions = Array.isArray(result.actions)
+                ? result.actions.filter(cmd => typeof cmd === 'string' && cmd.trim()).slice(0, 3)
+                : [];
+            const actionResults = proposedActions.map(cmd => ({
+                cmd, success: false, proposed: true,
+                error: 'Not run: proposed by the model; run it via /shell/exec (approval gate) if wanted.'
+            }));
 
-            res.json({ success: true, response: result.response, actions: actionResults, updatedFiles: result.updatedFiles || [] });
+            res.json({ success: true, response: result.response, actions: actionResults, proposedActions, updatedFiles: result.updatedFiles || [] });
         } catch (e) {
             steve._currentTask = null;
             steve._mood = 'idle';
