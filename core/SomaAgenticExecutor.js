@@ -94,6 +94,13 @@ export function artifactPathMatches(expected, actual) {
     return comparablePath(expected) === comparablePath(actual);
 }
 
+// Context window for local agentic calls (Ollama num_ctx). Default 8192, the same
+// as LiveConversationalAgent; SOMA_AGENTIC_NUM_CTX overrides (2048-131072).
+export function agenticNumCtx(env = process.env) {
+    const value = Number.parseInt(env.SOMA_AGENTIC_NUM_CTX, 10);
+    return Number.isFinite(value) ? Math.min(131072, Math.max(2048, value)) : 8192;
+}
+
 function configuredAllowedTools(goal = {}) {
     const contract = goal.metadata?.goalContract || {};
     return contract.allowedTools || contract.execution?.allowedTools || goal.metadata?.allowedTools || goal.allowedTools || [];
@@ -4424,6 +4431,12 @@ What is your next step?`;
             const ollamaModel = specialist.model || process.env.SOMA_CODER_MODEL || this.brain?.ollamaModel || process.env.OLLAMA_MODEL || 'gemma3:4b';
             const ollamaEndpoint = specialist.endpoint || this.brain?.ollamaEndpoint || 'http://localhost:11434';
             const timeoutSignal = AbortSignal.timeout(60000);
+            // Without num_ctx Ollama uses its default context (2048 or 4096 tokens depending
+            // on the version) and drops the FIRST tokens of a longer prompt: the system prompt,
+            // the task and the tool manifest go first. Ask for a real window, like
+            // LiveConversationalAgent and ReaPatchLane already do.
+            const numPredict = 512;
+            const numCtx = agenticNumCtx();
             const res = await fetch(`${ollamaEndpoint}/api/generate`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -4433,14 +4446,21 @@ What is your next step?`;
                     prompt: userPrompt,
                     stream: false,
                     ...(usageContext.responseSchema ? { format: usageContext.responseSchema } : {}),
-                    options: { temperature: 0.3, num_predict: 512 }
+                    options: { temperature: 0.3, num_predict: numPredict, num_ctx: numCtx }
                 }),
                 signal: usageContext.signal ? AbortSignal.any([usageContext.signal, timeoutSignal]) : timeoutSignal
             });
             if (res.ok) {
                 const data = await res.json();
                 const text = data.response;
-                if (text) return { text, provider: 'ollama' };
+                const promptTokens = Number(data.prompt_eval_count);
+                // Ollama keeps at most about num_ctx - num_predict prompt tokens; a prompt
+                // that reached that limit was most likely cut from the front.
+                if (Number.isFinite(promptTokens) && promptTokens >= numCtx - numPredict - 16) {
+                    console.warn(`[${this.name}] Ollama prompt reached the context limit (${promptTokens} tokens, num_ctx ${numCtx}); its beginning was probably truncated. Raise SOMA_AGENTIC_NUM_CTX or shorten the prompt.`);
+                }
+                const usage = Number.isFinite(promptTokens) ? { prompt_tokens: promptTokens, completion_tokens: Number(data.eval_count) || 0 } : {};
+                if (text) return { text, provider: 'ollama', usage };
                 providerStatus.push('Ollama: empty response');
             } else providerStatus.push('Ollama: HTTP ' + res.status);
         } catch (e) {
