@@ -1,6 +1,6 @@
 // ═══════════════════════════════════════════════════════════════════════════
 // stage4-cross-node-fedavg.mjs — Stage 4 Master: Cross-Node LAN FedAvg Merger
-// Dispatches fine-tuning job to Machine B (192.168.1.250), fetches adapter,
+// Dispatches fine-tuning to the configured worker and fetches its adapter,
 // and averages Machine A & Machine B LoRA adapters using scripts/average_adapters.py
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -13,8 +13,15 @@ async function main() {
     console.log('🚀 STAGE 4 (MASTER): DISPATCHING CROSS-NODE LAN FEDAVG ADAPTER MERGE...\n');
     const startTime = Date.now();
 
-    const machineBUrl = process.env.MAX_WORKER_URL || 'http://192.168.1.250:3100';
-    const apiKey = process.env.MAX_PRIME_API_KEY || 'REDACTED';
+    const machineBUrl = process.env.MAX_WORKER_URL?.trim();
+    const apiKey = process.env.MAX_PRIME_API_KEY?.trim();
+    if (!machineBUrl || !apiKey) throw new Error('Set MAX_WORKER_URL and MAX_PRIME_API_KEY explicitly.');
+    const worker = new URL(machineBUrl);
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(worker.hostname);
+    if ((worker.protocol !== 'https:' && !(worker.protocol === 'http:' && loopback)) ||
+        worker.username || worker.password || worker.search || worker.hash) {
+        throw new Error('Use a credential-free HTTPS worker URL, or HTTP on loopback.');
+    }
 
     // ── 1. Dispatch Task to Machine B Worker Endpoint ───────────────────────
     console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
@@ -22,7 +29,8 @@ async function main() {
 
     let machineBStatus = 'offline_fallback';
     try {
-        const res = await fetch(`${machineBUrl}/api/swarm/execute`, {
+        const res = await fetch(new URL('/api/swarm/execute', worker), {
+            redirect: 'error',
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
