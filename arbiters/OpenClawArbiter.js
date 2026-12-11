@@ -21,7 +21,7 @@ export class OpenClawArbiter extends BaseArbiterV4 {
         });
 
         this.gatewayUrl = config.gatewayUrl || 'ws://localhost:19001';
-        this.token = config.token || process.env.OPENCLAW_GATEWAY_TOKEN || 'REDACTED';
+        this.token = String(config.token || process.env.OPENCLAW_GATEWAY_TOKEN || "").trim();
         this.ws = null;
         this.isConnected = false;
         this.reconnectTimer = null;
@@ -40,10 +40,28 @@ export class OpenClawArbiter extends BaseArbiterV4 {
     }
 
     connect() {
-        this.log('info', `Connecting to OpenClaw Gateway at ${this.gatewayUrl}...`);
+        if (!this.token) {
+            this.log('warn', 'OpenClaw Gateway is disabled until a token is configured.');
+            return;
+        }
+        let gateway;
+        try {
+            gateway = new URL(this.gatewayUrl);
+        } catch {
+            this.log('warn', 'OpenClaw Gateway URL is invalid.');
+            return;
+        }
+        const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(gateway.hostname);
+        if ((gateway.protocol !== 'wss:' && !(gateway.protocol === 'ws:' && loopback)) ||
+            gateway.username || gateway.password || gateway.search || gateway.hash) {
+            this.log('warn', 'OpenClaw requires a credential-free WSS URL or WS on loopback.');
+            return;
+        }
+        this.log('info', 'Connecting to the configured OpenClaw Gateway.');
         
         try {
-            this.ws = new WebSocket(this.gatewayUrl, {
+            this.ws = new WebSocket(gateway, {
+                followRedirects: false,
                 headers: { 'Authorization': `Bearer ${this.token}` }
             });
 
