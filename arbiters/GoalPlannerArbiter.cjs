@@ -144,7 +144,7 @@ class GoalPlannerArbiter extends BaseArbiter {
       const keepPerStatus = Number(process.env.SOMA_GOAL_CORPSE_KEEP || 10);
       const byStatus = new Map();
       for (const goal of this.goals.values()) {
-        if (!goal || !TERMINAL.has(goal.status)) continue;
+        if (!goal || !TERMINAL.has(goal.status) || this._retainedPlanMember(goal)) continue;
         if (goal.metadata?.discordHandoff?.version === 1 && !goal.metadata.discordOutcome?.messageId
             && Date.now() - Number(goal.metadata?.lastTransition?.at || goal.createdAt) < 7 * 24 * 60 * 60_000) continue;
         if (!byStatus.has(goal.status)) byStatus.set(goal.status, []);
@@ -380,8 +380,7 @@ class GoalPlannerArbiter extends BaseArbiter {
    * Returns the array of sub-goal objects, or [] on failure.
    */
   async _decomposeGoal(goal) {
-    const fallback = this._deterministicDecomposition(goal);
-    if (!this.brain) return fallback;
+    if (!this.brain) return this._deterministicDecomposition(goal);
     const prompt = `You are SOMA's goal decomposer. Break this vague engineering goal into 2-4 concrete, ordered sub-goals.
 
 Goal: "${goal.title}"
@@ -391,8 +390,8 @@ Rules:
 - Each sub-goal must be actionable and specific (name the file or component)
 - Every sub-goal must produce one JSON artifact under data/self-improvement/${goal.id}/
 - Include 2-4 measurable success criteria for every sub-goal
-- Include an explicit allowedTools array using only bounded SOMA tools
-- Include allowedWritePaths; it must contain the artifact and only exact files or repository directories needed by that child
+- Use only read_file, list_files, search_code, write_file, save_progress
+- allowedWritePaths must contain only the JSON artifact for that step
 - Include a maxSteps budget between 5 and 60
 - Order them so later sub-goals depend on earlier ones
 - Keep each title under 12 words
@@ -400,22 +399,29 @@ Rules:
 
 [
   { "title": "...", "description": "...", "artifactPath": "data/self-improvement/${goal.id}/step-1.json", "successCriteria": ["...", "..."], "allowedTools": ["read_file", "search_code", "write_file"], "allowedWritePaths": ["data/self-improvement/${goal.id}/step-1.json"], "maxSteps": 15, "order": 1 },
-  { "title": "...", "description": "...", "artifactPath": "data/self-improvement/${goal.id}/step-2.json", "successCriteria": ["...", "..."], "allowedTools": ["read_file", "write_file", "run_tests"], "allowedWritePaths": ["data/self-improvement/${goal.id}/step-2.json"], "maxSteps": 20, "order": 2 }
+  { "title": "...", "description": "...", "artifactPath": "data/self-improvement/${goal.id}/step-2.json", "successCriteria": ["...", "..."], "allowedTools": ["read_file", "write_file"], "allowedWritePaths": ["data/self-improvement/${goal.id}/step-2.json"], "maxSteps": 20, "order": 2 }
 ]`;
 
     try {
+      let timer;
       const res = await Promise.race([
         this.brain.reason(prompt, { quickResponse: true, preferredBrain: 'LOGOS' }),
-        new Promise(resolve => setTimeout(() => resolve(null), 10_000))
-      ]);
-      if (!res?.text) return fallback;
-      const match = res.text.match(/\[[\s\S]*?\]/);
-      if (!match) return fallback;
-      const parsed = JSON.parse(match[0]);
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), 10_000); })
+      ]).finally(() => clearTimeout(timer));
+      if (!res?.text) return [];
+      const start = res.text.indexOf('[');
+      const end = res.text.lastIndexOf(']');
+      if (start < 0 || end <= start) return [];
+      const parsed = JSON.parse(res.text.slice(start, end + 1));
       const validated = this._validateDecomposition(goal, parsed);
-      return validated.length >= 2 ? validated : fallback;
+      // A generated plan may request inspection and its own report only.
+      const tools = new Set(['read_file', 'list_files', 'search_code', 'write_file', 'save_progress']);
+      return validated.length === parsed.length && validated.length >= 2 && validated.every(step =>
+        step.allowedTools.every(tool => tools.has(tool)) && step.allowedWritePaths.length === 1 &&
+        step.artifactPath.endsWith('.json') && !step.artifactPath.includes(':') &&
+        path.posix.normalize(step.artifactPath) === step.artifactPath) ? validated : [];
     } catch {
-      return fallback;
+      return [];
     }
   }
 
@@ -427,75 +433,139 @@ Rules:
     }
     if (!this._isComplexGoal(goal)) return { success: false, skipped: true, reason: 'goal_is_already_bounded' };
 
-    const subGoals = await this._decomposeGoal(goal);
-    if (subGoals.length < 2) return { success: false, error: 'Could not produce a valid measurable decomposition' };
-    const transitioned = this.transitionGoal(goal.id, STATUS.DEFERRED, {
-      reason: 'decomposed_into_measurable_subgoals',
-      actor
+    if (!goal.approved || !/^[a-zA-Z0-9_-]+$/.test(goal.id))
+      return { success: false, error: 'Approved parent with a valid identity required' };
+    const steps = await this._decomposeGoal(goal);
+    if (goal.metadata?.decomposed || !goal.approved || ![STATUS.ACTIVE, STATUS.PENDING].includes(goal.status))
+      return { success: false, error: 'Parent changed during planning' };
+    if (steps.length < 2 || new Set(steps.map(s => s.artifactPath.toLowerCase())).size !== steps.length) {
+      this.transitionGoal(goal.id, STATUS.BLOCKED, { reason: 'invalid_stage_plan', actor, persist: true });
+      return { success: false, error: 'Expected distinct measurable stages' };
+    }
+    const transition = this.transitionGoal(goal.id, STATUS.DEFERRED, {
+      reason: 'decomposed_into_measurable_subgoals', actor
     });
-    if (!transitioned.success) return transitioned;
+    if (!transition.success) return transition;
+    goal.metadata = { ...goal.metadata, decomposed: true, decomposedAt: Date.now(),
+      childGoalIds: [], stagedPlan: { steps, status: 'waiting' } };
+    return this._advancePlan(goal, actor);
+  }
 
-    goal.metadata = {
-      ...(goal.metadata || {}),
-      decomposed: true,
-      decomposedAt: Date.now()
-    };
-    let previousSubGoalId = null;
-    const childGoalIds = [];
-    for (let index = 0; index < subGoals.length; index++) {
-      const subGoal = subGoals[index];
-      const created = await this.createGoal({
-        title: subGoal.title,
-        description: subGoal.description,
-        category: goal.category,
-        priority: Math.max(10, goal.priority - (index * 3)),
-        source: 'decomposed',
-        requireQuality: false,
-        maxAttempts: 6,
-        dependencies: previousSubGoalId ? [previousSubGoalId] : [],
-        successCriteria: subGoal.successCriteria,
-        verification: {
-          evidenceRequired: ['summary', 'artifact'],
-          filesExist: [subGoal.artifactPath],
-          allowStopReason: false,
-          requirePoseidon: true
-        },
-        metadata: {
-          parentGoalId: goal.id,
-          parentTitle: goal.title,
-          admissionApproved: true,
-          decompositionOrder: subGoal.order || index + 1,
-          expectedArtifact: subGoal.artifactPath,
-          expectedArtifacts: [subGoal.artifactPath],
-          measurableDecomposition: true,
-          strictContract: true,
-          allowedTools: subGoal.allowedTools,
-          allowedWritePaths: subGoal.allowedWritePaths,
-          maxSteps: subGoal.maxSteps,
-          deadlineAt: Date.now() + (72 * 60 * 60_000),
-          requireRevisionWrites: true
+  // Persist the entire plan, but admit only the next eligible step.
+  async _advancePlan(goal, actor = this.name) {
+    this._advancingPlans ??= new Set();
+    if (this._advancingPlans.has(goal.id)) return { success: false, reason: 'already_advancing' };
+    this._advancingPlans.add(goal.id);
+    try {
+      const { stagedPlan: plan, childGoalIds } = goal.metadata;
+      const save = (status, reason = null) => {
+        Object.assign(plan, { status, reason });
+        this._dirty = true;
+        if (this._saveToDisk() === false) return { success: false, error: 'Plan persistence failed' };
+        return { success: status === 'running' || status === 'completed', reason,
+          parentGoalId: goal.id, childGoalIds: [...childGoalIds], subGoals: plan.steps };
+      };
+      if (goal.status !== STATUS.DEFERRED || !goal.approved || plan.status === 'blocked')
+        return { success: false, reason: plan.reason || 'parent_unavailable' };
+      let previous = null;
+      for (const [index, step] of plan.steps.entries()) {
+        // Recover a child persisted before its parent index was written.
+        const matches = [...this.goals.values()].filter(child =>
+          child.metadata?.parentGoalId === goal.id && child.metadata.decompositionOrder === index + 1);
+        if (matches.length > 1) return save('blocked', 'ambiguous_child');
+        let child = matches[0];
+        if (!child) {
+          if (index < childGoalIds.length) return save('blocked', 'missing_child');
+          if (save('waiting').error) return { success: false, error: 'Plan persistence failed' };
+          const created = await this._createPlanChild(goal, step, index, previous);
+          if (!created?.success || !created.goal?.id)
+            return created?.queueFull ? save('waiting', 'queue_full') : save('blocked', 'child_admission_failed');
+          child = created.goal;
+          if (goal.status !== STATUS.DEFERRED || !goal.approved) {
+            this.transitionGoal(child.id, STATUS.BLOCKED, { actor, reason: 'parent_unavailable', force: true });
+            return save('blocked', 'parent_unavailable');
+          }
+          child.approved = true;
+          const admitted = this.transitionGoal(child.id, STATUS.PENDING,
+            { reason: 'inherits_approved_parent_goal', actor, force: true });
+          if (!admitted.success) return save('blocked', 'child_transition_failed');
         }
-      }, 'autonomous');
-      if (created?.success && created.goal?.id) {
-        created.goal.approved = true;
-        this.transitionGoal(created.goal.id, STATUS.PENDING, {
-          reason: 'inherits_approved_parent_goal',
-          actor,
-          force: true
-        });
-        previousSubGoalId = created.goal.id;
-        childGoalIds.push(created.goal.id);
+        if ((childGoalIds[index] && childGoalIds[index] !== child.id) ||
+            child.metadata.expectedArtifact !== step.artifactPath || !child.metadata.measurableDecomposition ||
+            JSON.stringify(child.dependencies) !== JSON.stringify(previous ? [previous] : []))
+          return save('blocked', 'child_binding_mismatch');
+        if (!childGoalIds[index]) childGoalIds.push(child.id);
+        if (child.status !== STATUS.COMPLETED) {
+          if (isTerminal(child.status) || child.status === STATUS.BROKEN || child.status === STATUS.DEFERRED)
+            return save('blocked', 'child_' + child.status);
+          if (plan.status === 'running' && plan.activeId === child.id) return { success: true, childGoalIds };
+          plan.activeId = child.id;
+          return save('running');
+        }
+        if (child.metadata.lastVerification?.passed !== true || !this._validStageArtifact(child))
+          return save('blocked', 'unverified_child');
+        previous = child.id;
       }
+      const completed = this._completeParentIfChildrenVerified(this.goals.get(previous));
+      return completed?.status === STATUS.COMPLETED ? save('completed') : save('blocked', 'aggregate_failed');
+    } finally {
+      this._advancingPlans.delete(goal.id);
     }
+  }
 
-    if (childGoalIds.length < 2) {
-      this.transitionGoal(goal.id, STATUS.PENDING, { reason: 'decomposition_children_failed', actor, force: true });
-      return { success: false, error: 'Fewer than two measurable child goals were created', childGoalIds };
-    }
-    goal.metadata.childGoalIds = childGoalIds;
-    this._dirty = true;
-    this._saveToDisk();
-    return { success: true, parentGoalId: goal.id, childGoalIds, subGoals };
+  _validStageArtifact(child) {
+    try {
+      const dir = path.resolve('data', 'self-improvement', child.metadata.parentGoalId);
+      const file = path.resolve(child.metadata.expectedArtifact);
+      if (!file.startsWith(dir + path.sep) || !file.endsWith('.json') ||
+          fs.realpathSync(dir) !== path.join(fs.realpathSync(process.cwd()), 'data', 'self-improvement', child.metadata.parentGoalId) ||
+          !fs.realpathSync(file).startsWith(fs.realpathSync(dir) + path.sep) ||
+          fs.statSync(file).size > 2 * 1024 * 1024) return false;
+      const bytes = fs.readFileSync(file);
+      if (child.status === STATUS.COMPLETED) {
+        const check = child.metadata.lastVerification?.checks?.find(c =>
+          c.type === 'file_exists' && c.file === child.metadata.expectedArtifact && c.passed);
+        if (check?.snapshot?.sha256 !== crypto.createHash('sha256').update(bytes).digest('hex')) return false;
+      }
+      const data = JSON.parse(bytes.toString('utf8'));
+      return Boolean(data && typeof data === 'object' && Object.keys(data).length);
+    } catch { return false; }
+  }
+
+  async _createPlanChild(goal, subGoal, index, previousSubGoalId) {
+    return this.createGoal({
+      title: subGoal.title,
+      description: subGoal.description,
+      category: goal.category,
+      priority: Math.max(10, goal.priority - (index * 3)),
+      source: 'decomposed',
+      requireQuality: false,
+      maxAttempts: 6,
+      dependencies: previousSubGoalId ? [previousSubGoalId] : [],
+      successCriteria: subGoal.successCriteria,
+      verification: {
+        evidenceRequired: ['summary', 'artifact'],
+        filesExist: [subGoal.artifactPath],
+        allowStopReason: false,
+        requirePoseidon: true
+      },
+      metadata: {
+        parentGoalId: goal.id,
+        parentTitle: goal.title,
+        admissionApproved: true,
+        decompositionOrder: index + 1,
+        expectedArtifact: subGoal.artifactPath,
+        expectedArtifacts: [subGoal.artifactPath],
+        measurableDecomposition: true,
+        stagedChild: true,
+        strictContract: true,
+        allowedTools: subGoal.allowedTools,
+        allowedWritePaths: subGoal.allowedWritePaths,
+        maxSteps: subGoal.maxSteps,
+        deadlineAt: Date.now() + (72 * 60 * 60_000),
+        requireRevisionWrites: true
+      }
+    }, 'autonomous');
   }
 
   registerWithBroker() {
@@ -926,6 +996,8 @@ Rules:
       throw new Error(`Goal not found: ${goalId}`);
     }
     
+    if ((goal.metadata?.stagedPlan || goal.metadata?.stagedChild) && !this.areDependenciesSatisfied(goal))
+      return { success: false, reason: 'stage_not_ready' };
     if (goal.status !== 'pending' && goal.status !== 'proposed') {
       return { success: false, reason: 'Goal not in pending or proposed state' };
     }
@@ -1091,7 +1163,16 @@ Rules:
 
   areDependenciesSatisfied(goalOrId) {
     const goal = typeof goalOrId === 'string' ? this.goals.get(goalOrId) : goalOrId;
-    if (!goal) return false;
+    if (!goal || goal.metadata?.stagedPlan) return false;
+    const parent = this.goals.get(goal.metadata?.parentGoalId);
+    const plan = parent?.metadata?.stagedPlan;
+    if (goal.metadata?.stagedChild && (!plan || plan.status !== 'running' || parent.status !== STATUS.DEFERRED ||
+        !parent.approved || plan.activeId !== goal.id)) return false;
+    if (plan && !parent.metadata.childGoalIds.slice(0, -1).every(id => {
+      const prior = this.goals.get(id);
+      return prior?.status === STATUS.COMPLETED && prior.metadata.lastVerification?.passed === true &&
+        this._validStageArtifact(prior);
+    })) return false;
     const dependencies = [...(goal.dependencies || []), ...(goal.prerequisites || [])];
     return dependencies.every(id => this.goals.get(id)?.status === STATUS.COMPLETED);
   }
@@ -1107,6 +1188,8 @@ Rules:
   beginExecutionAttempt(goalId, actor = 'executor') {
     const goal = this.goals.get(goalId);
     if (!goal) return { success: false, error: 'Goal not found' };
+    if ((goal.metadata?.stagedPlan || goal.metadata?.stagedChild) && !this.areDependenciesSatisfied(goal))
+      return { success: false, reason: 'stage_not_ready' };
     const budget = this.getExecutionAttemptBudget(goal);
     if (budget.exhausted) return { success: false, exhausted: true, budget };
     goal.metadata = {
@@ -1177,6 +1260,10 @@ Rules:
     if (goal.status === STATUS.COMPLETED) {
       return { success: true, alreadyCompleted: true, goal, verification: goal.metadata?.lastVerification || null };
     }
+    if (goal.metadata?.stagedPlan) return { success: false, error: 'Parent requires verified stages' };
+    if (goal.metadata?.stagedChild &&
+        (result.force || !this.areDependenciesSatisfied(goal) || !this._validStageArtifact(goal)))
+      return { success: false, error: 'Verified stage output required' };
     if (goal.metadata?.discordComparisonReport && result.force) return { success: false, error: 'Comparison reports require verified read-back.' };
 
     const taskRevised = () => goal.metadata?.conversationTask && result.expectedConversationRevision !== goal.metadata.conversationTask.revision;
@@ -1254,7 +1341,9 @@ Rules:
     // Move to completed archive
     if (!silentCanary) {
       this.completedGoals.unshift(goal);
-      this._completeParentIfChildrenVerified(goal);
+      const parent = this.goals.get(goal.metadata.parentGoalId);
+      if (parent?.metadata?.stagedPlan) await this._advancePlan(parent);
+      else this._completeParentIfChildrenVerified(goal);
     }
     
     // Trim completed history
@@ -1367,7 +1456,7 @@ Rules:
     const parent = this.goals.get(parentId);
     if (!parent || parent.status === STATUS.COMPLETED) return parent || null;
     const childIds = parent.metadata?.childGoalIds || [];
-    if (!childIds.length) return null;
+    if (!childIds.length || (parent.metadata.stagedPlan && childIds.length !== parent.metadata.stagedPlan.steps.length)) return null;
     const children = childIds.map(id => this.goals.get(id)).filter(Boolean);
     if (children.length !== childIds.length || !children.every(child => child.status === STATUS.COMPLETED)) return null;
 
@@ -1840,6 +1929,12 @@ Rules:
     return intersection / union.size;
   }
 
+  _stageIdentity(goal) {
+    const m = goal?.metadata;
+    return m?.measurableDecomposition && m.parentGoalId && m.decompositionOrder
+      ? JSON.stringify([m.parentGoalId, m.decompositionOrder]) : null;
+  }
+
   _goalIntentSignature(goal = {}) {
     const stopwords = new Set([
       'a', 'an', 'and', 'for', 'in', 'of', 'on', 'the', 'to', 'with',
@@ -1853,7 +1948,7 @@ Rules:
       .slice(0, 24);
     const category = String(goal.category || 'general').toLowerCase().replace(/[^a-z0-9_-]/g, '');
     return {
-      key: tokens.length ? `${category}:${tokens.join(' ')}` : '',
+      key: this._stageIdentity(goal) || (tokens.length ? `${category}:${tokens.join(' ')}` : ''),
       category,
       tokens
     };
@@ -1869,6 +1964,11 @@ Rules:
       if (!goal) continue;
       if (isTerminal(goal.status) || [STATUS.BROKEN, STATUS.DEFERRED, 'cancelled'].includes(normalizeStatus(goal.status))) continue;
 
+      const stage = this._stageIdentity(goalData);
+      if (stage || this._stageIdentity(goal)) {
+        if (stage === this._stageIdentity(goal)) return goal;
+        continue;
+      }
       const incoming = goalData.metadata?.discordHandoff?.destination;
       const existing = goal.metadata?.discordHandoff?.destination;
       if (incoming && (!existing || incoming.channelId !== existing.channelId || incoming.userId !== existing.userId)) continue;
@@ -2612,7 +2712,7 @@ Rules:
         top = newPending[0];
         this.logger.info(`[${this.name}] 🔄 Now dispatching first sub-goal: "${top.title}"`);
       }
-      // If decomposition failed or returned <2 items, fall through to dispatch the original
+      else return;
     }
 
     // Mark as active so it doesn't get dispatched again next cycle
@@ -2690,6 +2790,10 @@ Rules:
     let reconciled = 0;
     for (const goal of this.goals.values()) {
       if (!goal || !PARKED.has(normalizeStatus(goal.status))) continue;
+      if (goal.metadata?.stagedPlan) {
+        await this._advancePlan(goal);
+        continue;
+      }
       const childIds = goal.metadata?.childGoalIds || [];
       const parkedAt = goal.metadata?.lastTransition?.at || goal.startedAt || goal.createdAt || now;
 
@@ -2820,12 +2924,17 @@ Rules:
     }
   }
 
+  _retainedPlanMember(goal) {
+    const parent = goal.metadata?.stagedPlan ? goal : this.goals.get(goal.metadata?.parentGoalId);
+    return parent?.status === STATUS.DEFERRED && ['running', 'waiting'].includes(parent.metadata?.stagedPlan?.status);
+  }
+
   compactDeferredGoals(options = {}) {
     const maxRetained = Math.max(1, Number(options.maxRetained || process.env.SOMA_MAX_DEFERRED_GOALS || 10));
     const olderThanMs = Math.max(24 * 60 * 60_000, Number(options.olderThanMs || 7 * 24 * 60 * 60_000));
     const now = Number(options.now || Date.now());
     const deferred = Array.from(this.goals.values())
-      .filter(goal => goal.status === STATUS.DEFERRED && !this.activeGoals.has(goal.id))
+      .filter(goal => goal.status === STATUS.DEFERRED && !this.activeGoals.has(goal.id) && !this._retainedPlanMember(goal))
       .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
     const archive = deferred.filter((goal, index) => index >= maxRetained || now - Number(goal.createdAt || 0) >= olderThanMs);
     if (!archive.length) return { archived: 0, retained: deferred.length, path: null };
@@ -2847,7 +2956,7 @@ Rules:
     const now = Number(options.now || Date.now());
     const maxTerminalRetained = Math.max(5, Number(options.maxTerminalRetained || process.env.SOMA_MAX_TERMINAL_GOALS || 25));
     const candidates = Array.from(this.goals.values()).filter(goal =>
-      !this.activeGoals.has(goal.id)
+      !this.activeGoals.has(goal.id) && !this._retainedPlanMember(goal)
       && [STATUS.DEFERRED, STATUS.BROKEN, STATUS.VERIFICATION_FAILED, STATUS.FAILED, STATUS.REJECTED].includes(goal.status)
     );
     const archiveById = new Map();
@@ -2973,7 +3082,7 @@ Rules:
       const now = Date.now();
       const goalsToSave = {};
       for (const [id, goal] of this.goals) {
-        if (this.activeGoals.has(id)) {
+        if (this.activeGoals.has(id) || this._retainedPlanMember(goal)) {
           goalsToSave[id] = goal; // Always save active goals
         } else {
           const lastOutcome = goal.metadata?.discordHandoff && goal.metadata?.lastTransition?.at;

@@ -1125,8 +1125,8 @@ class AutonomousHeartbeat extends EventEmitter {
             const decomposition = await this.system.goalPlanner.decomposeGoal(bestGoal.id, 'AutonomousHeartbeat');
             if (decomposition?.success) {
               this.logger.log(`[AutonomousHeartbeat] Decomposed broad goal into ${decomposition.childGoalIds.length} measurable child goals`);
-              return null;
             }
+            return null;
           }
 
           // ── Stall detection: auto-complete goals stuck at ≥80% after 5 attempts ──
