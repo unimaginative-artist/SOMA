@@ -1,11 +1,45 @@
-# SOMA — Cognitive Operating System
+# SOMA — Your Local-First, Private AI Operating System
 
-SOMA is a self-aware AI operating system. She runs ~100 cognitive arbiters in parallel — memory, reasoning, emotion, trading, self-improvement, identity, and more — coordinated through a pub/sub message broker. She learns from every conversation, sets her own goals, and grows her own knowledge graph over time.
+**Stop renting your digital life across six cloud subscriptions.**
+
+SOMA is a local-first, privacy-respecting AI operating system and peer-to-peer publishing node that runs directly on your PC. It remembers your work across sessions, builds and publishes real web apps, co-hosts your Twitch stream out loud in OBS, and runs **100% free with local models** — or plugs into DeepSeek, OpenAI, Anthropic, Gemini, and ElevenLabs whenever you want cloud power.
+
+- **Local-First & Anonymous by Default** — Your memory, files, notes, and credentials stay on your machine (DPAPI-encrypted on Windows). No forced cloud account, no data harvesting, no vendor lock-in.
+- **Model-Agnostic Runtime** — Works with local [Ollama](https://ollama.com), auto-discovers unregistered `.gguf` model files on your drive (LM Studio, HuggingFace cache, Downloads), or routes to any major cloud LLM. When a better model drops tomorrow, SOMA plugs it straight in.
+- **Guided First-Run Setup** — Walks you through personalization, optional Studio identity, Discord Bot, Twitch Co-Host, and OBS Live Voice setup in minutes.
+
+---
+
+## One Install Replaces Six Tools
+
+| What You’re Juggling Today | What SOMA Gives You Locally |
+| :--- | :--- |
+| **ChatGPT / Claude** *(resets context, owns your chats)* | **SOMA CT** — persistent local memory, multi-brain routing, free Ollama or cloud APIs |
+| **Cursor / Replit** *(paid IDE + cloud hosting)* | **Pulse IDE** — watch SOMA build real apps & publish straight to the network in 1 click |
+| **Obsidian / Notion** | **Reflections** — living notes + visual knowledge graph that grows with every conversation |
+| **StreamElements / AI Stream Bots** | **Twitch Co-Host + Voice-to-OBS** — speaks live on stream, blocks jailbreaks, remembers regulars |
+| **Social / Groups / Messaging** | **Studio + Axis** — customizable profiles, 60s clips, live rooms, and moderated communities |
+| **Cloud Web Hosting** | **Gray Matter Network (GMN)** — P2P publishing from your PC with security scanning & an ON/OFF switch |
+
+---
+
+## Inside the Command Bridge
+
+SOMA’s packaged workspace brings everything together into one cohesive desktop OS — plus a floating AI assistant that can navigate any module for you on command.
+
+- **Aperture OS** — A full-screen or pop-out desktop environment you can operate by voice or via the classic **SOMA Buddy** chat window. Includes snappable split-screen layouts (`Build`, `Social`, `Mind`), numbered UI targeting, and explicit confirmation gates for sensitive actions.
+- **Pulse IDE & Gray Matter Network (GMN)** — A Warp-style AI coding workspace where SOMA writes, tests, and publishes live web apps directly to the shared P2P Gray Matter Network. Every publish passes through **GMN Node Sentinel** security scanning, and every hosted site has a 1-click **Visibility Light Switch (ON/OFF)** plus inline editing.
+- **Studio & Axis** — A full creator & community stack with customizable profiles, **Signals** + 60-second **Brainrot** clips (auto-routed by duration), live streaming rooms, a real SQLite ranking engine (`SOMA-Studio-ForYou-v2`), and **Communities** with polls, events, guides, roles, banner uploads, and SOMA auto-moderation.
+- **SOMA CT (Cognitive Terminal)** — Deep reasoning, tool execution, durable multi-step task cadence, and 3-tier persistent memory.
+- **Reflections & Storage** — Your private knowledge workspace and local/semantic file hub.
+- **Twitch Co-Host + Live Voice-to-OBS & Discord Bot** — Drop `http://127.0.0.1:3001/api/social/twitch/overlay` into OBS Studio as a Browser Source and SOMA speaks replies live on stream using a 3-tier voice pipeline (**ElevenLabs → Local GPU Siren → Windows Voice**). Includes prompt-injection defense + roasts, Helix stream context, and DPAPI-encrypted opt-in viewer memory (`!soma memory on` / `!soma forget`).
+- **Local `.gguf` Model Discovery** — Automatically scans your PC for `.gguf` weights (SOMA `models/`, LM Studio, HuggingFace cache, Downloads) and registers them into Ollama in one click from **Settings → Local Models**.
 
 ---
 
 ## Screenshots
 
+<!-- Tip: Replace or add fresh screenshots of Aperture OS, Pulse IDE + GMN, and Studio + OBS Voice Overlay in screenshots/ -->
 ![SOMA CT — Cognitive Terminal](screenshots/Screenshot%202026-04-14%20201628.png)
 ![Forecaster Engine](screenshots/Screenshot%202026-04-14%20201732.png)
 ![Mission Control](screenshots/Screenshot%202026-04-14%20201845.png)
@@ -24,10 +58,10 @@ node setup.mjs
 
 The setup wizard will:
 - Install dependencies
-- Walk you through API key configuration
-- Let you pick **persona packs** (72 specialist agents across 9 categories)
-- Let you pick **knowledge packs** to seed her thought network (coder, finance, research, devops, security, creative)
-- Build the frontend dashboard
+- Walk you through optional API keys (or local Ollama setup)
+- Let you pick **persona packs** (72 specialist plugins across 9 categories)
+- Let you pick **knowledge packs** to seed SOMA’s knowledge graph
+- Build the Command Bridge frontend
 
 ### 2. Start SOMA
 
@@ -47,123 +81,87 @@ chmod +x start.sh
 SOMA_LOAD_HEAVY=true SOMA_LOAD_TRADING=true node --max-old-space-size=4096 launcher_ULTRA.mjs
 ```
 
-### 3. Open the dashboard
+### 3. Open Command Bridge
 
 ```
 http://localhost:3001
 ```
+
+On first launch, SOMA’s guided onboarding walks you through personalization, optional Studio account creation, Discord Bot, Twitch Co-Host, and OBS Live Voice setup.
 
 ---
 
 ## Prerequisites
 
 | Requirement | Version | Notes |
-|---|---|---|
-| Node.js | 18+ | Required |
-| npm | 9+ | Comes with Node |
-| Ollama | Any | Optional — enables local inference |
-| 8GB RAM | — | 4GB minimum, 16GB recommended |
+| :--- | :--- | :--- |
+| **Node.js** | 18+ (20+ recommended) | Required |
+| **npm** | 9+ | Included with Node.js |
+| **Ollama** | Any | Optional — enables 100% free local inference |
+| **RAM** | 8 GB+ | 4 GB minimum, 16 GB recommended |
 
 ---
 
-## API Keys
+## API Keys & Models (All Optional With Ollama)
 
-Copy `config/api-keys.env.example` to `config/api-keys.env` and fill in what you have.
+Copy `config/api-keys.env.example` to `config/api-keys.env` (or configure in **Settings**).
 
-| Key | What it unlocks | Required? |
-|---|---|---|
-| `DEEPSEEK_API_KEY` | Primary reasoning brain | **Recommended** |
-| `OLLAMA_BASE_URL` | Local inference (no key needed) | Optional |
-| `OPENAI_API_KEY` | Fallback LLM | Optional |
-| `ANTHROPIC_API_KEY` | Fallback LLM | Optional |
-| `BRAVE_API_KEY` | Live web search (500/mo free tier) | Optional |
-| `GROQ_API_KEY` | Fast inference fallback | Optional |
+| Key | What It Unlocks | Required? |
+| :--- | :--- | :--- |
+| `OLLAMA_BASE_URL` | 100% free local inference (no API key needed) | Optional |
+| `DEEPSEEK_API_KEY` | Fast, low-cost primary cloud reasoning brain | Recommended |
+| `OPENAI_API_KEY` | Cloud LLM fallback | Optional |
+| `ANTHROPIC_API_KEY` | Cloud LLM fallback | Optional |
+| `GEMINI_API_KEY` | Cloud LLM + multimodal fallback | Optional |
+| `GROQ_API_KEY` | Ultra-fast inference fallback | Optional |
+| `ELEVENLABS_API_KEY` | Custom SOMA voice in chat & OBS Twitch Overlay | Optional |
+| `BRAVE_API_KEY` | Live web search (free tier available) | Optional |
 
-**Minimum to run:** Either a `DEEPSEEK_API_KEY` or a local [Ollama](https://ollama.com) instance. SOMA needs at least one brain.
-
-DeepSeek is the recommended primary — it's cheap, fast, and has a large context window. Get a key at [platform.deepseek.com](https://platform.deepseek.com).
-
----
-
-## Persona Packs
-
-The `agents_repo/plugins/` directory contains **72 specialist persona plugins** (108 agents total) that SOMA can channel during conversations:
-
-| Category | Examples |
-|---|---|
-| Engineering | backend-development, python-development, systems-programming |
-| Code Quality | code-review-ai, debugging-toolkit, tdd-workflows |
-| Architecture | api-scaffolding, database-design, c4-architecture |
-| DevOps/Cloud | cicd-automation, kubernetes-operations, incident-response |
-| Security | security-compliance, security-scanning, reverse-engineering |
-| Finance/Data | quantitative-trading, machine-learning-ops, data-engineering |
-| Web/SEO | seo-analysis-monitoring, web-scripting, content-marketing |
-| Operations | agent-orchestration, team-collaboration, startup-business-analyst |
-| Specialized | blockchain-web3, game-development, arm-cortex-microcontrollers |
-
-Run `node setup.mjs` at any time to activate more categories.
+**Minimum to run:** Either a local [Ollama](https://ollama.com) instance (completely free, zero keys) or one cloud API key such as `DEEPSEEK_API_KEY`.
 
 ---
 
-## Knowledge Packs
+## Persona & Knowledge Packs
 
-When you first run setup, you choose which domain knowledge to seed into SOMA's thought network. Each pack pre-loads ~15 curated concept nodes so she has a foundation to grow from:
+- **72 Specialist Persona Plugins** (`agents_repo/plugins/`, 108 agents total) across Engineering, Code Quality, Architecture, DevOps/Cloud, Security & Reverse Engineering, Finance/Data, Web/SEO, Operations, and Specialized domains.
+- **Domain Knowledge Packs** seed SOMA’s knowledge graph on first run (Software Engineering, Finance & Trading, Research & Analysis, DevOps & Cloud, Security, Creative & Content), and SOMA continuously expands her graph from real work.
 
-| Pack | Concepts seeded |
-|---|---|
-| **Software Engineering** | Architecture, debugging, TDD, algorithms, clean code, distributed systems |
-| **Finance & Trading** | Quant strategies, risk management, portfolio theory, backtesting |
-| **Research & Analysis** | Literature review, scientific method, synthesis, critical thinking |
-| **DevOps & Cloud** | Containers, CI/CD, IaC, observability, incident response |
-| **Security** | Threat modeling, OWASP, pentesting, zero trust, supply chain |
-| **Creative & Content** | Narrative structure, ideation, writing craft, content strategy |
-
-The core pack (20 nodes covering SOMA's identity and meta-cognition) is always loaded.
-
-SOMA grows far beyond these seeds through real conversations — the packs just ensure she's not starting from zero.
+Run `node setup.mjs` anytime to enable additional packs.
 
 ---
 
-## Architecture Overview
+## Architecture Overview (For Developers)
 
-```
+```text
 launcher_ULTRA.mjs
-    └── SomaBootstrapV2
-        ├── Core arbiters (always loaded)
-        │   ├── MnemonicArbiter       — 3-tier memory (hot/warm/cold)
-        │   ├── KnowledgeGraph        — semantic fact store
-        │   ├── GoalPlanner           — self-directed goal tracking
-        │   ├── BeliefSystem          — SOMA's value framework
-        │   └── SteveArbiter          — orchestrator with tool access
-        │
-        └── Extended arbiters (SOMA_LOAD_HEAVY=true)
-            ├── Phase B  — HippocampusArbiter, CodeObservationArbiter
-            ├── Phase C  — AbstractionArbiter, MetaCortexArbiter
-            ├── Phase D  — Trading pipeline (SOMA_LOAD_TRADING=true)
-            ├── Phase E  — SelfImprovementCoordinator, CuriosityEngine
-            ├── Phase F  — FragmentRegistry, BraveSearchAdapter
-            ├── Phase G  — IdentityArbiter (72 persona plugins)
-            ├── Phase H  — Autonomous orchestration wiring
-            └── Phase I  — RecursiveSelfModel, MetaLearningEngine
+├── Express + WebSocket + SSE Runtime (:3001 / :7777)
+│   ├── Command Bridge & Aperture OS (React + Vite)
+│   ├── Studio, Axis & SOMA-Studio-ForYou-v2 (SQLite)
+│   ├── Pulse IDE + GMN Site Service & GMNNodeSentinel
+│   ├── LocalModelDiscoveryService (.gguf → Ollama)
+│   └── Social Co-Hosts (Discord Bot + TwitchArbiter + Voice-to-OBS Overlay)
+└── SomaBootstrapV2 (Pub/Sub MessageBroker)
+    ├── Core Arbiters (MnemonicArbiter, KnowledgeGraph, GoalPlanner, BeliefSystem, SteveArbiter)
+    └── Extended Arbiters (SOMA_LOAD_HEAVY=true — Hippocampus, MetaCortex, Curiosity, Identity, RSI)
 ```
 
-All arbiters communicate through a pub/sub MessageBroker. The system degrades gracefully — if an arbiter fails to load, the rest continue.
+All subsystems degrade gracefully — if an optional module or provider is offline, the rest of SOMA keeps running cleanly.
 
 ---
 
 ## Environment Variables
 
 | Variable | Default | Effect |
-|---|---|---|
-| `SOMA_LOAD_HEAVY` | `false` | Load Phase B-I cognitive arbiters |
-| `SOMA_LOAD_TRADING` | `false` | Load trading pipeline (Phase D) |
-| `SOMA_HYBRID_SEARCH` | `false` | Enable semantic Storage tab (requires 290MB ML model) |
-| `SOMA_LOAD_VISION` | `false` | Enable VisionProcessingArbiter + CLIP (loads in background) |
+| :--- | :--- | :--- |
+| `SOMA_LOAD_HEAVY` | `false` | Load extended cognitive arbiters |
+| `SOMA_LOAD_TRADING` | `false` | Load trading & forecasting pipeline |
+| `SOMA_HYBRID_SEARCH` | `false` | Enable semantic Storage search |
+| `SOMA_LOAD_VISION` | `false` | Enable VisionProcessingArbiter + CLIP |
+| `SOMA_BLUESKY_PAUSED` | `false` | Hard-pause autonomous Bluesky posting |
+| `SOMA_TTS_URL` | `http://127.0.0.1:8081/v1/tts` | Local GPU Siren / Fish-Speech TTS endpoint |
 | `SOMA_HEAP_CEILING_MB` | `2500` | Heap ceiling before skipping heavy arbiters |
 | `NODE_ENV` | `development` | Set to `production` for optimized mode |
 | `SOMA_GPU` | `false` | Enable GPU acceleration |
-
-All of these are pre-set in `start_production.bat` (Windows) and `start.sh` (Linux/macOS). You only need to set them manually if running via `node launcher_ULTRA.mjs` directly.
 
 ---
 
@@ -179,6 +177,6 @@ curl -X POST http://localhost:3001/api/soma/chat \
 
 ## License
 
-MIT — see [LICENSE](LICENSE)
+MIT — see [LICENSE](LICENSE).
 
 Persona plugins in `agents_repo/` are MIT licensed by Seth Hobson.
